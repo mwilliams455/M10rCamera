@@ -1,0 +1,175 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index e27878d..5463910 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29009
++        versionCode 29010
+         buildConfigField 'boolean', 'M10R_PEER_PHOTO_WB',
+                 providers.gradleProperty('m10rPeerPhotoWb').getOrElse('false')
+         // Same-frame selector diagnostics only; source Auto/manual authority is unchanged.
+@@ -74,7 +74,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.50-m10r-dim-wb-test'
++        versionName '1.51-m10r-portable-wb-test'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index 22eda05..492f99d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -1728,6 +1728,7 @@ public final class M10RNativeRenderer {
+                 PreparedColour candidate = prepareColour(characteristics, white, candidateDiagnostics);
+                 M10RPhotoWhiteBalance.verifyGains(trial.getJSONArray("targetGainsRGB"), candidate.ca9);
+                 decision.put("status", "APPLIED").put("profileId", trial.getString("profileId"))
++                        .put("sourceCalibration", trial.opt("source"))
+                         .put("sourceScaleRGB", trial.getJSONArray("sourceScaleRGB"))
+                         .put("targetKelvin", trial.getDouble("targetKelvin"))
+                         .put("targetGainsRGB", trial.getJSONArray("targetGainsRGB"))
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java
+index 3de2146..fa1746b 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java
+@@ -82,15 +82,34 @@ final class M10RWbPeerProfile {
+     static void append(JSONObject output, JSONObject raw, JSONObject binding, M10RWbShadow3Y.Profile[] source,
+             M10RWbExposureTrial exposure, double[] targetA, double[] targetD65, M10RRenderedColor1A color,
+             byte[] config, byte[] table) throws JSONException {
++        if (binding == null || raw == null
++                || !"IMAGE_AND_SOURCE_RESULT_BOUND".equals(binding.optString("status"))) return;
++        JSONObject layout = binding.optJSONObject("workingFrameCompatibility");
++        if (layout == null || !layout.optBoolean("appCropEvenOrigin")
++                || !layout.optBoolean("appCropWithinOriginalLogicalImage")
++                || !Boolean.FALSE.equals(layout.opt("workingStorageWiderThanLogicalCrop"))) return;
++
++        // Every supported Bayer camera starts with the matrices from its own physical capture.
++        JSONObject nativeTrial = M10RWbReferenceTrial.peerTrial(raw, source, exposure,
++                targetA, targetD65, color, config, table);
++        nativeTrial.put("profileId", "physical_camera2").put("source", "PHYSICAL_CAMERA2")
++                .put("sourceScaleRGB", new JSONArray(new double[]{1, 1, 1}))
++                .put("currentFramePhoneWhiteUsed", false);
++        output.put("peerCalibrationTrial", nativeTrial);
++
++        // An archived first-party correction can only assist its original stream.
+         String key = streamKey(binding, raw);
+-        if (key == null) return;
++        if (key == null || "DIAGNOSTIC_CANDIDATE".equals(nativeTrial.optString("status"))) return;
+         try {
+-            JSONObject trial = evaluate(registry().optJSONObject(key), raw, source, exposure,
+-                    targetA, targetD65, color, config, table);
+-            if (trial != null) output.put("peerCalibrationTrial", trial.put("deliveredStreamIdentitySha256", key));
+-        } catch (IOException | JSONException | RuntimeException | LinkageError | OutOfMemoryError failure) {
+-            output.put("peerCalibrationTrial", new JSONObject().put("status", "DIAGNOSTIC_UNAVAILABLE")
+-                    .put("applied", false));
++            JSONObject entry = registry().optJSONObject(key);
++            JSONObject trial = evaluate(entry, raw, source, exposure, targetA, targetD65, color, config, table);
++            if (trial != null) {
++                trial.put("deliveredStreamIdentitySha256", key).put("camera2TrialStatus", nativeTrial.opt("status"))
++                        .put("camera2TrialReason", nativeTrial.opt("reason"));
++                output.put("peerCalibrationTrial", trial);
++            }
++        } catch (IOException | JSONException | RuntimeException | LinkageError failure) {
++            nativeTrial.put("optionalProfileStatus", "UNAVAILABLE");
+         }
+     }
+ }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalanceTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalanceTest.java
+index e5ce591..ded7020 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalanceTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalanceTest.java
+@@ -27,8 +27,7 @@ public class M10RPhotoWhiteBalanceTest {
+         when(c.get(key)).thenReturn(matrix);
+     }
+ 
+-    @Test public void recordedWhitesReachRendererAndPairedDng() throws Exception {
+-        JSONObject fixture = fixture(), camera = fixture.getJSONObject("camera");
++    private static CameraCharacteristics characteristics(JSONObject camera) throws Exception {
+         CameraCharacteristics c = mock(CameraCharacteristics.class);
+         when(c.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1)).thenReturn(camera.getInt("referenceIlluminant1"));
+         when(c.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)).thenReturn((byte) camera.getInt("referenceIlluminant2"));
+@@ -38,6 +37,73 @@ public class M10RPhotoWhiteBalanceTest {
+         matrix(c, CameraCharacteristics.SENSOR_COLOR_TRANSFORM2, camera, "colorTransform2");
+         matrix(c, CameraCharacteristics.SENSOR_FORWARD_MATRIX1, camera, "forwardMatrix1");
+         matrix(c, CameraCharacteristics.SENSOR_FORWARD_MATRIX2, camera, "forwardMatrix2");
++        return c;
++    }
++
++    @Test public void unregisteredPhysicalCameraSuppliesRealWhiteToJpegAndDng() throws Exception {
++        JSONObject data;
++        try (var in = getClass().getResourceAsStream("/photowb/unregistered-tele.json")) {
++            data = new JSONObject(new String(in.readAllBytes(), StandardCharsets.UTF_8));
++        }
++        JSONObject raw = data.getJSONObject("raw"), camera = data.getJSONObject("camera");
++        CameraCharacteristics c = characteristics(camera);
++        var profiles = new M10RWbShadow3Y.Profile[2];
++        for (int i = 1; i <= 2; i++) {
++            profiles[i-1] = new M10RWbShadow3Y.Profile(i, camera.getInt("referenceIlluminant"+i),
++                    M10RWbShadow3Y.doubles(camera.getJSONArray("calibrationTransform"+i),9),
++                    M10RWbShadow3Y.doubles(camera.getJSONArray("colorTransform"+i),9));
++        }
++        JSONObject layout = new JSONObject().put("appCropEvenOrigin",true)
++                .put("appCropWithinOriginalLogicalImage",true).put("workingStorageWiderThanLogicalCrop",false);
++        JSONObject binding = new JSONObject().put("status","IMAGE_AND_SOURCE_RESULT_BOUND")
++                .put("workingFrameCompatibility",layout);
++        JSONObject selector = new JSONObject().put("actualPhotographicFrameBound",true);
++        var target = M10RRenderedColor1ATest.fixture();
++        var assets = java.nio.file.Path.of("src/main/assets/m10r_wbselector3y");
++        var exposure = M10RWbExposureTrial.fromCapture(raw.getLong("exposureNs"),raw.getInt("iso"),(float)raw.getDouble("phoneAperture"));
++        M10RWbPeerProfile.append(selector,raw,binding,profiles,exposure,
++                M10RRenderedColor1ATest.doubles(target.getJSONArray("profileA")),
++                M10RRenderedColor1ATest.doubles(target.getJSONArray("profileD65")), M10RRenderedColor1ATest.prep(target),
++                java.nio.file.Files.readAllBytes(assets.resolve("ca9_default_k3r.bin")),
++                java.nio.file.Files.readAllBytes(assets.resolve("classification_table3r.bin")));
++        JSONObject trial = selector.getJSONObject("peerCalibrationTrial");
++        assertEquals("PHYSICAL_CAMERA2",trial.getString("source"));
++        assertEquals("[851,256,392]",trial.getJSONArray("targetGainsRGB").toString());
++        JSONObject diag = new JSONObject().put("photographicRawResponse2S",raw).put("m10rWbSelector3Y",selector);
++        long timestamp = raw.getLong("imageTimestampNs"), frame = raw.getLong("frameNumber");
++        CaptureResult result = mock(CaptureResult.class);
++        CaptureRequest request = mock(CaptureRequest.class);
++        when(result.get(CaptureResult.SENSOR_TIMESTAMP)).thenReturn(timestamp);
++        when(result.getFrameNumber()).thenReturn(frame);
++        when(request.get(CaptureRequest.CONTROL_AWB_MODE)).thenReturn(1);
++        when(result.get(CaptureResult.CONTROL_AWB_MODE)).thenReturn(1);
++        try (var log = mockStatic(com.particlesdevs.photoncamera.util.Log.class)) {
++            var colour = M10RNativeRenderer.preparePhotoColour(true,c,result,request,diag);
++            assertEquals("APPLIED",diag.getJSONObject("m10rPhotoWhiteBalance").getString("status"));
++            verify(result,never()).get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
++            Object source = M10RSourceCalibration3CTest.field(colour,"source");
++            var profile = (M10RPhotoDngProfile) M10RSourceCalibration3CTest.field(source,"dngProfile");
++            assertTrue(profile.matches(timestamp,timestamp,frame));
++            Parameters dng = mock(Parameters.class);
++            profile.apply(dng);
++            assertArrayEquals(colour.sourceWhite().copySourceNeutral(),dng.whitePoint,0);
++            for (int i = 0; i < 9; i++)
++                assertEquals(camera.getJSONArray("calibrationTransform1").getDouble(i),dng.calibrationTransform1[i],1e-6);
++        }
++
++        for (String flag : new String[]{"appCropEvenOrigin", "appCropWithinOriginalLogicalImage", "workingStorageWiderThanLogicalCrop"}) {
++            boolean original = layout.getBoolean(flag);
++            layout.put(flag,!original);
++            JSONObject unavailable = new JSONObject();
++            M10RWbPeerProfile.append(unavailable,raw,binding,null,null,null,null,null,null,null);
++            assertFalse(unavailable.has("peerCalibrationTrial"));
++            layout.put(flag,original);
++        }
++    }
++
++    @Test public void recordedWhitesReachRendererAndPairedDng() throws Exception {
++        JSONObject fixture = fixture(), camera = fixture.getJSONObject("camera");
++        CameraCharacteristics c = characteristics(camera);
+         try (var log = mockStatic(com.particlesdevs.photoncamera.util.Log.class)) {
+             JSONArray captures = fixture.getJSONArray("captures");
+             captures.put(M10RDimWhiteBalanceTest.capture(camera));
+diff --git a/app/src/test/resources/photowb/unregistered-tele.json b/app/src/test/resources/photowb/unregistered-tele.json
+new file mode 100644
+index 0000000..c14b533
+--- /dev/null
++++ b/app/src/test/resources/photowb/unregistered-tele.json
+@@ -0,0 +1 @@
++{"camera":{"referenceIlluminant1":21,"calibrationTransform1":[0.9296875,0,0,0,1,0,0,0,1.0234375],"forwardMatrix1":[0.7265625,0.0546875,0.1796875,0.265625,0.8046875,-0.0703125,0.0234375,-0.578125,1.375],"colorTransform1":[0.6953125,-0.1015625,-0.1015625,-0.4921875,1.3515625,0.1015625,-0.1640625,0.3984375,0.40625],"referenceIlluminant2":17,"calibrationTransform2":[0.9296875,0,0,0,1,0,0,0,1.0234375],"forwardMatrix2":[0.7265625,0.0546875,0.1796875,0.265625,0.8046875,-0.0703125,0.0234375,-0.578125,1.375],"colorTransform2":[1.0078125,-0.3046875,-0.1015625,-0.59375,1.5390625,0.3125,-0.09375,0.2265625,0.7265625]},"raw":{"gridRows":16,"gridColumns":22,"rawWidth":4096,"rawHeight":3072,"white":1023,"cfa":0,"frameNumber":3057,"resultTimestampNs":233891562831206,"imageTimestampNs":233891562831206,"exposureNs":3906249,"iso":50,"phoneAperture":1.8,"blackSubtractedSumsCellMajor":[28179,59975,60084,43165,24148,55228,55401,39292,31525,61322,61351,47467,38633,61376,61376,60709,41626,61376,61376,60301,45613,61376,61376,61006,46831,61376,61376,61376,43881,57708,57843,54875,3243,6780,6879,4072,5437,12601,12637,5600,4740,11417,11273,4970,3551,8640,8516,3751,2983,7812,7643,3345,2682,6740,6912,2983,2399,6277,6137,2562,1927,4979,5050,2152,2027,5454,5465,2225,1873,4855,4871,2142,1603,4368,4316,1897,1625,4213,4169,1753,1366,3747,3723,1524,1377,3731,3718,1486,34333,61376,61376,51612,31502,60953,60968,48999,34021,61376,61376,51915,39111,61376,61376,61226,45271,61376,61376,61376,47102,61376,61376,61330,48356,61376,61376,61376,23398,31600,32070,28532,1976,4351,4341,2404,4998,11710,11709,5447,4608,11482,11542,4842,3718,9480,9299,4021,3164,8173,8164,3590,2896,8126,7448,3169,2415,6441,6321,2656,2479,6428,6247,2731,2291,5882,6039,2588,1683,4562,4515,1863,1666,4481,4662,1909,1463,3960,3973,1602,1332,3617,3658,1460,1357,3676,3686,1421,39682,61376,61376,57566,32964,61376,61376,52315,37032,61376,61376,57069,44451,61376,61376,61376,42864,61376,61376,61376,47220,61376,61376,61376,49405,61376,61376,61376,49152,57986,58169,57510,9754,15490,16346,11815,5028,11612,11550,5549,5183,12530,12428,5313,3912,10066,10078,4390,3144,7859,7928,3290,2906,7653,7516,3272,2440,6364,6581,2511,2464,6440,6417,2848,2269,5968,5981,2576,2207,5770,5856,2637,1820,4884,4899,2151,1685,4502,4426,2003,1585,4181,4189,1693,1446,3873,3842,1565,36236,61376,61376,55781,34648,61376,61376,57442,40030,61376,61376,59864,46766,61376,61376,61362,42323,61376,61376,61376,47278,61376,61376,61376,50094,61376,61376,61376,54393,61376,61376,61376,27738,35986,36191,32585,4689,10462,10666,5111,5045,12570,12653,5311,4019,10284,10213,4295,3236,8138,8189,3354,3065,7875,7785,3112,2371,6241,6242,2614,2483,6368,6549,3045,2221,5582,5618,2751,2364,6011,5985,2861,1945,5134,5028,2332,1701,4427,4456,2006,1702,4618,4570,1977,1448,3817,3824,1670,35118,61376,61376,55995,36090,61376,61376,60222,38273,61376,61376,61322,44298,61376,61376,60972,44679,61376,61376,61376,47726,61376,61376,61376,50926,61376,61376,61376,46858,54341,55144,52901,11689,17402,17521,13834,3832,8917,8790,4198,5440,13184,13173,5657,3996,9765,9805,3901,3267,8633,8546,3753,2454,6334,6408,2630,2418,6236,6224,3090,2104,5422,5362,2540,2632,6475,6530,3101,2553,6433,6494,3018,2329,6093,5881,2778,1912,5057,4997,2324,1910,4810,4843,2297,1597,4139,4127,1824,37293,61376,61376,58073,37569,61376,61376,61271,35969,61376,61376,61376,39353,61376,61376,60228,44466,61376,61376,61376,32805,48948,49266,44953,15991,26842,26145,21100,3478,7583,7315,4846,1744,3969,3819,2190,3392,7993,8108,3855,6086,14614,14518,6225,4075,10163,10082,4311,3436,8763,8927,4008,2421,6246,6104,2892,2309,5895,5808,2693,2564,6320,6357,2846,2747,6992,6989,3241,2670,6687,6758,3001,2376,6068,6068,2726,1814,4481,4412,2116,1817,4256,4289,2057,1610,4198,4143,1839,42097,61376,61376,60620,37395,61376,61376,61376,33536,61376,61376,61376,37239,61376,61376,61251,35014,51770,51553,48464,9496,19859,20044,15696,1731,4108,4170,2500,1173,2886,2930,1732,976,2419,2409,1400,3814,8659,8627,3930,5760,13958,14128,6087,3878,9963,9899,4294,3348,8560,8676,3976,3504,8819,8605,3836,2757,7036,7192,3105,2414,6318,6439,2459,2290,5485,5554,2490,2091,4872,4825,2218,1856,4362,4391,2102,1780,3830,3827,2040,1560,3294,3283,1780,1587,3554,3434,1805,41627,61376,61376,60852,34786,61376,61376,61376,31796,61376,61376,61376,36339,61376,61376,61376,44007,61376,61376,61306,39835,56577,56516,55113,26239,39757,40127,36515,1488,3690,3815,2181,931,2324,2297,1358,3451,8196,8092,3702,6015,11999,12232,6604,4204,9137,8959,4979,3150,7127,7071,3587,2731,6651,6433,3003,2629,6294,6335,2816,2323,5161,5258,2652,2694,5469,5564,3019,2787,5828,5871,3178,2135,4461,4422,2504,2103,4321,4372,2470,1921,4120,4145,2146,1410,2986,3009,1687,40585,61376,61376,59911,34006,61376,61376,61375,31171,61376,61376,61376,35840,61376,61376,61376,42241,61376,61376,61286,44456,61376,61376,61376,46178,61376,61376,60738,20118,26591,26839,24265,1376,3153,3185,1780,4026,9136,9035,4114,6378,13161,13406,7496,4357,9096,9055,5786,3095,6466,6381,4044,2556,5465,5318,3388,2392,5383,5051,3024,2518,5043,5200,3016,2854,5767,5946,3123,2622,5394,5417,2998,2094,4310,4248,2451,2155,4478,4440,2533,1963,4075,4081,2372,1541,3302,3311,1864,37639,61376,61376,55330,33118,61376,61376,61333,30499,61376,61376,61376,34749,61376,61376,61376,40745,61376,61376,61373,42985,61376,61376,61376,43271,61376,61376,60317,7860,15971,16095,11063,2134,4420,4384,2241,5150,10578,10431,4688,6843,14364,14182,7391,4175,8835,8818,5696,3286,6840,6894,4313,3122,6316,6580,3749,2502,5301,5148,3139,2399,4906,4857,2909,2545,5090,5211,2913,2540,5253,5123,3073,1970,4172,4047,2488,1744,3712,3652,2209,2010,4041,4144,2351,1555,3351,3302,1925,32023,61097,61175,49398,32877,61376,61376,60574,29437,61376,61376,61376,33356,61376,61376,61376,37648,61376,61376,61345,40935,61376,61376,61376,41560,60873,60794,59236,5774,11487,11745,7289,2732,5334,5363,2609,4158,8382,8374,3732,6177,13764,13693,6302,4281,8767,8867,5525,3135,6554,6626,4281,3025,6180,6268,3737,2645,5842,5493,3247,2498,5472,5315,3220,2634,5460,5513,3216,2501,5228,5084,3072,2411,4868,4945,2942,1855,3959,3930,2394,1642,3555,3437,2120,1473,3118,3054,1818,31515,61335,61348,50447,27876,61376,61376,58701,28349,61376,61376,61376,31945,61376,61376,61376,36748,61376,61376,61353,36627,58970,59583,58124,12022,22340,22346,16014,4966,10721,10937,5640,3048,6267,6307,2873,2904,6297,6115,2684,6299,14666,14637,6226,3748,8078,8070,4969,2999,6105,6279,3987,3041,6365,6461,3905,2794,5982,5858,3405,2497,5231,5333,3215,2251,4713,4737,2804,2014,4140,4124,2511,2490,5051,5096,3054,1763,3801,3721,2383,1602,3455,3466,2075,1408,2876,2955,1802,29094,61154,61212,48524,24388,61376,61376,57556,26493,60555,60561,60387,24733,52052,51678,49785,28747,51954,51334,48685,28087,48928,49640,46449,5169,12277,11924,7346,3810,8446,8431,4325,3050,5931,6050,2751,2025,4230,4253,1762,6144,14457,14501,6192,3951,8603,8807,4468,2927,6108,6145,3998,2906,6050,5988,3727,2466,5352,5157,3176,2320,5084,4878,3090,2077,4412,4479,2663,1934,4058,4064,2548,2225,4440,4526,2674,1696,3535,3535,2210,1746,3658,3665,2220,1359,2762,2842,1736,27484,61012,61080,46032,24466,61376,61376,54604,14370,36222,36641,32710,9529,22905,22769,18062,12990,27407,27024,21041,6198,12996,13741,8589,2918,6803,6805,3722,2732,5638,5591,2533,3239,6225,6116,2671,1846,3896,3813,1601,5366,12506,12661,5490,3649,8633,8794,3813,2753,5886,5807,3828,2641,5449,5451,3355,2461,5153,5177,3135,2141,4465,4455,2735,2062,4495,4510,2640,1893,3875,4020,2413,1902,3891,3890,2394,1650,3486,3445,2177,1754,3588,3652,2130,1478,3078,3055,1861,26814,59955,60184,44049,21787,54917,55045,45366,8045,20685,20322,15655,7128,17164,17414,12283,4295,9341,9696,5108,6066,12811,12660,9018,3009,6664,6566,2638,4061,8714,8990,5385,3520,7258,7329,4161,1626,3448,3431,1508,5104,11761,11806,5104,3768,9468,9465,3821,2608,5567,5485,3334,2407,4997,5129,3175,2334,4786,4912,2950,2119,4293,4393,2645,2054,4197,4329,2527,1762,3612,3726,2242,1595,3415,3364,2155,1486,3146,3168,1986,1624,3397,3303,2031,1195,2483,2493,1480,9576,21513,20807,13261,12701,31858,32339,24171,2832,6688,7083,3958,3567,8871,8534,4894,2532,5255,5340,2300,3725,8062,8030,4111,3305,6906,6950,2688,2943,6399,6325,2288,1854,3980,3942,1876,1286,2862,2847,1340,4402,10096,10130,4495,3606,8862,8964,3676,2550,5607,5715,2802,2448,4966,5030,3062,2071,4269,4315,2637,1924,3972,4084,2421,1752,3775,3834,2312,1614,3529,3401,2157,1534,3163,3224,2025,1451,3169,3114,1938,1393,2862,2919,1717,1193,2504,2456,1534],"blackByCfaPhase":[64,64,64,64],"sampleCounts":[64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64]}}
