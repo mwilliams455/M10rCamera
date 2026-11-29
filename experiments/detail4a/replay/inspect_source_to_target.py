@@ -22,7 +22,7 @@ def inverse_color_control(capture, neutral, scene_xy, kelvin, current):
         raise ValueError("unrecognised source matrix convention")
     scale = np.ones(3)
     decision = capture.get("m10rPhotoWhiteBalance", {})
-    if decision.get("status") == "APPLIED":
+    if decision.get("status") == "APPLIED" or decision.get("sourceCalibrationApplied") is True:
         scale = array(decision["sourceScaleRGB"], 3)
         if np.any(scale <= 0):
             raise ValueError("physical stream scale must be positive")
