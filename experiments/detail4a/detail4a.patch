@@ -1,0 +1,805 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 5463910..5e68cdc 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29010
++        versionCode 29011
+         buildConfigField 'boolean', 'M10R_PEER_PHOTO_WB',
+                 providers.gradleProperty('m10rPeerPhotoWb').getOrElse('false')
+         // Same-frame selector diagnostics only; source Auto/manual authority is unchanged.
+@@ -60,6 +60,10 @@ android {
+         // DETAIL3D is an opt-in photographic trial; the default keeps EDGE0A.
+         buildConfigField 'boolean', 'M10R_DETAIL3D',
+                 providers.gradleProperty('m10rDetail3D').getOrElse('false')
++        // DETAIL4A replaces the DETAIL3D native call when both are enabled.
++        // Build with -Pm10rDetail4A=false for the exact DETAIL3D control.
++        buildConfigField 'boolean', 'M10R_DETAIL4A',
++                providers.gradleProperty('m10rDetail4A').getOrElse('true')
+         // Build with -Pm10rRenderedColor1A=false for the exact matrix control.
+         buildConfigField 'boolean', 'M10R_RENDERED_COLOR1A',
+                 providers.gradleProperty('m10rRenderedColor1A').getOrElse('true')
+@@ -74,7 +78,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.51-m10r-portable-wb-test'
++        versionName '1.52-m10r-detail4a-test'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/cpp/m10rDetail4A.h b/app/src/main/cpp/m10rDetail4A.h
+new file mode 100644
+index 0000000..d40269f
+--- /dev/null
++++ b/app/src/main/cpp/m10rDetail4A.h
+@@ -0,0 +1,436 @@
++#pragma once
++// DETAIL4A: self-calibrated noise reduction and noise-adaptive coring for the
++// retained DETAIL3D Leica edge pass.
++//
++// Empirical, NOT recovered Leica firmware arithmetic. The M10-R edge kernel,
++// HighEdge scale table, ISO gains and the firmware coring value of 450 are
++// unchanged. What changes is that every stage first measures the noise that
++// is actually present in the rendered frame:
++//
++//   1. Robust noise estimate per brightness level, from the image itself
++//      (median absolute residual, one pass at stride 2). Works for any
++//      camera, ISO, lens or future multi-frame merge without per-model tables.
++//   2. Luma guided filter whose edge threshold is k * measured luma noise, then
++//      a luma-guided chroma filter that only engages where measured chroma
++//      noise exceeds a knee. A clean source falls below both gates.
++//   3. The DETAIL3D edge pass, with its coring threshold raised to
++//      max(450, coringK * measured high-pass noise). On clean input this is
++//      exactly the DETAIL3D threshold, so the edge arithmetic is identical.
++//
++// Header-only so the identical code runs in the JNI wrapper and host tests.
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <thread>
++#include <vector>
++
++namespace m10r_detail4a {
++
++constexpr int NB = 32;            // brightness bins for the noise estimate
++constexpr int HIST = 4096;        // residual histogram buckets per bin
++constexpr int64_t MIN_SAMPLES = 2000;
++constexpr double MAD_TO_SIGMA = 1.4826;
++constexpr double FIRMWARE_CORE = 450.0;
++constexpr double FIRMWARE_RANGE = 551.0;   // DETAIL3D limit 1001 - core 450
++
++struct Options {
++    bool noiseReduction = true;
++    bool adaptiveCoring = true;
++    int lumaRadius = 2;
++    double lumaK = 0.8;
++    double lumaKeep = 0.5;
++    double lumaGate = 1.5;        // 8-bit codes; below this the luma filter is skipped
++    int chromaRadius = 6;
++    double chromaK = 2.0;
++    double chromaKneeLo = 1.5;    // 8-bit chroma noise where the chroma filter starts
++    double chromaKneeHi = 3.0;    // and where it reaches full strength
++    double coringK = 1.75;
++    int threads = 4;
++    int bandRows = 64;
++};
++
++struct Stats {
++    double sigmaY[NB] = {}, sigmaCb[NB] = {}, sigmaCr[NB] = {}, sigmaHp[NB] = {};
++    int64_t samplesY[NB] = {}, samplesHp[NB] = {};
++    bool lumaNrApplied = false, chromaNrApplied = false;
++    double coreMin = FIRMWARE_CORE, coreMax = FIRMWARE_CORE;
++    int64_t affected = 0;
++    double nrMs = 0.0, edgeMs = 0.0;
++    int64_t scratchBytes = 0;
++};
++
++// ---------------------------------------------------------------- helpers
++inline double srgbDecode(int i) {
++    const double e = i / 255.0;
++    return e <= 0.04045 ? e / 12.92 : std::pow((e + 0.055) / 1.055, 2.4);
++}
++inline uint8_t srgbEncode8(double linear) {
++    double v = std::max(0.0, std::min(1.0, linear));
++    double e = v <= 0.0031308 ? 12.92 * v : 1.055 * std::pow(v, 1.0 / 2.4) - 0.055;
++    int q = static_cast<int>(std::floor(std::max(0.0, std::min(1.0, e)) * 255.0 + 0.5));
++    return static_cast<uint8_t>(std::max(0, std::min(255, q)));
++}
++inline uint8_t round8(double v) {
++    const double r = std::floor(v + 0.5);
++    return static_cast<uint8_t>(r < 0.0 ? 0 : (r > 255.0 ? 255 : r));
++}
++
++template <class F>
++inline void parallelFor(int n, int threads, F&& f) {
++    const int nt = std::max(1, std::min(threads, n));
++    if (nt == 1) { for (int i = 0; i < n; ++i) f(i, 0); return; }
++    std::atomic<int> next(0);
++    std::vector<std::thread> ts;
++    ts.reserve(static_cast<size_t>(nt));
++    for (int t = 0; t < nt; ++t) {
++        ts.emplace_back([&, t] {
++            for (int i = next.fetch_add(1); i < n; i = next.fetch_add(1)) f(i, t);
++        });
++    }
++    for (auto& th : ts) th.join();
++}
++
++// Robust per-bin sigma from residual histograms: median |r| * 1.4826, bins with
++// too few samples interpolated linearly from valid neighbours (constant beyond
++// the ends), then a [1 2 1]/4 smoothing with replicated edges.
++inline void sigmaFromHistograms(const std::vector<int64_t>& hist, double bucketScale,
++                                double* sigma, int64_t* samples) {
++    double raw[NB];
++    bool valid[NB];
++    int nvalid = 0;
++    for (int b = 0; b < NB; ++b) {
++        const int64_t* h = &hist[static_cast<size_t>(b) * HIST];
++        int64_t n = 0;
++        for (int q = 0; q < HIST; ++q) n += h[q];
++        if (samples) samples[b] = n;
++        valid[b] = n >= MIN_SAMPLES;
++        raw[b] = 0.0;
++        if (!valid[b]) continue;
++        const int64_t target = (n - 1) / 2;
++        int64_t cum = 0;
++        int q = 0;
++        for (; q < HIST; ++q) { cum += h[q]; if (cum > target) break; }
++        raw[b] = MAD_TO_SIGMA * (std::min(q, HIST - 1) + 0.5) / bucketScale;
++        ++nvalid;
++    }
++    if (nvalid == 0) { for (int b = 0; b < NB; ++b) sigma[b] = 0.0; return; }
++    double filled[NB];
++    for (int b = 0; b < NB; ++b) {
++        if (valid[b]) { filled[b] = raw[b]; continue; }
++        int lo = b - 1; while (lo >= 0 && !valid[lo]) --lo;
++        int hi = b + 1; while (hi < NB && !valid[hi]) ++hi;
++        if (lo < 0) filled[b] = raw[hi];
++        else if (hi >= NB) filled[b] = raw[lo];
++        else filled[b] = raw[lo] + (raw[hi] - raw[lo]) * (b - lo) / static_cast<double>(hi - lo);
++    }
++    for (int b = 0; b < NB; ++b) {
++        const double l = filled[std::max(0, b - 1)], c = filled[b], r = filled[std::min(NB - 1, b + 1)];
++        sigma[b] = 0.25 * l + 0.5 * c + 0.25 * r;
++    }
++}
++
++// Linear interpolation of bin centres; clamped at both ends (numpy.interp).
++inline double lookup(const double* sigma, double level, double lo, double hi) {
++    double x = (level - lo) / (hi - lo) * NB - 0.5;
++    if (!(x > 0.0)) return sigma[0];
++    if (x >= NB - 1) return sigma[NB - 1];
++    const int i = static_cast<int>(x);
++    const double f = x - i;
++    return sigma[i] * (1.0 - f) + sigma[i + 1] * f;
++}
++
++inline int levelBin(double level, double lo, double hi) {
++    int b = static_cast<int>((level - lo) / (hi - lo) * NB);
++    return std::max(0, std::min(NB - 1, b));
++}
++
++// Separable normalized box filter, radius r, replicated edges. Planes are
++// float to bound memory; running sums accumulate in double.
++inline void boxFilter(const float* in, float* out, float* tmp, int w, int h, int r) {
++    const double norm = 1.0 / (2 * r + 1);
++    for (int y = 0; y < h; ++y) {
++        const float* row = in + static_cast<size_t>(y) * w;
++        float* t = tmp + static_cast<size_t>(y) * w;
++        double s = 0.0;
++        for (int k = -r; k <= r; ++k) s += row[std::max(0, std::min(w - 1, k))];
++        for (int x = 0; x < w; ++x) {
++            t[x] = static_cast<float>(s * norm);
++            s += static_cast<double>(row[std::min(w - 1, x + r + 1)]) - row[std::max(0, x - r)];
++        }
++    }
++    std::vector<double> acc(static_cast<size_t>(w), 0.0);
++    for (int k = -r; k <= r; ++k) {
++        const float* t = tmp + static_cast<size_t>(std::max(0, std::min(h - 1, k))) * w;
++        for (int x = 0; x < w; ++x) acc[x] += t[x];
++    }
++    for (int y = 0; y < h; ++y) {
++        float* o = out + static_cast<size_t>(y) * w;
++        const float* add = tmp + static_cast<size_t>(std::min(h - 1, y + r + 1)) * w;
++        const float* sub = tmp + static_cast<size_t>(std::max(0, y - r)) * w;
++        for (int x = 0; x < w; ++x) {
++            o[x] = static_cast<float>(acc[x] * norm);
++            acc[x] += static_cast<double>(add[x]) - sub[x];
++        }
++    }
++}
++
++struct Ycc { double y, cb, cr; };
++inline Ycc toYcc(const uint8_t* p) {
++    const double R = p[0], G = p[1], B = p[2];
++    return { 0.299 * R + 0.587 * G + 0.114 * B,
++             -0.168736 * R - 0.331264 * G + 0.5 * B,
++             0.5 * R - 0.418688 * G - 0.081312 * B };
++}
++
++// --------------------------------------------------------- noise reduction
++inline void noiseReduce(uint8_t* base, int w, int h, int stride, const Options& o, Stats& st) {
++    // Immutable copy of the input so bands never read already-filtered rows.
++    std::vector<uint8_t> src(static_cast<size_t>(w) * h * 3);
++    for (int y = 0; y < h; ++y) {
++        const uint8_t* row = base + static_cast<size_t>(y) * stride;
++        uint8_t* d = &src[static_cast<size_t>(y) * w * 3];
++        for (int x = 0; x < w; ++x) { d[3 * x] = row[4 * x]; d[3 * x + 1] = row[4 * x + 1]; d[3 * x + 2] = row[4 * x + 2]; }
++    }
++    auto ycc = [&](int x, int y) { return toYcc(&src[(static_cast<size_t>(y) * w + x) * 3]); };
++
++    // 1. Noise per luma level: residual against the 3x3 mean, interior pixels
++    //    at even coordinates, scaled by 1/sqrt(8/9) for white-noise sigma.
++    const int nt = std::max(1, o.threads);
++    std::vector<std::vector<int64_t>> hy(nt, std::vector<int64_t>(NB * HIST)),
++            hcb(nt, std::vector<int64_t>(NB * HIST)), hcr(nt, std::vector<int64_t>(NB * HIST));
++    const double resScale = 1.0 / std::sqrt(8.0 / 9.0);
++    const int rowsS = (h - 4 + 1) / 2;   // y = 2,4,...,h-3
++    parallelFor(std::max(0, rowsS), nt, [&](int i, int t) {
++        const int y = 2 + 2 * i;
++        if (y > h - 3) return;
++        for (int x = 2; x <= w - 3; x += 2) {
++            double sy = 0, scb = 0, scr = 0;
++            for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
++                const Ycc v = ycc(x + dx, y + dy); sy += v.y; scb += v.cb; scr += v.cr;
++            }
++            const Ycc c = ycc(x, y);
++            const int b = levelBin(c.y, 0.0, 256.0);
++            auto put = [&](std::vector<int64_t>& hh, double r) {
++                const int q = static_cast<int>(std::min<double>(HIST - 1, std::fabs(r) * resScale * 16.0));
++                hh[static_cast<size_t>(b) * HIST + q]++;
++            };
++            put(hy[t], c.y - sy / 9.0); put(hcb[t], c.cb - scb / 9.0); put(hcr[t], c.cr - scr / 9.0);
++        }
++    });
++    for (int t = 1; t < nt; ++t) for (int i = 0; i < NB * HIST; ++i) {
++        hy[0][i] += hy[t][i]; hcb[0][i] += hcb[t][i]; hcr[0][i] += hcr[t][i];
++    }
++    sigmaFromHistograms(hy[0], 16.0, st.sigmaY, st.samplesY);
++    sigmaFromHistograms(hcb[0], 16.0, st.sigmaCb, nullptr);
++    sigmaFromHistograms(hcr[0], 16.0, st.sigmaCr, nullptr);
++
++    double maxY = 0.0, maxC = 0.0;
++    for (int b = 0; b < NB; ++b) {
++        maxY = std::max(maxY, st.sigmaY[b]);
++        maxC = std::max(maxC, std::max(st.sigmaCb[b], st.sigmaCr[b]));
++    }
++    st.lumaNrApplied = maxY >= o.lumaGate;
++    st.chromaNrApplied = maxC > o.chromaKneeLo;
++    if (!st.lumaNrApplied && !st.chromaNrApplied) return;
++
++    // 2. Band-parallel guided filters. Each band reads a halo large enough that
++    //    its output rows equal a full-frame evaluation with replicated edges.
++    const int r = std::max(1, o.lumaRadius), rc = std::max(1, o.chromaRadius);
++    const int halo = 2 * r + 2 * rc + 1;
++    const int bandRows = std::max(16, o.bandRows);
++    const int bands = (h + bandRows - 1) / bandRows;
++    const size_t planeMax = static_cast<size_t>(bandRows + 2 * halo) * w;
++    constexpr int PLANES = 13;
++    std::vector<std::vector<float>> scratch(nt, std::vector<float>(planeMax * PLANES));
++    st.scratchBytes = static_cast<int64_t>(src.size()) +
++            static_cast<int64_t>(nt) * static_cast<int64_t>(planeMax * PLANES * sizeof(float));
++
++    parallelFor(bands, nt, [&](int band, int t) {
++        const int y0 = band * bandRows, y1 = std::min(h, y0 + bandRows);
++        const int e0 = std::max(0, y0 - halo), e1 = std::min(h, y1 + halo);
++        const int eh = e1 - e0;
++        const size_t n = static_cast<size_t>(eh) * w;
++        float* P = scratch[t].data();
++        float *Y = P, *Cb = P + n, *Cr = P + 2 * n, *tmp = P + 3 * n,
++               *m1 = P + 4 * n, *m2 = P + 5 * n, *A = P + 6 * n, *B = P + 7 * n,
++               *Yn = P + 8 * n, *mG = P + 9 * n, *vG = P + 10 * n, *mC = P + 11 * n, *cv = P + 12 * n;
++        for (int y = 0; y < eh; ++y) for (int x = 0; x < w; ++x) {
++            const Ycc v = ycc(x, e0 + y); const size_t i = static_cast<size_t>(y) * w + x;
++            Y[i] = static_cast<float>(v.y); Cb[i] = static_cast<float>(v.cb); Cr[i] = static_cast<float>(v.cr);
++        }
++        // Luma: self-guided filter, eps = (lumaK * sigmaY(mean))^2.
++        if (st.lumaNrApplied) {
++            for (size_t i = 0; i < n; ++i) A[i] = static_cast<float>(static_cast<double>(Y[i]) * Y[i]);
++            boxFilter(Y, m1, tmp, w, eh, r);
++            boxFilter(A, m2, tmp, w, eh, r);
++            for (size_t i = 0; i < n; ++i) {
++                const double mean = m1[i];
++                const double var = std::max(0.0, m2[i] - mean * mean);
++                const double s = o.lumaK * lookup(st.sigmaY, mean, 0.0, 256.0);
++                const double a = var / (var + s * s + 1e-6);
++                A[i] = static_cast<float>(a); B[i] = static_cast<float>(mean - a * mean);
++            }
++            boxFilter(A, m1, tmp, w, eh, r);
++            boxFilter(B, m2, tmp, w, eh, r);
++            for (size_t i = 0; i < n; ++i) {
++                const double f = static_cast<double>(m1[i]) * Y[i] + m2[i];
++                Yn[i] = static_cast<float>(f + o.lumaKeep * (Y[i] - f));
++            }
++        } else {
++            std::memcpy(Yn, Y, n * sizeof(float));
++        }
++        // Chroma: guided by the filtered luma, gated per level by measured chroma noise.
++        if (st.chromaNrApplied) {
++            for (size_t i = 0; i < n; ++i) A[i] = static_cast<float>(static_cast<double>(Yn[i]) * Yn[i]);
++            boxFilter(Yn, mG, tmp, w, eh, rc);
++            boxFilter(A, vG, tmp, w, eh, rc);
++            for (size_t i = 0; i < n; ++i) {
++                const double mg = mG[i];
++                vG[i] = static_cast<float>(std::max(0.0, vG[i] - mg * mg));
++            }
++            float* C[2] = {Cb, Cr};
++            const double* sC[2] = {st.sigmaCb, st.sigmaCr};
++            for (int c = 0; c < 2; ++c) {
++                for (size_t i = 0; i < n; ++i) A[i] = static_cast<float>(static_cast<double>(Yn[i]) * C[c][i]);
++                boxFilter(C[c], mC, tmp, w, eh, rc);
++                boxFilter(A, cv, tmp, w, eh, rc);
++                for (size_t i = 0; i < n; ++i) {
++                    const double s = o.chromaK * lookup(st.sigmaY, mG[i], 0.0, 256.0);
++                    const double mg = mG[i], mc = mC[i];
++                    const double a = (cv[i] - mg * mc) / (static_cast<double>(vG[i]) + s * s + 1e-6);
++                    A[i] = static_cast<float>(a); B[i] = static_cast<float>(mc - a * mg);
++                }
++                boxFilter(A, m1, tmp, w, eh, rc);
++                boxFilter(B, m2, tmp, w, eh, rc);
++                const double span = std::max(1e-9, o.chromaKneeHi - o.chromaKneeLo);
++                for (size_t i = 0; i < n; ++i) {
++                    const double f = static_cast<double>(m1[i]) * Yn[i] + m2[i];
++                    double wgt = (lookup(sC[c], Y[i], 0.0, 256.0) - o.chromaKneeLo) / span;
++                    wgt = std::max(0.0, std::min(1.0, wgt));
++                    C[c][i] = static_cast<float>(C[c][i] + wgt * (f - C[c][i]));
++                }
++            }
++        }
++        for (int y = y0; y < y1; ++y) {
++            uint8_t* row = base + static_cast<size_t>(y) * stride;
++            const size_t ro = static_cast<size_t>(y - e0) * w;
++            for (int x = 0; x < w; ++x) {
++                const size_t i = ro + x;
++                const double yy = Yn[i], cb = Cb[i], cr = Cr[i];
++                row[4 * x]     = round8(yy + 1.402 * cr);
++                row[4 * x + 1] = round8(yy - 0.344136 * cb - 0.714136 * cr);
++                row[4 * x + 2] = round8(yy + 1.772 * cb);
++            }
++        }
++    });
++}
++
++// ---------------------------------------------------------------- edge pass
++// DETAIL3D arithmetic (m10rRender.cpp nativeEdgePass) with a per-level core.
++inline int64_t edgePass(uint8_t* base, int w, int h, int stride, int iso,
++                        const uint16_t* scaleTable, const Options& o, Stats& st) {
++    double decode[256];
++    for (int i = 0; i < 256; ++i) decode[i] = srgbDecode(i);
++    std::vector<uint16_t> y14(static_cast<size_t>(w) * h);
++    const int nt = std::max(1, o.threads);
++    parallelFor(h, nt, [&](int y, int) {
++        const uint8_t* row = base + static_cast<size_t>(y) * stride;
++        for (int x = 0; x < w; ++x) {
++            const uint8_t* p = row + x * 4;
++            double yy = (1224.0 * decode[p[0]] + 2404.0 * decode[p[1]] + 467.0 * decode[p[2]]) / 4096.0;
++            yy = std::max(0.0, std::min(1.0, yy));
++            y14[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(std::floor(yy * 16383.0 + 0.5));
++        }
++    });
++    constexpr int kc = 316, ka = -46, kd = -4, kb = -20, ko = -3, kk = -3;
++    auto highPass = [&](int x, int y) -> double {
++        auto Y = [&](int dx, int dy) -> int64_t { return y14[static_cast<size_t>(y + dy) * w + (x + dx)]; };
++        int64_t sum = 0;
++        sum += kc * Y(0, 0);
++        sum += ka * (Y(-1, 0) + Y(1, 0) + Y(0, -1) + Y(0, 1));
++        sum += kd * (Y(-1, -1) + Y(1, -1) + Y(-1, 1) + Y(1, 1));
++        sum += kb * (Y(-2, 0) + Y(2, 0) + Y(0, -2) + Y(0, 2));
++        sum += ko * (Y(-2, -1) + Y(-2, 1) + Y(2, -1) + Y(2, 1) + Y(-1, -2) + Y(1, -2) + Y(-1, 2) + Y(1, 2));
++        sum += kk * (Y(-2, -2) + Y(2, -2) + Y(-2, 2) + Y(2, 2));
++        return sum / 256.0;
++    };
++
++    std::vector<double> core(16384, FIRMWARE_CORE);
++    if (o.adaptiveCoring) {
++        std::vector<std::vector<int64_t>> hh(nt, std::vector<int64_t>(NB * HIST));
++        const int rowsS = (h - 4 + 1) / 2;
++        parallelFor(std::max(0, rowsS), nt, [&](int i, int t) {
++            const int y = 2 + 2 * i;
++            if (y > h - 3) return;
++            for (int x = 2; x <= w - 3; x += 2) {
++                const int b = levelBin(y14[static_cast<size_t>(y) * w + x], 0.0, 16384.0);
++                const int q = static_cast<int>(std::min<double>(HIST - 1, std::fabs(highPass(x, y))));
++                hh[t][static_cast<size_t>(b) * HIST + q]++;
++            }
++        });
++        for (int t = 1; t < nt; ++t) for (int i = 0; i < NB * HIST; ++i) hh[0][i] += hh[t][i];
++        sigmaFromHistograms(hh[0], 1.0, st.sigmaHp, st.samplesHp);
++        st.coreMin = 1e30; st.coreMax = 0.0;
++        for (int v = 0; v < 16384; ++v) {
++            core[v] = std::max(FIRMWARE_CORE, o.coringK * lookup(st.sigmaHp, v, 0.0, 16384.0));
++            st.coreMin = std::min(st.coreMin, core[v]);
++            st.coreMax = std::max(st.coreMax, core[v]);
++        }
++    }
++
++    const double synthGain = iso <= 160 ? (5400.0 / 4096.0) : (iso <= 640 ? 1.0 : (3700.0 / 4096.0));
++    const double hfRecordGain = iso <= 160 ? (160.0 / 256.0) : (iso <= 640 ? (128.0 / 256.0) : (80.0 / 256.0));
++    std::vector<int64_t> affected(static_cast<size_t>(nt), 0);
++    const int rows = std::max(0, h - 4);
++    parallelFor(rows, nt, [&](int i, int t) {
++        const int y = 2 + i;
++        uint8_t* row = base + static_cast<size_t>(y) * stride;
++        int64_t local = 0;
++        for (int x = 2; x < w - 2; ++x) {
++            const double hp = highPass(x, y);
++            const double mag = std::fabs(hp);
++            const double oldY = y14[static_cast<size_t>(y) * w + x];
++            const double c = core[static_cast<int>(oldY)];
++            if (mag <= c) continue;
++            const double shaped = std::min(mag, c + FIRMWARE_RANGE) - c;
++            if (shaped <= 0.0) continue;
++            if (oldY <= 1.0) continue;
++            const int scaleIdx = std::max(0, std::min(16383, static_cast<int>(oldY)));
++            const double edgeScale = scaleTable[scaleIdx] / 1023.0;
++            const double delta = (hp < 0.0 ? -shaped : shaped) * synthGain * edgeScale * hfRecordGain;
++            const double newY = std::max(0.0, std::min(16383.0, oldY + delta));
++            if (std::fabs(newY - oldY) < 0.5) continue;
++            const double ratio = newY / oldY;
++            uint8_t* p = row + x * 4;
++            p[0] = srgbEncode8(decode[p[0]] * ratio);
++            p[1] = srgbEncode8(decode[p[1]] * ratio);
++            p[2] = srgbEncode8(decode[p[2]] * ratio);
++            local++;
++        }
++        affected[static_cast<size_t>(t)] += local;
++    });
++    int64_t total = 0;
++    for (auto v : affected) total += v;
++    st.affected = total;
++    return total;
++}
++
++// Entry point. base is RGBA_8888 with the given row stride in bytes.
++inline int64_t run(uint8_t* base, int w, int h, int stride, int iso,
++                   const uint16_t* scaleTable, const Options& o, Stats& st) {
++    if (!base || !scaleTable || w < 5 || h < 5) return -2;
++    using clk = std::chrono::steady_clock;
++    const auto t0 = clk::now();
++    if (o.noiseReduction) noiseReduce(base, w, h, stride, o, st);
++    const auto t1 = clk::now();
++    const int64_t affected = edgePass(base, w, h, stride, iso, scaleTable, o, st);
++    const auto t2 = clk::now();
++    st.nrMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
++    st.edgeMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
++    return affected;
++}
++
++}  // namespace m10r_detail4a
+diff --git a/app/src/main/cpp/m10rRender.cpp b/app/src/main/cpp/m10rRender.cpp
+index 0ea794f..2375c3b 100644
+--- a/app/src/main/cpp/m10rRender.cpp
++++ b/app/src/main/cpp/m10rRender.cpp
+@@ -1,5 +1,6 @@
+ #include "m10rOutputGamut1A.h"
+ #include "m10rToneCal1A.h"
++#include "m10rDetail4A.h"
+ #include <jni.h>
+ #include <android/bitmap.h>
+ #include <algorithm>
+@@ -844,6 +845,68 @@ Java_com_particlesdevs_photoncamera_m10r_M10RNativeRenderer_nativeEdgePass(
+ }
+ 
+ 
++// DETAIL4A: self-calibrated noise reduction and noise-adaptive coring around
++// the unchanged DETAIL3D edge arithmetic (see m10rDetail4A.h). Options are
++// read from jopts (DETAIL4A_OPTION_* layout in M10RDetail4A.java); results
++// are written to jstats. Returns affected pixels, or a negative error.
++extern "C" JNIEXPORT jlong JNICALL
++Java_com_particlesdevs_photoncamera_m10r_M10RNativeRenderer_nativeDetailPass4A(
++        JNIEnv* env, jclass, jobject bitmap, jint iso, jdoubleArray jopts, jdoubleArray jstats) {
++    constexpr int OPTION_COUNT = 13;
++    constexpr int NB = m10r_detail4a::NB;
++    constexpr int STATS_HEADER = 16;
++    if (!bitmap || !jopts || !jstats) return -20;
++    if (env->GetArrayLength(jopts) < OPTION_COUNT || env->GetArrayLength(jstats) < STATS_HEADER + 4 * NB) return -21;
++    jdouble opt[OPTION_COUNT];
++    env->GetDoubleArrayRegion(jopts, 0, OPTION_COUNT, opt);
++    for (double v : opt) if (!std::isfinite(v)) return -22;
++    m10r_detail4a::Options o;
++    o.noiseReduction = opt[0] != 0.0;
++    o.adaptiveCoring = opt[1] != 0.0;
++    o.lumaRadius = std::max(1, std::min(8, static_cast<int>(opt[2])));
++    o.lumaK = std::max(0.0, opt[3]);
++    o.lumaKeep = std::max(0.0, std::min(1.0, opt[4]));
++    o.lumaGate = std::max(0.0, opt[5]);
++    o.chromaRadius = std::max(1, std::min(16, static_cast<int>(opt[6])));
++    o.chromaK = std::max(0.0, opt[7]);
++    o.chromaKneeLo = std::max(0.0, opt[8]);
++    o.chromaKneeHi = std::max(o.chromaKneeLo + 1e-6, opt[9]);
++    o.coringK = std::max(0.0, opt[10]);
++    o.threads = std::max(1, std::min(THREADS, static_cast<int>(opt[11])));
++    o.bandRows = std::max(16, std::min(512, static_cast<int>(opt[12])));
++
++    AndroidBitmapInfo info{};
++    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return -1;
++    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || info.width < 5 || info.height < 5) return -2;
++    void* rawPixels = nullptr;
++    if (AndroidBitmap_lockPixels(env, bitmap, &rawPixels) != ANDROID_BITMAP_RESULT_SUCCESS || !rawPixels) return -3;
++    m10r_detail4a::Stats st;
++    const int64_t affected = m10r_detail4a::run(static_cast<uint8_t*>(rawPixels),
++            static_cast<int>(info.width), static_cast<int>(info.height), static_cast<int>(info.stride),
++            iso, kM10RHighEdgeScale, o, st);
++    AndroidBitmap_unlockPixels(env, bitmap);
++
++    jdouble out[STATS_HEADER + 4 * NB] = {};
++    out[0] = 1.0;  // stats layout revision
++    out[1] = st.lumaNrApplied ? 1.0 : 0.0;
++    out[2] = st.chromaNrApplied ? 1.0 : 0.0;
++    out[3] = st.coreMin;
++    out[4] = st.coreMax;
++    out[5] = static_cast<double>(st.affected);
++    out[6] = st.nrMs;
++    out[7] = st.edgeMs;
++    out[8] = static_cast<double>(st.scratchBytes);
++    for (int b = 0; b < NB; ++b) {
++        out[STATS_HEADER + b] = st.sigmaY[b];
++        out[STATS_HEADER + NB + b] = st.sigmaCb[b];
++        out[STATS_HEADER + 2 * NB + b] = st.sigmaCr[b];
++        out[STATS_HEADER + 3 * NB + b] = st.sigmaHp[b];
++    }
++    env->SetDoubleArrayRegion(jstats, 0, STATS_HEADER + 4 * NB, out);
++    return static_cast<jlong>(affected);
++}
++
++
+ // RENDER1H TRANSFER1A diagnostic only.
+ // Input is the already-formed WORKING1A bitmap AFTER the frozen EDGE1A path.
+ // Every channel is decoded with the exact inverse of the textbook sRGB OETF
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDetail4A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDetail4A.java
+new file mode 100644
+index 0000000..17803db
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDetail4A.java
+@@ -0,0 +1,121 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * DETAIL4A: self-calibrated noise reduction and noise-adaptive coring around the
++ * unchanged DETAIL3D edge arithmetic (native core: m10rDetail4A.h).
++ *
++ * Phone sensors deliver several times the noise of the M10-R's full-frame sensor
++ * at the same ISO. The firmware edge pass cores at a fixed 450/16383, which a
++ * single phone RAW frame exceeds, so DETAIL3D sharpened the noise itself. DETAIL4A
++ * measures the noise in each rendered frame, removes it in proportion, and raises
++ * the coring threshold only above the measured residual noise. A source whose
++ * measured noise is below every gate is rendered exactly as DETAIL3D.
++ *
++ * Empirical image processing, not recovered Leica firmware arithmetic.
++ */
++final class M10RDetail4A {
++    static final String REVISION = "M10R_DETAIL4A_SELF_CALIBRATED_NR_ADAPTIVE_CORING";
++    static final int BINS = 32;
++    static final int STATS_HEADER = 16;
++    static final int STATS_LENGTH = STATS_HEADER + 4 * BINS;
++
++    // Option vector layout shared with nativeDetailPass4A in m10rRender.cpp.
++    static final int OPT_NOISE_REDUCTION = 0;
++    static final int OPT_ADAPTIVE_CORING = 1;
++    static final int OPT_LUMA_RADIUS = 2;
++    static final int OPT_LUMA_K = 3;
++    static final int OPT_LUMA_KEEP = 4;
++    static final int OPT_LUMA_GATE = 5;
++    static final int OPT_CHROMA_RADIUS = 6;
++    static final int OPT_CHROMA_K = 7;
++    static final int OPT_CHROMA_KNEE_LO = 8;
++    static final int OPT_CHROMA_KNEE_HI = 9;
++    static final int OPT_CORING_K = 10;
++    static final int OPT_THREADS = 11;
++    static final int OPT_BAND_ROWS = 12;
++    static final int OPTION_COUNT = 13;
++
++    private M10RDetail4A() {}
++
++    /** Defaults tuned on the 1.51 Xiaomi 15 Ultra indoor ISO 1000 capture; same as m10rDetail4A.h. */
++    static double[] defaultOptions() {
++        double[] o = new double[OPTION_COUNT];
++        o[OPT_NOISE_REDUCTION] = 1;
++        o[OPT_ADAPTIVE_CORING] = 1;
++        o[OPT_LUMA_RADIUS] = 2;
++        o[OPT_LUMA_K] = 0.8;
++        o[OPT_LUMA_KEEP] = 0.5;
++        o[OPT_LUMA_GATE] = 1.5;
++        o[OPT_CHROMA_RADIUS] = 6;
++        o[OPT_CHROMA_K] = 2.0;
++        o[OPT_CHROMA_KNEE_LO] = 1.5;
++        o[OPT_CHROMA_KNEE_HI] = 3.0;
++        o[OPT_CORING_K] = 1.75;
++        o[OPT_THREADS] = 4;
++        o[OPT_BAND_ROWS] = 64;
++        return o;
++    }
++
++    static double[] newStats() {
++        return new double[STATS_LENGTH];
++    }
++
++    /** Sidecar block. Executed is false for DETAIL3D control builds and failed passes. */
++    static JSONObject diagnostics(boolean requested, boolean executed, double[] options, double[] stats)
++            throws JSONException {
++        JSONObject d = new JSONObject()
++                .put("revision", REVISION)
++                .put("requested", requested)
++                .put("executed", executed)
++                .put("empiricalNotFirmware", true)
++                .put("edgeArithmeticUnchangedFromDetail3D", true)
++                .put("firmwareCoringFloor", 450)
++                .put("noiseEstimate", "median_abs_residual_x1.4826_per_brightness_bin_stride2_from_rendered_frame")
++                .put("perModelTuningTables", false);
++        if (options != null && options.length >= OPTION_COUNT) {
++            d.put("options", new JSONObject()
++                    .put("noiseReduction", options[OPT_NOISE_REDUCTION] != 0)
++                    .put("adaptiveCoring", options[OPT_ADAPTIVE_CORING] != 0)
++                    .put("lumaRadius", (int) options[OPT_LUMA_RADIUS])
++                    .put("lumaK", options[OPT_LUMA_K])
++                    .put("lumaKeep", options[OPT_LUMA_KEEP])
++                    .put("lumaGate", options[OPT_LUMA_GATE])
++                    .put("chromaRadius", (int) options[OPT_CHROMA_RADIUS])
++                    .put("chromaK", options[OPT_CHROMA_K])
++                    .put("chromaKneeLo", options[OPT_CHROMA_KNEE_LO])
++                    .put("chromaKneeHi", options[OPT_CHROMA_KNEE_HI])
++                    .put("coringK", options[OPT_CORING_K])
++                    .put("threads", (int) options[OPT_THREADS])
++                    .put("bandRows", (int) options[OPT_BAND_ROWS]));
++        }
++        if (!executed || stats == null || stats.length < STATS_LENGTH || stats[0] != 1.0) {
++            return d.put("statsAvailable", false);
++        }
++        return d.put("statsAvailable", true)
++                .put("lumaNoiseReductionApplied", stats[1] != 0)
++                .put("chromaNoiseReductionApplied", stats[2] != 0)
++                .put("coreMinY14", stats[3])
++                .put("coreMaxY14", stats[4])
++                .put("affectedPixels", (long) stats[5])
++                .put("noiseReductionMs", stats[6])
++                .put("edgeMs", stats[7])
++                .put("scratchBytes", (long) stats[8])
++                .put("sigmaBinsCoordinate", "luma_8bit_sRGB_coded_0_256_in_32_bins")
++                .put("sigmaY8", bins(stats, 0))
++                .put("sigmaCb8", bins(stats, 1))
++                .put("sigmaCr8", bins(stats, 2))
++                .put("sigmaHighPassY14", bins(stats, 3))
++                .put("sigmaHighPassBinsCoordinate", "Y14_0_16384_in_32_bins");
++    }
++
++    private static JSONArray bins(double[] stats, int plane) throws JSONException {
++        JSONArray a = new JSONArray();
++        int base = STATS_HEADER + plane * BINS;
++        for (int i = 0; i < BINS; i++) a.put(Math.round(stats[base + i] * 1000.0) / 1000.0);
++        return a;
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index 492f99d..e175c99 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -49,6 +49,8 @@ public final class M10RNativeRenderer {
+             double[] workingToSrgb, int[] toneTable, int[] dgTable,
+             int[] argbOut, long[] exactCounts, boolean cc1BeforeDg);
+     private static native long nativeEdgePass(Bitmap bitmap, int iso);
++    private static native long nativeDetailPass4A(Bitmap bitmap, int iso,
++            double[] options, double[] stats);
+     private static native long nativeInverseSrgbTransfer(Bitmap bitmap);
+ 
+     public static final String SCHEMA =
+@@ -841,11 +843,19 @@ public final class M10RNativeRenderer {
+             // experimental; no native coefficients or colour stages change.
+             timing3E.next("detail3D");
+             final Bitmap detailBitmap = bitmap;
++            // DETAIL4A: measure this frame's noise, reduce it in proportion and
++            // core the unchanged DETAIL3D edge arithmetic above the residual.
++            final boolean detail4ARequested = BuildConfig.M10R_DETAIL3D && BuildConfig.M10R_DETAIL4A;
++            final double[] detail4AOptions = M10RDetail4A.defaultOptions();
++            final double[] detail4AStats = M10RDetail4A.newStats();
+             M10RDetail3D.Result detail3D = M10RDetail3D.run(BuildConfig.M10R_DETAIL3D,
+                     captureResult.get(CaptureResult.SENSOR_SENSITIVITY),
+-                    iso -> nativeEdgePass(detailBitmap, iso));
++                    iso -> detail4ARequested
++                            ? nativeDetailPass4A(detailBitmap, iso, detail4AOptions, detail4AStats)
++                            : nativeEdgePass(detailBitmap, iso));
+             int edgeIso = detail3D.iso;
+             boolean edgeExecuted = detail3D.executed;
++            boolean detail4AExecuted = detail4ARequested && edgeExecuted;
+             long edgeAffectedPixels = detail3D.affectedPixels;
+             double edgeElapsedMs = detail3D.elapsedMs;
+             timing3E.next("outputMetadata");
+@@ -868,6 +878,7 @@ public final class M10RNativeRenderer {
+             double transferElapsedMs = 0.0;
+             d.put("renderLook", "RENDER2G_YATOPOLOGY1A_GAMUT1A_TONECAL1A_MFM1D"
+                     + (edgeExecuted ? "_DETAIL3D_EXPERIMENTAL" : "_EDGE0A")
++                    + (detail4AExecuted ? "_DETAIL4A" : "")
+                     + (renderedColor.applied ? "_RENDEREDCC1A" : "")
+                     + "_CONTRAST4B_" + contrast4B.firmwareToneName);
+             d.put("colorRecon1A", new JSONObject()
+@@ -1010,6 +1021,9 @@ public final class M10RNativeRenderer {
+             d.put("edgeKernelWeightedSum", 0);
+             d.put("edgeKernelShiftCandidate", 8);
+             d.put("edgeCoringCandidate", 450);
++            d.put("edgeCoringAdaptive", detail4AExecuted);
++            d.put("detail4A", M10RDetail4A.diagnostics(detail4ARequested, detail4AExecuted,
++                    detail4AOptions, detail4AStats));
+             d.put("edgeLimitCandidate", 1001);
+             d.put("edgeIso", edgeIso);
+             d.put("edgeSynthesisGainQ12", edgeIso <= 160 ? 5400 : (edgeIso <= 640 ? 4096 : 3700));
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDetail4ATest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDetail4ATest.java
+new file mode 100644
+index 0000000..c12a8f9
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDetail4ATest.java
+@@ -0,0 +1,65 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import org.json.JSONObject;
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public class M10RDetail4ATest {
++    @Test public void defaultOptionsMatchNativeHeaderDefaults() {
++        double[] o = M10RDetail4A.defaultOptions();
++        assertEquals(M10RDetail4A.OPTION_COUNT, o.length);
++        // Same values as m10r_detail4a::Options in m10rDetail4A.h.
++        double[] expected = {1, 1, 2, 0.8, 0.5, 1.5, 6, 2.0, 1.5, 3.0, 1.75, 4, 64};
++        assertArrayEquals(expected, o, 0.0);
++    }
++
++    @Test public void defaultOptionsAreIndependentCopies() {
++        double[] a = M10RDetail4A.defaultOptions();
++        a[M10RDetail4A.OPT_LUMA_K] = 99;
++        assertEquals(0.8, M10RDetail4A.defaultOptions()[M10RDetail4A.OPT_LUMA_K], 0.0);
++    }
++
++    @Test public void statsLayoutHasHeaderAndFourBinnedPlanes() {
++        assertEquals(16 + 4 * 32, M10RDetail4A.STATS_LENGTH);
++        assertEquals(M10RDetail4A.STATS_LENGTH, M10RDetail4A.newStats().length);
++    }
++
++    @Test public void controlBuildReportsNotExecutedWithoutStats() throws Exception {
++        JSONObject d = M10RDetail4A.diagnostics(false, false,
++                M10RDetail4A.defaultOptions(), M10RDetail4A.newStats());
++        assertFalse(d.getBoolean("requested"));
++        assertFalse(d.getBoolean("executed"));
++        assertFalse(d.getBoolean("statsAvailable"));
++        assertTrue(d.getBoolean("empiricalNotFirmware"));
++        assertEquals(450, d.getInt("firmwareCoringFloor"));
++    }
++
++    @Test public void executedPassPublishesNativeStats() throws Exception {
++        double[] s = M10RDetail4A.newStats();
++        s[0] = 1; s[1] = 1; s[2] = 0; s[3] = 450; s[4] = 861.391; s[5] = 602651;
++        s[6] = 729.2; s[7] = 121.0; s[8] = 100368384;
++        for (int i = 0; i < 32; i++) {
++            s[16 + i] = 3.0 + i;            // sigmaY
++            s[16 + 32 + i] = 5.0;           // sigmaCb
++            s[16 + 64 + i] = 2.0;           // sigmaCr
++            s[16 + 96 + i] = 200.123456;    // sigmaHp
++        }
++        JSONObject d = M10RDetail4A.diagnostics(true, true, M10RDetail4A.defaultOptions(), s);
++        assertTrue(d.getBoolean("statsAvailable"));
++        assertTrue(d.getBoolean("lumaNoiseReductionApplied"));
++        assertFalse(d.getBoolean("chromaNoiseReductionApplied"));
++        assertEquals(602651L, d.getLong("affectedPixels"));
++        assertEquals(861.391, d.getDouble("coreMaxY14"), 1e-9);
++        assertEquals(32, d.getJSONArray("sigmaY8").length());
++        assertEquals(34.0, d.getJSONArray("sigmaY8").getDouble(31), 0.0);
++        assertEquals(200.123, d.getJSONArray("sigmaHighPassY14").getDouble(0), 0.0);
++        assertEquals(6, d.getJSONObject("options").getInt("chromaRadius"));
++    }
++
++    @Test public void failedOrForeignStatsAreNotPublished() throws Exception {
++        double[] s = M10RDetail4A.newStats();   // revision 0: native pass did not write
++        JSONObject d = M10RDetail4A.diagnostics(true, true, M10RDetail4A.defaultOptions(), s);
++        assertFalse(d.getBoolean("statsAvailable"));
++        assertFalse(M10RDetail4A.diagnostics(true, true, null, new double[3]).getBoolean("statsAvailable"));
++    }
++}
