@@ -1,0 +1,291 @@
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbExposureTrial.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbExposureTrial.java
+new file mode 100644
+index 0000000..3fddeda
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbExposureTrial.java
+@@ -0,0 +1,38 @@
++package com.particlesdevs.photoncamera.m10r;
++
++/** Experimental proxy for the selector's signed ExtBv input, trained on Leica captures. */
++final class M10RWbExposureTrial {
++    // One observation per scene (median for the ISO series). Units are the packet's own counts.
++    private static final double INTERCEPT = -824.1222768945423;
++    private static final double SLOPE = 212.3514270908282;
++    private static final double MIN_EV100 = 2.6959938131099;
++    private static final double MAX_EV100 = 11.550746785743916;
++
++    final Double ev100;
++    final Integer packetValue;
++    final String status;
++
++    private M10RWbExposureTrial(Double ev100, Integer packetValue, String status) {
++        this.ev100 = ev100;
++        this.packetValue = packetValue;
++        this.status = status;
++    }
++
++    static M10RWbExposureTrial unbound() {
++        return new M10RWbExposureTrial(null, null, "UNBOUND_SOURCE_RESULT");
++    }
++
++    static M10RWbExposureTrial fromCapture(Long exposureNs, Integer iso, Float aperture) {
++        if (exposureNs == null || exposureNs <= 0 || iso == null || iso <= 0
++                || aperture == null || !Float.isFinite(aperture) || aperture <= 0) {
++            return new M10RWbExposureTrial(null, null, "MISSING_DELIVERED_EXPOSURE");
++        }
++        double f = aperture.doubleValue();
++        double ev = Math.log(f * f * 1.0e11 / (exposureNs.doubleValue() * iso)) / Math.log(2.0);
++        if (ev < MIN_EV100 || ev > MAX_EV100) {
++            return new M10RWbExposureTrial(ev, null, "OUTSIDE_REFERENCE_RANGE");
++        }
++        int value = (int) Math.round(Math.max(-377.0, Math.min(1477.0, INTERCEPT + SLOPE * ev)));
++        return new M10RWbExposureTrial(ev, value, "ESTIMATED_FROM_DELIVERED_EXPOSURE");
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java
+index 7deff2a..741cfa8 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java
+@@ -63,6 +63,9 @@ public final class M10RWbSelector3Y {
+         public final LinkedHashMap<String, byte[]> cellStages;
+         public final LinkedHashMap<String, byte[]> workStages;
+         public final int gateAcceptedCells;
++        public final int totalFinalWeight;
++        /** Weight in classes where the final mixed coordinates incorporate a measured class mean. */
++        public final int measuredClassWeight;
+         public final int[] selectedCoordinates;
+         public final int[] selectedGainsRgb;
+         public final int[] gainDenominators;
+@@ -84,6 +87,15 @@ public final class M10RWbSelector3Y {
+             this.cells = cells;
+             this.classCounts16 = classCounts;
+             this.selectionRoute = selectionRoute;
++            int total = 0, measured = 0;
++            for (int tag : INCLUDED_CLASSES) {
++                int weight = h(work, 0x7A + 2 * (tag - 2));
++                total += weight;
++                if (classCounts[tag - 1] > 9 && tag != 5 && tag != 6 && tag != 9)
++                    measured += weight;
++            }
++            this.totalFinalWeight = total;
++            this.measuredClassWeight = measured;
+             this.tableReads = new int[tableReads.size()];
+             for (int n = 0; n < this.tableReads.length; n++) {
+                 this.tableReads[n] = tableReads.get(n);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
+index 7114946..3e409e3 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
+@@ -100,7 +100,9 @@ public final class M10RWbShadow3Y {
+                             matrix(characteristics.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2)))
+             };
+             Assets assets = assets();
+-            output = evaluate(raw, profiles, assets.configuration, assets.table, targetA, targetD65);
++            M10RWbExposureTrial exposureTrial = exposureFromBinding(
++                    destination.optJSONObject("rawBinding4A"), frame.timestamp, result.getFrameNumber());
++            output = evaluate(raw, profiles, assets.configuration, assets.table, targetA, targetD65, exposureTrial);
+             output.put("actualPhotographicFrameBound", true)
+                     .put("requestedAwbMode", optional(request == null ? null
+                             : request.get(CaptureRequest.CONTROL_AWB_MODE)))
+@@ -126,9 +128,41 @@ public final class M10RWbShadow3Y {
+         }
+     }
+ 
++    /** Read delivered metadata from the physical result already bound by the RAW capture path. */
++    static M10RWbExposureTrial exposureFromBinding(JSONObject binding, long timestamp, long frameNumber) {
++        if (binding == null || !"IMAGE_AND_SOURCE_RESULT_BOUND".equals(binding.optString("status"))
++                || !binding.optBoolean("sourceIdentityProvenByOutputAndMetadata")
++                || !binding.optBoolean("sourceMatchesRendererCharacteristicsId")
++                || !binding.optBoolean("imageTimestampMatchesSourceResult"))
++            return M10RWbExposureTrial.unbound();
++        JSONObject source = binding.optJSONObject("sourceResult");
++        Number time = availableNumber(source, "sensorTimestampNs");
++        Number frame = availableNumber(source, "frameNumber");
++        if (time == null || frame == null || time.longValue() != timestamp || frame.longValue() != frameNumber)
++            return M10RWbExposureTrial.unbound();
++        Number ns = availableNumber(source, "exposureTimeNs");
++        Number iso = availableNumber(source, "sensitivityIso");
++        Number aperture = availableNumber(source, "aperture");
++        return M10RWbExposureTrial.fromCapture(ns == null ? null : ns.longValue(),
++                iso == null ? null : iso.intValue(), aperture == null ? null : aperture.floatValue());
++    }
++
++    private static Number availableNumber(JSONObject source, String key) {
++        JSONObject field = source == null ? null : source.optJSONObject(key);
++        if (field == null || !"available".equals(field.optString("status"))) return null;
++        Object value = field.opt("value");
++        return value instanceof Number ? (Number) value : null;
++    }
++
+     /** Pure adapter entry used by host fixtures and the Camera2 wrapper above. */
+     static JSONObject evaluate(JSONObject raw, Profile[] profiles, byte[] configuration,
+             byte[] table, double[] targetA, double[] targetD65) throws JSONException {
++        return evaluate(raw, profiles, configuration, table, targetA, targetD65,
++                M10RWbExposureTrial.fromCapture(null, null, null));
++    }
++
++    static JSONObject evaluate(JSONObject raw, Profile[] profiles, byte[] configuration, byte[] table,
++            double[] targetA, double[] targetD65, M10RWbExposureTrial exposureTrial) throws JSONException {
+         if (raw == null || !"PHOTOGRAPHIC_RAW_MEASURED".equals(raw.optString("status"))
+                 || !raw.optBoolean("frameTimestampMatched")
+                 || !"photographic_RAW_before_normalization_LSC_WB".equals(raw.optString("source"))
+@@ -171,6 +205,16 @@ public final class M10RWbShadow3Y {
+                 .put("rawStatisticsAssignedPhysicalLeicaProducerMeaning", false)
+                 .put("jsonSerializationRoundTripUsedBeforeEvaluation", false));
+         byte[] packet = experimentPacket();
++        byte[] exposurePacket = null;
++        if (exposureTrial.packetValue != null) {
++            exposurePacket = packet.clone();
++            ByteBuffer.wrap(exposurePacket).order(ByteOrder.LITTLE_ENDIAN)
++                    .putShort(0x36, exposureTrial.packetValue.shortValue());
++        }
++        output.put("exposureTrial", new JSONObject().put("revision", "M10R_WB_EXTBV_EXPOSURE_V1")
++                .put("status", exposureTrial.status).put("ev100", optional(exposureTrial.ev100))
++                .put("p36Estimate", optional(exposureTrial.packetValue)).put("p34Fixed", 256)
++                .put("diagnosticOnly", true));
+         output.put("experiment", new JSONObject()
+                 .put("configurationSha256", CONFIG_SHA).put("classificationTableSha256", TABLE_SHA)
+                 .put("configurationSource", "CA9_B698_initializer_zero_seed_output")
+@@ -187,6 +231,7 @@ public final class M10RWbShadow3Y {
+                 .put("retainedOwnerExecuted", false)
+                 .put("fixedScaleSensitivityFactors", new JSONArray(SCALES))
+                 .put("syntheticTupleEncoding", "[1,floor(scale*R),floor(scale*G),floor(scale*B)]")
++                .put("negativeTargetCellPolicy", "zero_tuple_rejected_by_pinned_black_zero_brightness_gate")
+                 .put("uniformScaleIncludedInNeutralInverse", false)
+                 .put("sourceAutoOrManualNeutralUsedToConstructTransform", false)
+                 .put("phoneForwardMatrixUsed", false).put("lensShadingApplied", false)
+@@ -227,7 +272,14 @@ public final class M10RWbShadow3Y {
+                             .put("variantKey", "profile" + profile.index + "_" + endpoint + "_scale" + scale);
+                     variants.put(variant);
+                     try {
+-                        long[][] records = recordsFor(means, transform, scale);
++                        long[][] records = recordsFor(means, transform, scale, true);
++                        JSONArray omitted = new JSONArray();
++                        for (int i = 0; i < records.length; i++) {
++                            if (records[i][0] == 0) omitted.put(i);
++                        }
++                        variant.put("omittedNegativeTargetCells", omitted);
++                        if (omitted.length() == records.length)
++                            throw new IllegalArgumentException("no_representable_target_cells");
+                         variant.put("tupleSha256", sha256(recordBytes(records)))
+                                 .put("tupleHashEncoding", "352_cell_major_LE_uint32_D_Rnum_Gnum_Bnum");
+                         M10RWbSelector3Y.Result result = M10RWbSelector3Y.evaluate(records, packet, configuration, table);
+@@ -247,6 +299,16 @@ public final class M10RWbShadow3Y {
+                                 .put("classificationTableReadOffsetsSha256", sha256(intBytes(result.tableReads)))
+                                 .put("inverseNeutral", inverseNeutral(transform, result.selectedGainsRgb))
+                                 .put("status", "UNCALIBRATED_SELECTOR_TRIAL_COMPLETE");
++                        if (exposurePacket != null) {
++                            M10RWbSelector3Y.Result trial = M10RWbSelector3Y.evaluate(
++                                    records, exposurePacket, configuration, table);
++                            variant.put("exposureTrial", new JSONObject()
++                                    .put("selectionRoute", trial.selectionRoute)
++                                    .put("totalFinalWeight", trial.totalFinalWeight)
++                                    .put("measuredClassWeight", trial.measuredClassWeight)
++                                    .put("selectedTargetGainsRGB", new JSONArray(trial.selectedGainsRgb))
++                                    .put("inverseNeutral", inverseNeutral(transform, trial.selectedGainsRgb)));
++                        }
+                         completed++;
+                     } catch (RuntimeException failure) {
+                         variant.put("status", "UNSUPPORTED_TRIAL_INPUT")
+@@ -298,22 +360,35 @@ public final class M10RWbShadow3Y {
+     }
+ 
+     static long[][] recordsFor(double[][] means, double[] transform, int scale) {
++        return recordsFor(means, transform, scale, false);
++    }
++
++    static long[][] recordsFor(double[][] means, double[] transform, int scale, boolean omitNegativeCells) {
+         if (means == null || means.length != 352 || (scale != 1 && scale != 4 && scale != 16))
+             throw new IllegalArgumentException("variant_shape_or_scale");
+         requireMatrix(transform);
+         long[][] out = new long[352][4];
+         for (int i = 0; i < 352; i++) {
+             double[] values = vector(transform, means[i]);
+-            out[i][0] = 1;
++            boolean negative = false;
+             for (int channel = 0; channel < 3; channel++) {
+                 double value = values[channel];
+-                if (!Double.isFinite(value) || value < 0)
++                if (!Double.isFinite(value) || (value < 0 && !omitNegativeCells))
+                     throw new IllegalArgumentException("negative_or_nonfinite_transform_cell_" + i);
++                if (value < 0) {
++                    negative = true;
++                    continue;
++                }
+                 double floor = Math.floor(scale * value);
+                 if (!Double.isFinite(floor) || floor > 32767)
+                     throw new IllegalArgumentException("signed16_input_range_cell_" + i);
+                 out[i][channel + 1] = (long) floor;
+             }
++            if (negative) {
++                java.util.Arrays.fill(out[i], 0L);
++            } else {
++                out[i][0] = 1;
++            }
+         }
+         return out;
+     }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbExposureTrialTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbExposureTrialTest.java
+new file mode 100644
+index 0000000..061ee92
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbExposureTrialTest.java
+@@ -0,0 +1,58 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import org.json.JSONObject;
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public class M10RWbExposureTrialTest {
++    private static JSONObject field(Number value) throws Exception {
++        return new JSONObject().put("status", "available").put("value", value);
++    }
++
++    private static JSONObject binding() throws Exception {
++        JSONObject source = new JSONObject().put("exposureTimeNs", field(35066490L))
++                .put("aperture", field(1.63f)).put("sensitivityIso", field(125))
++                .put("sensorTimestampNs", field(500L)).put("frameNumber", field(17));
++        return new JSONObject().put("status", "IMAGE_AND_SOURCE_RESULT_BOUND")
++                .put("sourceIdentityProvenByOutputAndMetadata", true)
++                .put("sourceMatchesRendererCharacteristicsId", true)
++                .put("imageTimestampMatchesSourceResult", true).put("sourceResult", source);
++    }
++
++    @Test public void readsOnlyTheBoundPhotographicResult() throws Exception {
++        JSONObject b = binding();
++        assertEquals(Integer.valueOf(433), M10RWbShadow3Y.exposureFromBinding(b, 500L, 17).packetValue);
++        assertNull(M10RWbShadow3Y.exposureFromBinding(b, 499L, 17).packetValue);
++        assertNull(M10RWbShadow3Y.exposureFromBinding(b, 500L, 18).packetValue);
++        b.put("sourceIdentityProvenByOutputAndMetadata", false);
++        assertNull(M10RWbShadow3Y.exposureFromBinding(b, 500L, 17).packetValue);
++    }
++
++    @Test public void declinesMissingOrUnsupportedExposures() throws Exception {
++        JSONObject b = binding();
++        b.getJSONObject("sourceResult").getJSONObject("aperture").put("status", "absent");
++        assertNull(M10RWbShadow3Y.exposureFromBinding(b, 500L, 17).packetValue);
++        assertNull(M10RWbExposureTrial.fromCapture(35066490L, 0, 1.63f).packetValue);
++        assertNull(M10RWbExposureTrial.fromCapture(35066490L, 125, Float.NaN).packetValue);
++        assertEquals("OUTSIDE_REFERENCE_RANGE",
++                M10RWbExposureTrial.fromCapture(415294L, 100, 1.63f).status);
++    }
++
++    @Test public void ignoresAnUnrepresentableCellWithoutChangingOtherRecords() {
++        double[] transform = {1,0,0, 0,1,0, -1,0,1};
++        double[][] means = new double[352][3];
++        for (int i = 0; i < means.length; i++) means[i] = new double[]{10, 20, 30};
++        long[][] before = M10RWbShadow3Y.recordsFor(means, transform, 16);
++        means[15][2] = 9;
++        long[][] after = M10RWbShadow3Y.recordsFor(means, transform, 16, true);
++        for (int i = 0; i < after.length; i++)
++            assertArrayEquals(i == 15 ? new long[4] : before[i], after[i]);
++        means[15][0] = Double.NaN;
++        try {
++            M10RWbShadow3Y.recordsFor(means, transform, 16, true);
++            fail("Non-finite transform must fail the trial");
++        } catch (IllegalArgumentException expected) {
++            assertTrue(expected.getMessage().contains("nonfinite"));
++        }
++    }
++}
