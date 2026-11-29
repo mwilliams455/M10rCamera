@@ -52,15 +52,29 @@ Requires g++ with C++17, a JDK for `jni.h`, Python 3.10+, NumPy, SciPy, Pillow a
 
 ## Build
 
-Assemble the CONTRAST4B application, apply the ten patches in [wb-scene-inputs](../wb-scene-inputs/README.md), then apply this one:
+**Prebuilt test APK.** `M10RCam_1.52_DETAIL4A_TEST.apk` (SHA-256 `157d7034a5e4175c74f28fbaa02d845f7745d2c89c2e0183e2a23d7bbcf6314d`, 117,451,397 bytes) was built on 29 November 2026 by [build/build_apk.sh](build/build_apk.sh):
+
+- Package `com.m10rproject.m10rcam.photon`, version 1.52-m10r-detail4a-test (29011).
+- Signed with the same PhotonCamera debug certificate as 1.48–1.51 (`255cb09e…3956`), so it installs over 1.51 and keeps app data.
+- 16 KiB page-aligned.
+- All 31 native libraries were compiled from the pinned sources. Twelve are byte-identical to the delivered binaries; see [build/NATIVE_LIBRARIES.md](build/NATIVE_LIBRARIES.md).
+- Not yet installed or run on a phone.
+
+**From source:**
 
 ```sh
-git apply --check /path/to/M10rCamera/experiments/detail4a/detail4a.patch
-git apply /path/to/M10rCamera/experiments/detail4a/detail4a.patch
-./gradlew -Pm10rDetail3D=true -Pm10rPeerPhotoWb=true :app:assembleDebug
+ANDROID_HOME=/path/to/sdk experiments/detail4a/build/build_apk.sh /path/to/photoncamera@4ee108e /path/to/workdir
 ```
 
-The patch changes native code, so libdngCreator must be rebuilt from `m10rRender.cpp`. Native libraries recovered from the 1.51 APK do not contain DETAIL4A. Add `-Pm10rDetail4A=false` for the exact DETAIL3D control.
+The script assembles CONTRAST4B from a git checkout of the pinned PhotonCamera commit, verifying every file against the manifest. It then applies the ten [wb-scene-inputs](../wb-scene-inputs/README.md) patches and `detail4a.patch`, compiles the native libraries and runs `./gradlew -Pm10rDetail3D=true -Pm10rPeerPhotoWb=true :app:assembleDebug`. Requirements: JDK 17 or 21, SDK platform 36, build-tools 35.0.0, CMake 3.22.1, NDK 27.0.12077973 and 27.2.12479018.
+
+**On an existing CONTRAST4B assembly**, apply the patch after the ten WB patches:
+
+```sh
+git apply /path/to/M10rCamera/experiments/detail4a/detail4a.patch
+```
+
+That layout takes native libraries from the delivered APK, so `libdngCreator` must still be rebuilt from `m10rRender.cpp` to include DETAIL4A. Add `-Pm10rDetail4A=false` for the exact DETAIL3D control.
 
 ## Phone check
 

@@ -1,0 +1,11 @@
+// Gradle init script: resolve Maven Central artifacts through Google's public
+// Maven Central mirror first. Use where repo.maven.apache.org / repo1.maven.org
+// are unreachable or rate-limited (they returned 404 with retry-after here).
+def central = 'https://maven-central.storage-download.googleapis.com/maven2/'
+settingsEvaluated { settings ->
+    settings.pluginManagement.repositories { maven { url central } }
+}
+allprojects {
+    buildscript.repositories { maven { url central } }
+    repositories { maven { url central } }
+}
