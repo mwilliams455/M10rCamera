@@ -1,6 +1,6 @@
 # M10-R white balance from the delivered RAW exposure
 
-Three Android development patches cover the exposure estimate, the reference-camera calibration and a brightness comparison for daylight photographs. Apply them in order. [Calibration results](CALIBRATION.md) · [Daylight test and measured class weights](DAYLIGHT.md)
+Four Android development patches cover the exposure estimate, Leica calibration, daylight comparison and per-camera input profiles. Apply them in order. [Calibration results](CALIBRATION.md) · [Daylight comparison](DAYLIGHT.md) · [Sensor-space and crop tests](SENSOR_TRANSFER.md)
 
 This development patch adds a second white-balance trial to the Android camera app. The selector reads an estimate of the Leica ExtBv input derived from the delivered exposure time, ISO and aperture. The patch attaches its result to the photograph's JSON sidecar. The existing phone Auto WB still supplies the saved JPEG and DNG. The other selector input, IR, remains fixed at 256 in this trial.
 
@@ -15,6 +15,8 @@ git apply --check /path/to/M10rCamera/experiments/wb-scene-inputs/reference-cali
 git apply /path/to/M10rCamera/experiments/wb-scene-inputs/reference-calibration.patch
 git apply --check /path/to/M10rCamera/experiments/wb-scene-inputs/daylight-comparison.patch
 git apply /path/to/M10rCamera/experiments/wb-scene-inputs/daylight-comparison.patch
+git apply --check /path/to/M10rCamera/experiments/wb-scene-inputs/source-profiles.patch
+git apply /path/to/M10rCamera/experiments/wb-scene-inputs/source-profiles.patch
 ./gradlew -Pm10rDetail3D=true :app:testDebugUnitTest --tests '*M10RWb*TrialTest'
 ```
 

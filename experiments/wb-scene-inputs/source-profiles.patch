@@ -1,0 +1,259 @@
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
+index 2f0dc53..091b5bb 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
+@@ -39,8 +39,8 @@ final class M10RWbReferenceTrial {
+             byte[] config, byte[] table, boolean brightComparison) throws JSONException {
+         try {
+             if (color == null) throw new IllegalArgumentException("TARGET_MODEL_MISSING");
+-            M10RWbShadow3Y.Profile daylight = endpoint(profiles, 21), tungsten = endpoint(profiles, 17);
+-            double[] sourceDay = sourceMatrix(daylight), sourceA = sourceMatrix(tungsten);
++            M10RWbSourceProfiles source = M10RWbSourceProfiles.from(profiles);
++            log.put("sourceProfile", source.describe());
+             double[][] means = normalizedMeans(raw);
+             byte[] packet = M10RWbShadow3Y.experimentPacket();
+             ByteBuffer header = ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN);
+@@ -64,8 +64,8 @@ final class M10RWbReferenceTrial {
+                     seen[index] = true;
+                     if (cache[index] == null) {
+                         double f = (double) index / STEPS;
+-                        double[] transform = M10RWbShadow3Y.multiply(blend(targetD65, targetA, f),
+-                                M10RWbShadow3Y.inverse3(blend(sourceDay, sourceA, f)));
++                        double[] transform = M10RWbShadow3Y.multiply(M10RWbSourceProfiles.blend(targetD65, targetA, f),
++                                M10RWbShadow3Y.inverse3(source.at(f)));
+                         cache[index] = new Trial(means, transform, packet, color, config, table, brightComparison);
+                     }
+                     int next = cache[index].next;
+@@ -78,7 +78,8 @@ final class M10RWbReferenceTrial {
+             Trial result = cache[agreed];
+             JSONObject neutral = M10RWbShadow3Y.inverseNeutral(result.transform, result.gains);
+             if (!neutral.has("phoneUnitGreenNeutral")) return log.put("status", "INVALID_SOURCE_NEUTRAL");
+-            log.put("profileIndex128", agreed).put("targetKelvin", result.kelvin)
++            log.put("sourceWarmWeight", source.warmWeight((double) agreed / STEPS))
++                    .put("profileIndex128", agreed).put("targetKelvin", result.kelvin)
+                     .put("targetGainsRGB", new JSONArray(result.gains))
+                     .put("measuredClassWeight", result.measuredWeight)
+                     .put("totalFinalWeight", result.totalWeight)
+@@ -154,31 +155,6 @@ final class M10RWbReferenceTrial {
+         }
+     }
+ 
+-    private static M10RWbShadow3Y.Profile endpoint(M10RWbShadow3Y.Profile[] profiles, int id) {
+-        M10RWbShadow3Y.Profile found = null;
+-        if (profiles != null) for (M10RWbShadow3Y.Profile p : profiles) {
+-            if (p == null || p.illuminant == null || p.illuminant != id) continue;
+-            if (found != null) throw new IllegalArgumentException("AMBIGUOUS_ILLUMINANT");
+-            found = p;
+-        }
+-        if (found == null) throw new IllegalArgumentException("MISSING_ILLUMINANT");
+-        return found;
+-    }
+-
+-    private static double[] sourceMatrix(M10RWbShadow3Y.Profile profile) {
+-        M10RWbShadow3Y.requireMatrix(profile.calibration);
+-        M10RWbShadow3Y.requireMatrix(profile.color);
+-        return M10RWbShadow3Y.multiply(profile.calibration, profile.color);
+-    }
+-
+-    private static double[] blend(double[] day, double[] tungsten, double weight) {
+-        M10RWbShadow3Y.requireMatrix(day);
+-        M10RWbShadow3Y.requireMatrix(tungsten);
+-        double[] blended = new double[9];
+-        for (int i = 0; i < 9; i++) blended[i] = (1 - weight) * day[i] + weight * tungsten[i];
+-        return blended;
+-    }
+-
+     static double[][] normalizedMeans(JSONObject raw) throws JSONException {
+         double[] sums = M10RWbShadow3Y.doubles(raw.getJSONArray("blackSubtractedSumsCellMajor"), 1408);
+         double[] black = M10RWbShadow3Y.doubles(raw.getJSONArray("blackByCfaPhase"), 4);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
+index dbad458..0c252ca 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
+@@ -111,8 +111,9 @@ public final class M10RWbShadow3Y {
+             output = evaluate(raw, profiles, assets.configuration, assets.table, targetA, targetD65, exposureTrial);
+             if (targetColor != null) {
+                 try {
+-                    output.put("targetCalibrationTrial", M10RWbReferenceTrial.evaluate(raw, profiles,
+-                            targetA, targetD65, exposureTrial, targetColor, assets.configuration, assets.table));
++                    JSONObject trial = M10RWbReferenceTrial.evaluate(raw, profiles, targetA, targetD65,
++                            exposureTrial, targetColor, assets.configuration, assets.table);
++                    putTargetTrial(output, trial);
+                 } catch (JSONException | RuntimeException | LinkageError | OutOfMemoryError failure) {
+                     output.put("targetCalibrationTrial", new JSONObject().put("status", "DIAGNOSTIC_UNAVAILABLE"));
+                 }
+@@ -143,6 +144,16 @@ public final class M10RWbShadow3Y {
+     }
+ 
+     /** Read delivered metadata from the physical result already bound by the RAW capture path. */
++    static void putTargetTrial(JSONObject output, JSONObject trial) throws JSONException {
++        output.put("targetCalibrationTrial", trial);
++        JSONObject bright = trial.optJSONObject("brightComparison");
++        boolean evaluatedSource = trial.has("sourceProfile") || (bright != null && bright.has("sourceProfile"));
++        if (evaluatedSource && "NO_SUPPORTED_SHADOW_TRIAL".equals(output.optString("status"))) {
++            output.put("fixedEndpointStatus", "NO_SUPPORTED_SHADOW_TRIAL")
++                    .put("status", "TARGET_CALIBRATION_TRIAL_ONLY");
++        }
++    }
++
+     static M10RWbExposureTrial exposureFromBinding(JSONObject binding, long timestamp, long frameNumber) {
+         if (binding == null || !"IMAGE_AND_SOURCE_RESULT_BOUND".equals(binding.optString("status"))
+                 || !binding.optBoolean("sourceIdentityProvenByOutputAndMetadata")
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSourceProfiles.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSourceProfiles.java
+new file mode 100644
+index 0000000..1bc9fa7
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSourceProfiles.java
+@@ -0,0 +1,91 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import com.particlesdevs.photoncamera.processing.render.Converter;
++import java.util.Arrays;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/** Source sensor's XYZ-to-camera calibration as a function of the target illuminant. */
++final class M10RWbSourceProfiles {
++    private final M10RWbShadow3Y.Profile first, second;
++    private final double[] cool, warm;
++    private final int k1, k2;
++    private final double weightAtDaylight, weightAtTungsten;
++
++    static M10RWbSourceProfiles from(M10RWbShadow3Y.Profile[] profiles) {
++        M10RWbShadow3Y.Profile first = null, second = null;
++        if (profiles != null) for (M10RWbShadow3Y.Profile p : profiles) {
++            if (p == null) continue;
++            if (p.index == 1 && first == null) first = p;
++            else if (p.index == 2 && second == null) second = p;
++            else throw new IllegalArgumentException("AMBIGUOUS_SOURCE_PROFILE_SLOT");
++        }
++        return new M10RWbSourceProfiles(first, temperature(first), second, temperature(second));
++    }
++
++    private static int temperature(M10RWbShadow3Y.Profile profile) {
++        if (profile == null || profile.illuminant == null) return 0;
++        return Converter.sStandardIlluminates.get(profile.illuminant, 0);
++    }
++
++    M10RWbSourceProfiles(M10RWbShadow3Y.Profile first, int k1, M10RWbShadow3Y.Profile second, int k2) {
++        if (first == null || first.illuminant == null) throw new IllegalArgumentException("MISSING_FIRST_ILLUMINANT");
++        this.first = first;
++        this.second = second == null || second.illuminant == null ? null : second;
++        this.k1 = k1;
++        this.k2 = k2;
++        double[] m1 = matrix(first);
++        if (this.second == null) {
++            cool = m1;
++            warm = null;
++            weightAtDaylight = weightAtTungsten = 0;
++            return;
++        }
++        double[] m2 = matrix(this.second);
++        if (k1 <= 0 || k2 <= 0) throw new IllegalArgumentException("UNKNOWN_DUAL_ILLUMINANT_TEMPERATURE");
++        if (k1 == k2 && !Arrays.equals(m1, m2)) throw new IllegalArgumentException("AMBIGUOUS_ILLUMINANT_TEMPERATURE");
++        cool = k1 >= k2 ? m1 : m2;
++        warm = k1 == k2 ? null : (k1 < k2 ? m1 : m2);
++        if (warm == null) {
++            weightAtDaylight = weightAtTungsten = 0;
++        } else {
++            double inverseCoolKelvin = 1.0 / Math.max(k1, k2);
++            double span = 1.0 / Math.min(k1, k2) - inverseCoolKelvin;
++            weightAtDaylight = (1.0 / 6504 - inverseCoolKelvin) / span;
++            weightAtTungsten = (1.0 / 2856 - inverseCoolKelvin) / span;
++        }
++    }
++
++    private static double[] matrix(M10RWbShadow3Y.Profile profile) {
++        M10RWbShadow3Y.requireMatrix(profile.calibration);
++        M10RWbShadow3Y.requireMatrix(profile.color);
++        double[] result = M10RWbShadow3Y.multiply(profile.calibration, profile.color);
++        M10RWbShadow3Y.inverse3(result); // Reject an unusable advertised endpoint even if the trial clamps away from it.
++        return result;
++    }
++
++    double warmWeight(double targetFraction) {
++        return Math.max(0, Math.min(1, (1 - targetFraction) * weightAtDaylight + targetFraction * weightAtTungsten));
++    }
++
++    double[] at(double targetFraction) {
++        if (warm == null) return cool;
++        return blend(cool, warm, warmWeight(targetFraction));
++    }
++
++    static double[] blend(double[] day, double[] tungsten, double weight) {
++        M10RWbShadow3Y.requireMatrix(day);
++        M10RWbShadow3Y.requireMatrix(tungsten);
++        double[] blended = new double[9];
++        for (int i = 0; i < 9; i++) blended[i] = (1 - weight) * day[i] + weight * tungsten[i];
++        return blended;
++    }
++
++    JSONObject describe() throws JSONException {
++        JSONObject description = new JSONObject().put("illuminant1", first.illuminant)
++                .put("mode", second == null ? "SINGLE" : warm == null ? "IDENTICAL_AT_ONE_TEMPERATURE" : "DUAL");
++        if (k1 > 0) description.put("kelvin1", k1);
++        if (second != null) description.put("illuminant2", second.illuminant).put("kelvin2", k2);
++        return description;
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbSourceProfilesTrialTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbSourceProfilesTrialTest.java
+new file mode 100644
+index 0000000..5842f79
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbSourceProfilesTrialTest.java
+@@ -0,0 +1,55 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public class M10RWbSourceProfilesTrialTest {
++    private static final double[] ID = {1,0,0, 0,1,0, 0,0,1};
++    private static final double[] COOL = {.8,.1,0, .2,1,.1, .03,.2,.65};
++    private static final double[] WARM = {1,.1,.04, .1,.9,.02, .01,.2,1.3};
++
++    private static M10RWbShadow3Y.Profile profile(int slot, Integer id, double[] matrix) {
++        return new M10RWbShadow3Y.Profile(slot, id, ID, matrix);
++    }
++
++    private static void equalMatrix(double[] expected, double[] actual) {
++        for (int i = 0; i < expected.length; i++) assertEquals(expected[i], actual[i], 1e-12);
++    }
++
++    @Test public void mapsTheTargetHypothesisIntoTheSourcesOwnReciprocalInterval() {
++        var d50 = profile(1, 23, COOL);
++        var a = profile(2, 17, WARM);
++        var profiles = new M10RWbSourceProfiles(d50, 5003, a, 2856);
++        // A 6504 K target hypothesis is beyond the D50 source endpoint.
++        equalMatrix(COOL, profiles.at(0));
++        double f = (1.0 / 4000 - 1.0 / 6504) / (1.0 / 2856 - 1.0 / 6504);
++        double expected = (1.0 / 4000 - 1.0 / 5003) / (1.0 / 2856 - 1.0 / 5003);
++        assertEquals(expected, profiles.warmWeight(f), 1e-12);
++        equalMatrix(M10RWbSourceProfiles.blend(COOL, WARM, expected), profiles.at(f));
++        var reversed = new M10RWbSourceProfiles(profile(1,17,WARM), 2856, profile(2,23,COOL), 5003);
++        equalMatrix(profiles.at(f), reversed.at(f));
++        equalMatrix(WARM, profiles.at(1));
++        var d55d75 = new M10RWbSourceProfiles(profile(1,20,WARM), 5503, profile(2,22,COOL), 7504);
++        equalMatrix(WARM, d55d75.at(1));
++        assertTrue(d55d75.warmWeight(0) > 0 && d55d75.warmWeight(0) < 1);
++    }
++
++    @Test public void usesSingleProfilesAndRequiresCompleteAdvertisedPairs() {
++        var single = new M10RWbSourceProfiles(profile(1,23,COOL), 5003, profile(2,null,null), 0);
++        for (int i = 0; i <= 128; i++) equalMatrix(COOL, single.at(i / 128.0));
++        var same = new M10RWbSourceProfiles(profile(1,17,WARM),2856,profile(2,3,WARM),2856);
++        equalMatrix(WARM, same.at(.5));
++        try {
++            new M10RWbSourceProfiles(profile(1,17,WARM),2856,profile(2,3,COOL),2856);
++            fail("Inconsistent same-temperature matrices");
++        } catch (IllegalArgumentException e) { assertEquals("AMBIGUOUS_ILLUMINANT_TEMPERATURE",e.getMessage()); }
++        try {
++            new M10RWbSourceProfiles(profile(1,17,WARM),2856,profile(2,21,null),6504);
++            fail("Missing advertised second matrix");
++        } catch (IllegalArgumentException e) { assertEquals("matrix_missing_or_wrong_shape",e.getMessage()); }
++        try {
++            new M10RWbSourceProfiles(profile(1,17,WARM),2856,profile(2,255,COOL),0);
++            fail("Dual interpolation requires two known temperatures");
++        } catch (IllegalArgumentException e) { assertEquals("UNKNOWN_DUAL_ILLUMINANT_TEMPERATURE",e.getMessage()); }
++    }
++}
