@@ -19,7 +19,6 @@ import numpy as np
 from scipy.ndimage import convolve
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import dngread  # noqa: E402
 
 INPUT_MAX = 0x3FFF
 M10_CM_A = np.array([0.71240234, -0.25, -0.04345703, -0.57373047, 1.55224609, 0.35961914,
@@ -54,6 +53,8 @@ LOCUS = [(0, .18006, .26352, -.24341, 1.029197954), (10, .18066, .26589, -.25479
 # ------------------------------------------------------------------ camera input
 def linear_camera(d, full_res=True):
     """Black-subtracted, white-normalised, lens-shading-corrected camera RGB (sensor orientation)."""
+    import dngread
+
     raw = (d['raw'] - d['black'][0]) / (d['white'] - d['black'][0])
     raw = dngread.apply_gainmaps(raw, d['gainmaps'])
     return mhc(raw, d['cfa']) if full_res else superpixel(raw, d['cfa'])
@@ -121,6 +122,11 @@ def map_white(src_xy, dst_xy):
     return np.linalg.inv(BRAD) @ np.diag(b / a) @ BRAD
 
 
+def source_to_target_camera(sensor_to_xyz_d50, scene_xy, scene_kelvin):
+    """prepareColour: unbalanced physical camera RGB to unbalanced M10-R RGB."""
+    return m10_cm(scene_kelvin) @ (map_white(D50_XY, scene_xy) @ sensor_to_xyz_d50)
+
+
 def source_model(d, neutral, scale=(1.0, 1.0, 1.0)):
     """buildSourceModel. scale is a per-stream RAW multiplier (PEER_STREAM.md convention)."""
     s = np.asarray(scale, float); n_ref = np.asarray(neutral, float) * s
@@ -170,7 +176,7 @@ def rendered_cc0(gains):
 def prepare(d, neutral, scale=(1.0, 1.0, 1.0)):
     """prepareColour + rendered CC0: everything nativeProcessTile needs except CC1."""
     sm = source_model(d, neutral, scale)
-    src = m10_cm(sm['K']) @ map_white(D50_XY, sm['xy']) @ sm['S']
+    src = source_to_target_camera(sm['S'], sm['xy'], sm['K'])
     tn = m10_cm(sm['K']) @ xyz(sm['xy']); tn = tn / tn[1]
     ca9 = np.clip(np.round(256 / tn), 1, 2000).astype(int)
     sm.update(src=src, target_neutral=tn, ca9=ca9, t2w=rendered_cc0(ca9))
