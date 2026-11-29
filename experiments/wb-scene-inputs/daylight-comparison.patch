@@ -1,0 +1,209 @@
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbExposureTrial.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbExposureTrial.java
+index 3fddeda..2731144 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbExposureTrial.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbExposureTrial.java
+@@ -7,6 +7,9 @@ final class M10RWbExposureTrial {
+     private static final double SLOPE = 212.3514270908282;
+     private static final double MIN_EV100 = 2.6959938131099;
+     private static final double MAX_EV100 = 11.550746785743916;
++    // Two held-out M10-R Auto WB captures. Round outwards only to exposure metadata precision.
++    private static final double BRIGHT_LOW_EV100 = 12.49185;
++    private static final double BRIGHT_HIGH_EV100 = 14.96579;
+ 
+     final Double ev100;
+     final Integer packetValue;
+@@ -22,6 +25,11 @@ final class M10RWbExposureTrial {
+         return new M10RWbExposureTrial(null, null, "UNBOUND_SOURCE_RESULT");
+     }
+ 
++    Integer brightComparisonValue() {
++        if (ev100 == null || ev100 < BRIGHT_LOW_EV100 || ev100 > BRIGHT_HIGH_EV100) return null;
++        return (int) Math.round(INTERCEPT + SLOPE * ev100);
++    }
++
+     static M10RWbExposureTrial fromCapture(Long exposureNs, Integer iso, Float aperture) {
+         if (exposureNs == null || exposureNs <= 0 || iso == null || iso <= 0
+                 || aperture == null || !Float.isFinite(aperture) || aperture <= 0) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
+index d1902e9..2f0dc53 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
+@@ -20,7 +20,23 @@ final class M10RWbReferenceTrial {
+         JSONObject log = new JSONObject().put("revision", "M10R_WB_REFERENCE_GRID_V1")
+                 .put("diagnosticOnly", true).put("applied", false).put("calibration", "public_DNG_body_A")
+                 .put("targetHeadroom", TARGET_WHITE).put("exposureStatus", exposure.status);
+-        if (exposure.packetValue == null) return log.put("status", exposure.status);
++        if (exposure.packetValue != null)
++            return solve(log, raw, profiles, targetA, targetD65, exposure.packetValue, color, config, table, false);
++        log.put("status", exposure.status);
++        Integer brightValue = exposure.brightComparisonValue();
++        if (brightValue != null) {
++            JSONObject bright = new JSONObject().put("diagnosticOnly", true).put("applied", false)
++                    .put("exposureEv100", exposure.ev100).put("p36Estimate", brightValue)
++                    .put("brightnessSource", "EXTRAPOLATED_EXPOSURE_FIT");
++            log.put("brightComparison", solve(bright, raw, profiles, targetA, targetD65,
++                    brightValue, color, config, table, true));
++        }
++        return log;
++    }
++
++    private static JSONObject solve(JSONObject log, JSONObject raw, M10RWbShadow3Y.Profile[] profiles,
++            double[] targetA, double[] targetD65, int p36, M10RRenderedColor1A color,
++            byte[] config, byte[] table, boolean brightComparison) throws JSONException {
+         try {
+             if (color == null) throw new IllegalArgumentException("TARGET_MODEL_MISSING");
+             M10RWbShadow3Y.Profile daylight = endpoint(profiles, 21), tungsten = endpoint(profiles, 17);
+@@ -28,9 +44,9 @@ final class M10RWbReferenceTrial {
+             double[][] means = normalizedMeans(raw);
+             byte[] packet = M10RWbShadow3Y.experimentPacket();
+             ByteBuffer header = ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN);
+-            header.putShort(0x36, exposure.packetValue.shortValue());
++            header.putShort(0x36, (short) p36);
+             for (int i = 0; i < ANCHORS.length; i++) header.putShort(0x4c + i * 2, (short) ANCHORS[i]);
+-            log.put("p36Estimate", exposure.packetValue).put("p34Fixed", header.getShort(0x34));
++            log.put("p36Estimate", p36).put("p34Fixed", header.getShort(0x34));
+ 
+             Trial[] cache = new Trial[STEPS + 1];
+             JSONArray paths = new JSONArray();
+@@ -50,7 +66,7 @@ final class M10RWbReferenceTrial {
+                         double f = (double) index / STEPS;
+                         double[] transform = M10RWbShadow3Y.multiply(blend(targetD65, targetA, f),
+                                 M10RWbShadow3Y.inverse3(blend(sourceDay, sourceA, f)));
+-                        cache[index] = new Trial(means, transform, packet, color, config, table);
++                        cache[index] = new Trial(means, transform, packet, color, config, table, brightComparison);
+                     }
+                     int next = cache[index].next;
+                     if (next == index) break;
+@@ -62,12 +78,37 @@ final class M10RWbReferenceTrial {
+             Trial result = cache[agreed];
+             JSONObject neutral = M10RWbShadow3Y.inverseNeutral(result.transform, result.gains);
+             if (!neutral.has("phoneUnitGreenNeutral")) return log.put("status", "INVALID_SOURCE_NEUTRAL");
+-            return log.put("profileIndex128", agreed).put("targetKelvin", result.kelvin)
++            log.put("profileIndex128", agreed).put("targetKelvin", result.kelvin)
+                     .put("targetGainsRGB", new JSONArray(result.gains))
+-                    .put("phoneUnitGreenNeutral", neutral.getJSONArray("phoneUnitGreenNeutral"))
+                     .put("measuredClassWeight", result.measuredWeight)
+                     .put("totalFinalWeight", result.totalWeight)
+-                    .put("omittedCells", result.omitted).put("status", "DIAGNOSTIC_CANDIDATE");
++                    .put("omittedCells", result.omitted);
++            if (brightComparison) {
++                JSONObject histogram = new JSONObject();
++                for (int tag = 0; tag < result.tagCounts.length; tag++) {
++                    if (result.tagCounts[tag] > 0)
++                        histogram.put(Integer.toString(tag), result.tagCounts[tag]);
++                }
++                JSONArray weighted = new JSONArray();
++                int occupiedWeight = 0;
++                for (int i = 0; i < result.weights.length; i++) {
++                    if (result.weights[i] == 0) continue;
++                    int count = result.tagCounts[i + 1];
++                    weighted.put(new JSONObject().put("class", i + 1).put("cells", count)
++                            .put("weight", result.weights[i]));
++                    if (count > 0) occupiedWeight += result.weights[i];
++                }
++                String support = "PRIOR_ONLY";
++                if (result.measuredWeight > 0) support = "MEASURED_CLASS_MEANS";
++                else if (occupiedWeight > 0) support = "OCCUPIED_REFERENCE_CLASSES";
++                return log.put("support", support).put("weightedClasses", weighted)
++                        .put("tagHistogram", histogram)
++                        .put("occupiedClassWeight", occupiedWeight).put("gateAcceptedCells", result.accepted)
++                        .put("illustrativeSourceNeutral", neutral.getJSONArray("phoneUnitGreenNeutral"))
++                        .put("status", "DIAGNOSTIC_COMPARISON");
++            }
++            return log.put("phoneUnitGreenNeutral", neutral.getJSONArray("phoneUnitGreenNeutral"))
++                    .put("status", "DIAGNOSTIC_CANDIDATE");
+         } catch (IllegalArgumentException failure) {
+             return log.put("status", "NO_CANDIDATE").put("reason", failure.getMessage());
+         }
+@@ -76,12 +117,14 @@ final class M10RWbReferenceTrial {
+     private static final class Trial {
+         final int[] gains;
+         final int measuredWeight, totalWeight;
++        final int accepted;
++        final int[] tagCounts, weights;
+         final double[] transform;
+         final int next, omitted;
+         final double kelvin;
+ 
+         Trial(double[][] means, double[] transform, byte[] packet, M10RRenderedColor1A color,
+-                byte[] config, byte[] table) {
++                byte[] config, byte[] table, boolean brightComparison) {
+             this.transform = transform;
+             long[][] records = M10RWbShadow3Y.recordsFor(means, transform, 1, true);
+             int count = 0;
+@@ -91,7 +134,16 @@ final class M10RWbReferenceTrial {
+             gains = selected.selectedGainsRgb;
+             measuredWeight = selected.measuredClassWeight;
+             totalWeight = selected.totalFinalWeight;
+-            if (!"unsigned_weighted_mix".equals(selected.selectionRoute) || selected.measuredClassWeight <= 0)
++            accepted = selected.gateAcceptedCells;
++            // The aggregation buckets collapse rejected tags. Preserve the original byte tags for comparison.
++            tagCounts = brightComparison ? new int[256] : null;
++            if (brightComparison) for (int[] cell : selected.cells) tagCounts[cell[6]]++;
++            weights = selected.finalClassWeights16;
++            if (!"unsigned_weighted_mix".equals(selected.selectionRoute)) {
++                throw new IllegalArgumentException(brightComparison
++                        ? "NO_WEIGHTED_COLOUR_RESULT" : "NO_MEASURED_COLOUR_WEIGHT");
++            }
++            if (!brightComparison && selected.measuredClassWeight <= 0)
+                 throw new IllegalArgumentException("NO_MEASURED_COLOUR_WEIGHT");
+             M10RRenderedColor1A.Result target = color.select(true, selected.selectedGainsRgb, IDENTITY, IDENTITY);
+             if (!target.applied || !Double.isFinite(target.kelvin))
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java
+index 741cfa8..c3792d6 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java
+@@ -64,6 +64,8 @@ public final class M10RWbSelector3Y {
+         public final LinkedHashMap<String, byte[]> workStages;
+         public final int gateAcceptedCells;
+         public final int totalFinalWeight;
++        /** Weights used in the final mix, indexed by classification tag minus one. */
++        public final int[] finalClassWeights16;
+         /** Weight in classes where the final mixed coordinates incorporate a measured class mean. */
+         public final int measuredClassWeight;
+         public final int[] selectedCoordinates;
+@@ -87,9 +89,11 @@ public final class M10RWbSelector3Y {
+             this.cells = cells;
+             this.classCounts16 = classCounts;
+             this.selectionRoute = selectionRoute;
++            this.finalClassWeights16 = new int[16];
+             int total = 0, measured = 0;
+             for (int tag : INCLUDED_CLASSES) {
+                 int weight = h(work, 0x7A + 2 * (tag - 2));
++                this.finalClassWeights16[tag - 1] = weight;
+                 total += weight;
+                 if (classCounts[tag - 1] > 9 && tag != 5 && tag != 6 && tag != 9)
+                     measured += weight;
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbDaylightTrialTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbDaylightTrialTest.java
+new file mode 100644
+index 0000000..03bbedb
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbDaylightTrialTest.java
+@@ -0,0 +1,27 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import org.json.JSONObject;
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public class M10RWbDaylightTrialTest {
++    @Test public void limitsTheComparisonToTheRangeOfBrightReferencePhotos() {
++        assertNull(M10RWbExposureTrial.unbound().brightComparisonValue());
++        assertNull(M10RWbExposureTrial.fromCapture(null, 100, 2f).brightComparisonValue());
++        for (long exposureNs : new long[]{1000000000L, 4000000L, 1000000L, 100000L})
++            assertNull(M10RWbExposureTrial.fromCapture(exposureNs, 100, 2f).brightComparisonValue());
++        M10RWbExposureTrial bright = M10RWbExposureTrial.fromCapture(415294L, 100, 1.63f);
++        assertEquals(Integer.valueOf(1861), bright.brightComparisonValue());
++        assertNull(bright.packetValue);
++    }
++
++    @Test public void keepsAnUnavailableComparisonOutOfTheCaptureWhite() throws Exception {
++        M10RWbExposureTrial bright = M10RWbExposureTrial.fromCapture(415294L, 100, 1.63f);
++        JSONObject log = M10RWbReferenceTrial.evaluate(null, null, null, null, bright, null, null, null);
++        JSONObject comparison = log.getJSONObject("brightComparison");
++        assertEquals("OUTSIDE_REFERENCE_RANGE", log.getString("status"));
++        assertTrue(!log.has("phoneUnitGreenNeutral") && !log.getBoolean("applied"));
++        assertEquals("TARGET_MODEL_MISSING", comparison.getString("reason"));
++        assertTrue(!comparison.has("illustrativeSourceNeutral") && !comparison.getBoolean("applied"));
++    }
++}
