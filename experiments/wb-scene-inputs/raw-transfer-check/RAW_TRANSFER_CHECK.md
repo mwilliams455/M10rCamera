@@ -31,7 +31,6 @@ A single quarter of this scene does not explain the warm illuminant estimate tha
 
 A usable external reference would contain physical 15 Ultra and M10-R RAW measurements of the same set of colours under the same illuminant, or independent measured profiles of both complete camera systems with enough data to predict those responses. A repeat shot of the portrait on the phone alone does not supply that reference. The next comparison should score predicted Leica RAW colours and then compare the selector’s gains against the camera’s recorded Auto WB, using scenes excluded from fitting. Each phone and physical RAW mode supplies its own source profile.
 
-[Notebookcheck’s RAW comparison](https://www.notebookcheck.net/We-tested-the-best-smartphone-cameras-Our-verdict-and-RAW-files-for-photo-pros.1057598.0.html) provides stock phone DNGs for four smartphones. [Cobalt’s M10-R report](https://www.cobalt-image.com/spectre-measurements-leica-m10r/) publishes Leica spectral benchmark results. [A 15 Ultra owner’s studio calibration](https://community.adobe.com/questions-680/issue-with-managing-camera-profiles-907760) describes creating chart profiles for two phone apps and shows screenshots. None of these publications supplies a matched 15 Ultra and M10-R RAW pair.
 
 ## Replay files
 
