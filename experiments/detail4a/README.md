@@ -76,6 +76,18 @@ git apply /path/to/M10rCamera/experiments/detail4a/detail4a.patch
 
 That layout takes native libraries from the delivered APK, so `libdngCreator` must still be rebuilt from `m10rRender.cpp` to include DETAIL4A. Add `-Pm10rDetail4A=false` for the exact DETAIL3D control.
 
+## First phone result
+
+Build 1.52 (29011) was run on the Xiaomi 15 Ultra main camera on 29 November 2026 at 19:20: indoor evening light, ISO 800, 1/26.5 s, High contrast. The photograph is private and not committed. Sidecar values:
+
+- `renderLook` ends in `_DETAIL4A`. DETAIL4A executed with luma noise reduction applied.
+- Chroma noise reduction was gated off: measured chroma σ ≤ 1.2 codes against the 1.5 knee. AMaZE on the phone is far cleaner in chroma than the host MHC stand-in.
+- Coring 450–572. 1,026,714 edge pixels changed. A host replay of the same DNG through DETAIL3D changed 1,911,724.
+- Timing: noise reduction 198 ms, edge pass 85 ms. The whole detail stage took 283 ms, against 81 ms for DETAIL3D in the 1.51 capture.
+- The rebuilt `libm10rfirmwareshadow` reported `nativeSelfTestPassed: true` on the phone.
+- The Leica Auto WB was applied (`m10rPhotoWhiteBalance.status = APPLIED`, 2,938 K, 537 / 256 / 601). The host replay reproduced the phone JPEG colour to a blurred mean absolute error of 1.0 / 0.4 / 1.5 codes.
+- In the JPEG, a white humidifier measured a\* +1.2 / b\* −0.1 and the ceiling a\* +2.1 / b\* +1.4. Skin hue measured 67–75°. Residual luma grain in a flat wall measured 4.0 codes.
+
 ## Phone check
 
 Shoot the same indoor scene on 1.51 and 1.52 at Standard contrast. Keep each JPEG and sidecar. Compare skin and flat fabric at 100%, and check `detail4A.statsAvailable`, `lumaNoiseReductionApplied` and `noiseReductionMs`. A bright daylight frame should show `lumaNoiseReductionApplied=false` or a small σ. Also time the full save on the phone. On-device cost is not yet measured; the host figure above is the only timing.
