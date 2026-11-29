@@ -1,8 +1,10 @@
 # M10-R white balance from the delivered RAW exposure
 
-Version 1.49 applies the M10-R Auto WB experiment to saved photographs. On the registered 15 Ultra main-camera RAW stream, a converged selection controls the JPEG and the physical-camera profile in its sibling DNG. The sidecar records the decision and any fallback. [Build, verification and phone test](PHOTO_WB.md).
+Version 1.50 fixes dim indoor captures that fell back to the phone’s white balance on 1.49. [Indoor RAW validation and 1.50 build](DIM_WB.md).
 
-The first seven patches developed and tested the selection as a diagnostic. The eighth patch connects it to the renderer. [Source calibration](PEER_STREAM.md) · [Foliage and indoor results](IR_RANGE.md) · [Whole-frame daylight](WHOLE_FRAME_WB.md) · [Sensor transfer](SENSOR_TRANSFER.md) · [Daylight comparison](DAYLIGHT.md) · [Calibration](CALIBRATION.md)
+Version 1.49 first applied the M10-R Auto WB experiment to saved photographs. On the registered 15 Ultra main-camera RAW stream, a converged selection controls the JPEG and the physical-camera profile in its sibling DNG. The sidecar records the decision and any fallback. [Build, verification and phone test](PHOTO_WB.md).
+
+The first seven patches developed and tested the selection as a diagnostic. The eighth patch connects it to the renderer. The ninth fixes the dim exposure and warm iteration boundary. [Source calibration](PEER_STREAM.md) · [Foliage and indoor results](IR_RANGE.md) · [Whole-frame daylight](WHOLE_FRAME_WB.md) · [Sensor transfer](SENSOR_TRANSFER.md) · [Daylight comparison](DAYLIGHT.md) · [Calibration](CALIBRATION.md)
 
 ## Apply to the app
 
@@ -25,6 +27,8 @@ git apply --check /path/to/M10rCamera/experiments/wb-scene-inputs/peer-stream.pa
 git apply /path/to/M10rCamera/experiments/wb-scene-inputs/peer-stream.patch
 git apply --check /path/to/M10rCamera/experiments/wb-scene-inputs/photo-wb.patch
 git apply /path/to/M10rCamera/experiments/wb-scene-inputs/photo-wb.patch
+git apply --check /path/to/M10rCamera/experiments/wb-scene-inputs/dim-wb.patch
+git apply /path/to/M10rCamera/experiments/wb-scene-inputs/dim-wb.patch
 ./gradlew -Pm10rDetail3D=true -Pm10rPeerPhotoWb=true :app:assembleDebug
 ```
 

@@ -1,0 +1,284 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index b2c0c9a..e27878d 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29008
++        versionCode 29009
+         buildConfigField 'boolean', 'M10R_PEER_PHOTO_WB',
+                 providers.gradleProperty('m10rPeerPhotoWb').getOrElse('false')
+         // Same-frame selector diagnostics only; source Auto/manual authority is unchanged.
+@@ -74,7 +74,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.49-m10r-photo-wb-test'
++        versionName '1.50-m10r-dim-wb-test'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index c9d6b25..22eda05 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -1708,6 +1708,13 @@ public final class M10RNativeRenderer {
+         diagnostics.put("m10rPhotoWhiteBalance", decision);
+         JSONObject selector = diagnostics.optJSONObject("m10rWbSelector3Y");
+         JSONObject raw = diagnostics.optJSONObject("photographicRawResponse2S");
++        JSONObject profileTrial = selector == null ? null : selector.optJSONObject("peerCalibrationTrial");
++        if (profileTrial != null) {
++            decision.put("exposureEV100", profileTrial.opt("deliveredEV100"))
++                    .put("brightnessSource", profileTrial.opt("brightnessSource"))
++                    .put("solverStatus", profileTrial.opt("status"))
++                    .put("solverReason", profileTrial.opt("reason"));
++        }
+         String fallback = "PHOTO_WB_DISABLED";
+         if (enabled) {
+             try {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbExposureTrial.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbExposureTrial.java
+index 2731144..30b9a81 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbExposureTrial.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbExposureTrial.java
+@@ -25,6 +25,19 @@ final class M10RWbExposureTrial {
+         return new M10RWbExposureTrial(null, null, "UNBOUND_SOURCE_RESULT");
+     }
+ 
++    // Exposure fit at the darkest reference is about -252 counts. That same Leica
++    // exposure actually recorded -377. Keep any extension inside that evidence.
++    private static final int DIM_REFERENCE_CONTROL = -377;
++
++    Integer equivalentDimControl(byte[] config) {
++        if (ev100 == null || ev100 >= MIN_EV100) return null;
++        double predicted = INTERCEPT + SLOPE * ev100;
++        if (predicted < DIM_REFERENCE_CONTROL) return null;
++        int edge = (int) Math.round(INTERCEPT + SLOPE * MIN_EV100);
++        return M10RWbSelector3Y.sameDarkBrightnessState(DIM_REFERENCE_CONTROL, edge, config)
++                ? DIM_REFERENCE_CONTROL : null;
++    }
++
+     Integer brightComparisonValue() {
+         if (ev100 == null || ev100 < BRIGHT_LOW_EV100 || ev100 > BRIGHT_HIGH_EV100) return null;
+         return (int) Math.round(INTERCEPT + SLOPE * ev100);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java
+index 724f9a5..3de2146 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java
+@@ -83,7 +83,7 @@ final class M10RWbPeerProfile {
+             M10RWbExposureTrial exposure, double[] targetA, double[] targetD65, M10RRenderedColor1A color,
+             byte[] config, byte[] table) throws JSONException {
+         String key = streamKey(binding, raw);
+-        if (key == null || (exposure.packetValue == null && exposure.brightComparisonValue() == null)) return;
++        if (key == null) return;
+         try {
+             JSONObject trial = evaluate(registry().optJSONObject(key), raw, source, exposure,
+                     targetA, targetD65, color, config, table);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
+index e7e4545..62d2436 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
+@@ -19,7 +19,7 @@ final class M10RWbReferenceTrial {
+     private static final int COOL_STEPS = (int) Math.ceil(-D75_FRACTION * STEPS);
+     private static final double[] IDENTITY = {1,0,0,0,1,0,0,0,1};
+ 
+-    private enum Mode { FIXED_IR, BRIGHT_COMPARISON, IR_RANGE }
++    private enum Mode { FIXED_IR, BRIGHT_COMPARISON, IR_RANGE, PEER_RANGE }
+ 
+     static JSONObject evaluate(JSONObject raw, M10RWbShadow3Y.Profile[] profiles,
+             double[] targetA, double[] targetD65, M10RWbExposureTrial exposure,
+@@ -56,9 +56,14 @@ final class M10RWbReferenceTrial {
+             brightness = exposure.brightComparisonValue();
+             source = "EXTRAPOLATED_EXPOSURE_FIT";
+         }
+-        JSONObject log = rangeLog(source).put("revision", "M10R_WB_PEER_STREAM_TRIAL_V1");
++        if (brightness == null) {
++            brightness = exposure.equivalentDimControl(config);
++            source = "DIM_REFERENCE_EQUIVALENT_STATE";
++        }
++        JSONObject log = rangeLog(source).put("revision", "M10R_WB_PEER_STREAM_TRIAL_V2")
++                .put("deliveredEV100", exposure.ev100 == null ? JSONObject.NULL : exposure.ev100);
+         if (brightness == null) return log.put("status", exposure.status);
+-        return solve(log, raw, profiles, targetA, targetD65, brightness, color, config, table, Mode.IR_RANGE);
++        return solve(log, raw, profiles, targetA, targetD65, brightness, color, config, table, Mode.PEER_RANGE);
+     }
+ 
+     private static JSONObject rangeLog(String brightnessSource) throws JSONException {
+@@ -70,6 +75,7 @@ final class M10RWbReferenceTrial {
+             double[] targetA, double[] targetD65, int p36, M10RRenderedColor1A color,
+             byte[] config, byte[] table, Mode mode) throws JSONException {
+         boolean brightComparison = mode == Mode.BRIGHT_COMPARISON;
++        boolean fullIrRange = mode == Mode.IR_RANGE || mode == Mode.PEER_RANGE;
+         try {
+             if (color == null) throw new IllegalArgumentException("TARGET_MODEL_MISSING");
+             M10RWbSourceProfiles source = M10RWbSourceProfiles.from(profiles);
+@@ -81,7 +87,7 @@ final class M10RWbReferenceTrial {
+             for (int i = 0; i < ANCHORS.length; i++) header.putShort(0x4c + i * 2, (short) ANCHORS[i]);
+             log.put("p36Estimate", p36);
+             int[] effects = null;
+-            if (mode == Mode.IR_RANGE) {
++            if (fullIrRange) {
+                 effects = M10RWbSelector3Y.irEffects(p36, config);
+                 log.put("controlStates", effects.length);
+             } else {
+@@ -108,7 +114,7 @@ final class M10RWbReferenceTrial {
+                         double[] transform = M10RWbShadow3Y.multiply(M10RWbSourceProfiles.blend(targetD65, targetA, Math.max(0, f)),
+                                 M10RWbShadow3Y.inverse3(source.at(f)));
+                         try {
+-                            cache[slot] = new Trial(means, transform, packet, color, config, table, brightComparison, effects);
++                            cache[slot] = new Trial(means, transform, packet, color, config, table, brightComparison, effects, mode == Mode.PEER_RANGE);
+                         } catch (UnsupportedIr failure) {
+                             return log.put("failedProfileIndex", index).put("measuredControlStates", failure.supported)
+                                     .put("status", "NO_CANDIDATE").put("reason", failure.getMessage());
+@@ -122,6 +128,9 @@ final class M10RWbReferenceTrial {
+                 agreed = index;
+             }
+             Trial result = cache[agreed + COOL_STEPS];
++            // The endpoint may be probed on an iteration. Publication still requires
++            // the converged temperature itself to lie inside the calibrated grid.
++            temperatureIndex(result.kelvin);
+             JSONObject neutral = M10RWbShadow3Y.inverseNeutral(result.transform, result.gains);
+             if (!neutral.has("phoneUnitGreenNeutral")) return log.put("status", "INVALID_SOURCE_NEUTRAL");
+             if (result.kelvin > D65_K)
+@@ -132,7 +141,7 @@ final class M10RWbReferenceTrial {
+                     .put("measuredClassWeight", result.measuredWeight)
+                     .put("totalFinalWeight", result.totalWeight)
+                     .put("omittedCells", result.omitted);
+-            if (mode == Mode.IR_RANGE)
++            if (fullIrRange)
+                 log.put("chosenControlEffect", result.range.effect)
+                         .put("fixedProfileGainSpanStops", result.range.spanStops);
+             if (brightComparison) {
+@@ -196,7 +205,7 @@ final class M10RWbReferenceTrial {
+         final M10RWbSelector3Y.IrRange range;
+ 
+         Trial(double[][] means, double[] transform, byte[] packet, M10RRenderedColor1A color,
+-                byte[] config, byte[] table, boolean brightComparison, int[] effects) {
++                byte[] config, byte[] table, boolean brightComparison, int[] effects, boolean allowWarmProbe) {
+             this.transform = transform;
+             long[][] records = M10RWbShadow3Y.recordsFor(means, transform, 1, true);
+             int count = 0;
+@@ -224,7 +233,7 @@ final class M10RWbReferenceTrial {
+             if (!target.applied || !Double.isFinite(target.kelvin))
+                 throw new IllegalArgumentException("TARGET_WHITE_UNRESOLVED");
+             kelvin = target.kelvin;
+-            next = temperatureIndex(kelvin);
++            next = allowWarmProbe && kelvin > 0 && kelvin < A_K ? STEPS : temperatureIndex(kelvin);
+         }
+     }
+ 
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java
+index 57f1326..9c5601f 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java
+@@ -383,6 +383,19 @@ public final class M10RWbSelector3Y {
+     }
+ 
+     /** Outside the outer breakpoints the control is constant. Signed delta spans all shorts. */
++    /** Below zero IR has one possible effect. Check every class prior for every
++     * signed brightness in the bounded interval before reusing its dim endpoint. */
++    static boolean sameDarkBrightnessState(int low, int high, byte[] config) {
++        if (low < Short.MIN_VALUE || low > high || high >= 0) return false;
++        for (int tag : PRIOR_CLASSES) {
++            int expected = prior(config, low, tag);
++            for (int bv = low + 1; bv <= high; bv++) {
++                if (prior(config, bv, tag) != expected) return false;
++            }
++        }
++        return true;
++    }
++
+     static int[] irEffects(int brightness, byte[] config) {
+         int low = h(config, 0x0e), high = h(config, 0x14);
+         controlEffect(low, brightness, config); // Validate the intervals even for a dark frame.
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDimWhiteBalanceTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDimWhiteBalanceTest.java
+new file mode 100644
+index 0000000..f697e6e
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDimWhiteBalanceTest.java
+@@ -0,0 +1,52 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.charset.StandardCharsets;
++import org.json.*;
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public class M10RDimWhiteBalanceTest {
++    private static final Path ASSETS = Path.of("src/main/assets/m10r_wbselector3y");
++
++    static JSONObject capture(JSONObject camera) throws Exception {
++        JSONObject raw;
++        try (var in = M10RDimWhiteBalanceTest.class.getResourceAsStream("/photowb/dim-grid.json")) {
++            raw = new JSONObject(new String(in.readAllBytes(), StandardCharsets.UTF_8));
++        }
++        var profiles = new M10RWbShadow3Y.Profile[2];
++        for (int n = 1; n <= 2; n++) {
++            profiles[n-1] = new M10RWbShadow3Y.Profile(n,camera.getInt("referenceIlluminant"+n),
++                    M10RRenderedColor1ATest.doubles(camera.getJSONArray("calibrationTransform"+n)),
++                    M10RRenderedColor1ATest.doubles(camera.getJSONArray("colorTransform"+n)));
++        }
++        var target = M10RRenderedColor1ATest.fixture();
++        var registry = new JSONObject(new String(Files.readAllBytes(ASSETS.resolve("peer_stream_profiles.json")), StandardCharsets.UTF_8));
++        var exposure = M10RWbExposureTrial.fromCapture(raw.getLong("exposureNs"),raw.getInt("iso"),
++                (float)raw.getDouble("phoneAperture"));
++        var trial = M10RWbPeerProfile.evaluate(
++                registry.getJSONObject("db8e13cbe00b884b2c2e3a2a4b65a78fa14f54da796fc8ffd30e93991f977dfe"),
++                raw, profiles, exposure, M10RRenderedColor1ATest.doubles(target.getJSONArray("profileA")),
++                M10RRenderedColor1ATest.doubles(target.getJSONArray("profileD65")),M10RRenderedColor1ATest.prep(target),
++                Files.readAllBytes(ASSETS.resolve("ca9_default_k3r.bin")),
++                Files.readAllBytes(ASSETS.resolve("classification_table3r.bin")));
++        assertEquals(trial.toString(),"DIAGNOSTIC_CANDIDATE",trial.getString("status"));
++        assertEquals("DIM_REFERENCE_EQUIVALENT_STATE",trial.getString("brightnessSource"));
++        assertEquals(2862.414,trial.getDouble("targetKelvin"),.05);
++        assertEquals(92,trial.getInt("measuredClassWeight"));
++        assertEquals("[[32,128,127],[96,128,127]]",trial.getJSONArray("profilePaths").toString());
++        return new JSONObject().put("raw",raw).put("vendor",raw.getJSONArray("vendor")).put("trial",trial);
++    }
++
++    @Test public void dimRuleOnlyAdmitsAnEquivalentDarkIntervalWithinObservedControlBounds() throws Exception {
++        byte[] cfg = Files.readAllBytes(ASSETS.resolve("ca9_default_k3r.bin"));
++        assertEquals(Integer.valueOf(-377), M10RWbExposureTrial.fromCapture(36511835L,1250,1.63f).equivalentDimControl(cfg));
++        assertNull(M10RWbExposureTrial.fromCapture(65000000L,1250,1.63f).equivalentDimControl(cfg));
++        assertNull(M10RWbExposureTrial.fromCapture(35000000L,500,1.63f).equivalentDimControl(cfg));
++        assertNull(M10RWbExposureTrial.unbound().equivalentDimControl(cfg));
++        assertFalse(M10RWbSelector3Y.sameDarkBrightnessState(-32768,-251,cfg));
++        assertFalse(M10RWbSelector3Y.sameDarkBrightnessState(-377,0,cfg));
++        assertThrows(IllegalArgumentException.class,()->M10RWbReferenceTrial.temperatureIndex(2704.4));
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalanceTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalanceTest.java
+index e21955e..e5ce591 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalanceTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalanceTest.java
+@@ -39,7 +39,10 @@ public class M10RPhotoWhiteBalanceTest {
+         matrix(c, CameraCharacteristics.SENSOR_FORWARD_MATRIX1, camera, "forwardMatrix1");
+         matrix(c, CameraCharacteristics.SENSOR_FORWARD_MATRIX2, camera, "forwardMatrix2");
+         try (var log = mockStatic(com.particlesdevs.photoncamera.util.Log.class)) {
+-            for (int i = 0; i < 2; i++) {
++            JSONArray captures = fixture.getJSONArray("captures");
++            captures.put(M10RDimWhiteBalanceTest.capture(camera));
++            int[][] expected = {{898,256,368}, {630,256,500}, {524,256,630}};
++            for (int i = 0; i < captures.length(); i++) {
+                 JSONObject shot = fixture.getJSONArray("captures").getJSONObject(i);
+                 JSONObject raw = shot.getJSONObject("raw"), trial = shot.getJSONObject("trial");
+                 JSONObject selector = new JSONObject().put("actualPhotographicFrameBound", true).put("peerCalibrationTrial", trial);
+@@ -53,7 +56,7 @@ public class M10RPhotoWhiteBalanceTest {
+                 when(result.getFrameNumber()).thenReturn(frame);
+                 var colour = M10RNativeRenderer.preparePhotoColour(true, c, result, request, diagnostics);
+                 assertEquals(diagnostics.toString(), "APPLIED", diagnostics.getJSONObject("m10rPhotoWhiteBalance").getString("status"));
+-                assertArrayEquals(i == 0 ? new int[]{898,256,368} : new int[]{630,256,500}, colour.copyCa9());
++                assertArrayEquals(expected[i], colour.copyCa9());
+                 assertTrue(colour.sourceWhite().isPeer());
+                 verify(result,never()).get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
+                 Object source = M10RSourceCalibration3CTest.field(colour,"source");
+diff --git a/app/src/test/resources/photowb/dim-grid.json b/app/src/test/resources/photowb/dim-grid.json
+new file mode 100644
+index 0000000..cf66c5b
+--- /dev/null
++++ b/app/src/test/resources/photowb/dim-grid.json
+@@ -0,0 +1 @@
++{"cfa":0,"white":1023,"sampleCounts":[64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64],"blackByCfaPhase":[64,64,64,64],"blackSubtractedSumsCellMajor":[2289,3720,3658,1060,2330,3629,3757,1065,2446,3841,3943,1116,3448,5632,5640,1642,2969,5390,5490,1753,3734,6811,6744,2163,4467,7971,8038,2565,4209,7561,7581,2394,930,1587,1624,614,634,1036,1110,399,446,825,806,321,452,732,716,268,391,681,682,239,413,669,695,254,289,546,528,175,3545,5428,5364,1546,5123,7986,8094,2341,1906,2896,2857,851,3786,5940,5703,1691,3742,5815,5698,1667,4184,6561,6531,1809,2415,3762,3659,1039,2348,3760,3783,1042,2420,3908,3835,1101,2522,4037,4077,1183,3575,5995,5889,1760,3168,5862,5788,1899,4064,7414,7492,2323,4930,8857,8886,2825,5012,8823,8815,2830,956,1604,1654,592,666,1135,1147,421,529,940,975,363,377,627,613,222,362,563,588,183,2276,2884,2886,719,2654,3751,3683,958,6009,9006,9140,2494,4248,6416,6459,1858,3963,5984,6001,1659,4213,6471,6522,1882,5623,8704,8679,2463,3583,5483,5615,1620,2181,3239,3389,962,2312,3732,3776,1089,2387,3918,3876,1175,2509,4142,4137,1231,3521,5907,5886,1816,3298,5976,5984,1979,4206,7651,7657,2416,5125,9096,9225,2844,5426,9906,9906,3090,1329,2186,2150,704,782,1286,1290,526,771,1370,1361,494,631,1114,1127,437,1206,1599,1582,422,2709,3354,3422,791,2876,4502,4557,1449,6287,9706,9646,2656,5396,8344,8430,2421,4774,7331,7368,2138,5297,8282,8187,2272,5529,8432,8555,2385,3378,5238,5199,1510,1735,2847,2764,880,2333,3795,3732,1063,2390,3790,3803,1102,2476,4255,4129,1234,3464,5979,5956,1819,3178,5988,5981,1993,3982,7363,7348,2372,4815,8834,8807,2868,4723,8504,8488,2687,624,938,950,261,429,725,720,207,437,783,741,280,718,1215,1162,444,1640,2228,2182,658,2742,3411,3452,822,3578,5289,5379,1508,5378,8358,8211,2386,5437,8428,8480,2392,4043,6273,6326,1812,5173,8021,7949,2204,4390,6615,6642,1786,969,1406,1502,420,2719,4667,4656,1424,2253,3823,3793,1125,2393,3913,3862,1117,2633,4421,4374,1273,3081,5596,5582,1778,3111,5904,5924,1983,3737,7084,6997,2340,4486,8287,8173,2646,3989,7499,7415,2407,1419,2483,2456,776,607,1041,1026,311,504,894,916,268,431,759,687,234,2085,2662,2583,654,3404,4411,4416,1174,6299,9348,9502,2674,4956,7628,7657,2164,5119,8142,8072,2303,6718,10381,10316,2838,6303,9428,9479,2612,2753,4054,4212,1151,2220,3677,3698,1062,3171,5464,5393,1715,2220,3672,3714,1068,2315,3847,3840,1127,2688,4422,4529,1342,2939,5387,5310,1743,2834,5388,5286,1727,3108,5699,5694,1809,3814,6788,6655,2064,3629,6624,6494,2075,2536,4568,4583,1415,1472,2574,2585,794,2164,3408,3354,1030,635,1103,1071,326,2450,3013,3058,736,4478,6174,6040,1622,8479,12578,12744,3487,7072,10126,10165,2693,7574,11250,11143,3123,9937,14575,14374,3883,9413,13344,13119,3492,7817,10989,10844,2904,5846,8365,8284,2183,2501,4065,3959,1206,2127,3615,3619,1076,2283,3764,3809,1138,2776,4774,4660,1369,2581,4856,4842,1533,1852,3300,3251,992,1207,2151,2061,620,1539,2597,2578,690,1288,2272,2136,609,1516,2695,2678,763,1559,2526,2487,674,1351,3022,3016,1153,2146,3753,3786,1120,2593,3136,3126,778,7919,10850,10735,2880,11502,16369,16270,4372,9864,14004,13848,3744,7255,10495,10362,2696,7621,10746,10616,2866,6902,9934,9654,2536,5977,8531,8419,2191,4921,7117,6998,1893,1821,2573,2654,741,2716,4427,4419,1242,2732,4591,4557,1401,2819,4992,4950,1528,2350,4607,4555,1536,2357,4668,4699,1543,1947,3170,3068,899,3594,4849,4817,1214,7026,8887,8868,2183,7704,8993,8797,2095,8126,9209,9326,2339,6715,7899,7981,1962,4820,6427,6373,1682,9592,12932,13023,3496,11449,15939,16028,4274,15151,21668,21356,5688,11490,16179,16394,4346,4793,6592,6531,1693,5436,7699,7586,1959,7413,10379,10184,2669,6585,9383,9277,2374,4273,6120,5922,1548,1503,2164,2121,570,2383,4355,4451,1436,2589,4937,4835,1669,3067,5785,5696,1896,3322,6375,6371,2121,3314,6244,6203,2028,2217,3058,3042,791,10726,12845,12598,3034,8042,9440,9479,2230,14151,16599,16294,3937,9387,10249,10239,2411,6679,7159,7109,1622,5279,6647,6560,1696,6773,9039,9247,2432,14704,20031,19981,5386,11910,16811,16491,4430,9866,14226,13703,3772,3003,4267,4179,1126,4106,5728,5654,1556,3758,5231,5115,1319,2936,4108,4058,1067,2479,3440,3383,930,1569,2195,2137,572,2957,5506,5450,1795,3414,6400,6335,2108,3953,7449,7463,2409,4389,8433,8354,2797,3528,6280,6373,1922,1400,1837,1757,456,2319,2691,2681,653,3028,3297,3302,755,4743,5311,5124,1204,4145,4156,4156,953,4199,4327,4196,948,3345,4027,3924,1011,6397,8739,8452,2313,10875,15076,15153,4111,12677,17465,17586,4746,7551,10213,10247,2660,2527,3396,3468,871,2526,3522,3415,907,3433,4747,4827,1257,1776,2334,2312,607,1559,1993,2052,543,1183,1650,1628,436,3440,6457,6406,2111,3974,7432,7352,2451,4528,8532,8626,2869,5267,9789,9697,3241,4502,8327,8292,2762,690,957,941,245,899,1089,1090,285,1126,1296,1268,329,2296,2357,2416,535,3598,3558,3590,796,2615,2632,2645,568,2653,3529,3412,960,8258,11412,11585,3114,13460,18910,18796,5056,7310,10140,10025,2782,4354,6044,5936,1575,2927,4057,4046,1105,3601,5024,5047,1347,3508,4874,4998,1289,2612,3655,3636,939,2064,2786,2790,723,653,891,891,241,3666,6855,6795,2277,4189,7900,7891,2622,4846,9140,8856,2995,5292,10107,9913,3298,5112,9499,9334,3051,911,1310,1370,359,646,778,849,189,367,471,447,123,1550,1564,1597,364,2321,2258,2185,491,592,724,723,166,2509,3483,3402,1010,7620,10659,10657,2821,7367,10190,10088,2694,4531,6399,6285,1580,3455,4732,4709,1217,5767,8031,8010,2113,5023,6821,6722,1771,5219,7250,7062,1901,3878,5290,5252,1366,5297,7516,7391,1978,4300,6205,6217,1650,3691,6742,6788,2233,4189,7972,7842,2605,4674,8957,8780,2870,5244,9818,9770,3229,5756,10786,10642,3526,3414,6154,6033,1984,593,883,873,255,333,443,437,122,412,501,460,122,562,640,675,156,980,1208,1141,311,1331,1770,1756,454,3545,4851,4874,1346,4093,5544,5523,1466,2768,3677,3679,941,2477,3237,3272,827,2034,2690,2575,657,2161,2869,2829,775,2052,2681,2677,707,2856,3910,3928,1030,3799,5297,5252,1380,3758,5237,5318,1376,3553,6490,6464,2142,3996,7471,7378,2437,4455,8395,8414,2783,4952,9245,9178,3055,5364,10175,10046,3338,5766,10845,10777,3489,3964,6717,6789,2057,1022,1493,1420,384,967,1301,1268,322,1237,1570,1676,444,1639,2061,2030,523,1703,2135,2143,525,1430,1767,1783,444,1882,2488,2457,572,1922,2430,2478,618,1751,2204,2217,511,1674,2134,2093,497,1381,1779,1742,443,1423,1804,1815,464,2162,2919,2912,726,2049,2806,2756,741,1619,2160,2198,553,3275,6046,5938,1963,3707,6942,6866,2241,4184,7816,7863,2576,4649,8517,8525,2813,4911,9036,9161,3019,5096,9663,9603,3165,3865,6051,6066,1761,1458,1964,2021,522,1404,1764,1733,477,1944,2502,2462,581,3846,4886,5132,1229,4698,5897,5871,1467,4035,5156,5191,1225,3960,5041,5053,1181,1773,2292,2306,546,934,1146,1225,298,746,937,996,217,551,677,686,157,443,587,546,134,352,483,440,111,454,569,549,141,406,531,527,132,3017,5453,5513,1788,3483,6296,6193,2088,3795,6909,6967,2286,4146,7649,7593,2607,4456,8208,8202,2671,4599,8514,8584,2847,3210,4573,4650,1213,2019,2666,2673,657,2409,3070,3061,760,3180,4046,4086,977,3502,4397,4511,1083,2419,2985,3019,711,2747,3478,3376,826,2479,3048,3072,707,1944,2529,2399,564,1276,1670,1720,398,812,1030,1069,260,669,852,819,210,522,665,658,153,311,432,380,92,595,761,786,189,1062,1398,1509,350],"physicalFingerprint":"a6f905f84034caa71ac1d765e4c5b4a180157535643b1346587f364ec2d93d26","iso":1250,"exposureNs":36511835,"phoneAperture":1.63,"vendor":[0.609375,1,0.326171875],"imageTimestampNs":123456,"resultTimestampNs":123456,"frameNumber":1}
