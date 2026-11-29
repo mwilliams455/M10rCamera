@@ -1,8 +1,8 @@
 # M10-R white balance from the delivered RAW exposure
 
-Seven development patches cover the exposure estimate, Leica calibration, daylight comparison, physical-camera profiles, scene whites above D65, unknown external IR and source calibration from lens-switch sequences. Apply them in order. [New same-RAW results](PEER_STREAM.md) · [Foliage and indoor results](IR_RANGE.md) · [Whole-frame daylight results](WHOLE_FRAME_WB.md) · [Sensor transfer](SENSOR_TRANSFER.md) · [Daylight comparison](DAYLIGHT.md) · [Calibration results](CALIBRATION.md)
+Version 1.49 applies the M10-R Auto WB experiment to saved photographs. On the registered 15 Ultra main-camera RAW stream, a converged selection controls the JPEG and the physical-camera profile in its sibling DNG. The sidecar records the decision and any fallback. [Build, verification and phone test](PHOTO_WB.md).
 
-This development patch adds a second white-balance trial to the Android camera app. The selector reads an estimate of the Leica ExtBv input derived from the delivered exposure time, ISO and aperture. The patch attaches its result to the photograph's JSON sidecar. The existing phone Auto WB still supplies the saved JPEG and DNG. The fixed-input diagnostic retains IR 256. A separate trial tests every reachable IR effect.
+The first seven patches developed and tested the selection as a diagnostic. The eighth patch connects it to the renderer. [Source calibration](PEER_STREAM.md) · [Foliage and indoor results](IR_RANGE.md) · [Whole-frame daylight](WHOLE_FRAME_WB.md) · [Sensor transfer](SENSOR_TRANSFER.md) · [Daylight comparison](DAYLIGHT.md) · [Calibration](CALIBRATION.md)
 
 ## Apply to the app
 
@@ -23,10 +23,14 @@ git apply --check /path/to/M10rCamera/experiments/wb-scene-inputs/ir-range.patch
 git apply /path/to/M10rCamera/experiments/wb-scene-inputs/ir-range.patch
 git apply --check /path/to/M10rCamera/experiments/wb-scene-inputs/peer-stream.patch
 git apply /path/to/M10rCamera/experiments/wb-scene-inputs/peer-stream.patch
-./gradlew -Pm10rDetail3D=true :app:testDebugUnitTest --tests '*M10RWb*TrialTest'
+git apply --check /path/to/M10rCamera/experiments/wb-scene-inputs/photo-wb.patch
+git apply /path/to/M10rCamera/experiments/wb-scene-inputs/photo-wb.patch
+./gradlew -Pm10rDetail3D=true -Pm10rPeerPhotoWb=true :app:assembleDebug
 ```
 
-The app reads the result already bound to the physical stream and checks the frame number, timestamp and camera identity. Missing delivered settings and exposures outside the reference interval produce an explicit status in `m10rWbSelector3Y.exposureTrial`. Every in-range profile/scale trial records a second set of gains, the inverse source neutral, the weight in classes using measured coordinates, and total final weight. The fixed-input trials remain available in the same sidecar for comparison. Neither branch selects an illuminant, profile or scale for the photograph.
+## Earlier diagnostic builds
+
+With the photographic feature disabled, the app reads the result already bound to the physical stream and checks the frame number, timestamp and camera identity. Missing delivered settings and exposures outside the reference interval produce an explicit status in `m10rWbSelector3Y.exposureTrial`. Every in-range profile/scale trial records a second set of gains, the inverse source neutral, the weight in classes using measured coordinates, and total final weight. The fixed-input trials remain available in the same sidecar for comparison. Neither branch selects an illuminant, profile or scale for the photograph.
 
 The diagnostic adapter omits cells with finite negative target components at the pinned configuration and zero input black. Those all-zero tuples are rejected by the existing gate. The sidecar records their positions. Nonfinite or overflowing input and an entirely omitted grid fail the affected trial. The original strict conversion remains available to callers.
 
@@ -65,3 +69,4 @@ A separate sweep held ExtBv at 433 and covered every distinct selector-control o
 I also tested the conversion from the selected target gains back to the phone white. The fixed-endpoint inverse returned [631, 256, 440] when passed back through the actual renderer, versus the selector’s intended [630, 256, 434]. A numerical inverse corrected the phone neutral to [0.70849, 1, 0.58557] and recovered all three intended gains after quantization. With that corrected neutral the doorframe measured [119, 191, 137] and the face [91, 92, 24]. The cast persisted when the renderer reproduced the exact selected gains. This narrows the next investigation to the RAW grid conversion and calibration anchors that determine which white the selector chooses. Existing captures support that work without a grey card or a reshoot.
 
 The Java regression methods and the complete adapter replay ran on a host JVM with Android's JSON implementation and compile-time Camera2 stubs. The base, patch application, original stage hashes and replay outputs were checked. Android packaging and live-device tests are pending.
+
