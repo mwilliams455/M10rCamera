@@ -1,0 +1,310 @@
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RFirmwareRaw2R.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RFirmwareRaw2R.java
+index 0c91f9b..e2480f4 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RFirmwareRaw2R.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RFirmwareRaw2R.java
+@@ -34,6 +34,8 @@ public final class M10RFirmwareRaw2R {
+     }
+     // Canonical [R, G on R row, G on B row, B], independently of Camera2 gain order.
+     private static final int[][] CHANNEL={{0,1,2,3},{1,0,3,2},{2,3,0,1},{3,2,1,0}};
++    static int canonicalChannel(int cfa, int phase) { return CHANNEL[cfa][phase]; }
++
+     public static Sample sample(ByteBuffer data,int offset,int stride,int width,int height,int cfa,
+             double[] black,int white,M10RMetering1U.Config cfg) {
+         if(data==null||cfg==null||width<208||height<160||width>8192||height>8192
+@@ -57,7 +59,7 @@ public final class M10RFirmwareRaw2R {
+             int sx=px&~1,sy=py&~1;counts[cell]++;
+             for(int p=0;p<4;p++) {
+                 int code=src.getShort(offset+(sy+(p>>1))*stride+(sx+(p&1))*2)&65535;
+-                int c=CHANNEL[cfa][p],i=cell*4+c;
++                int c=canonicalChannel(cfa,p),i=cell*4+c;
+                 double v=Math.max(0,code-black[p]);quad[c]=v;
+                 codes[i]+=code;corrected[i]+=v;
+                 if(code==white)at[i]++;if(code>white)above[i]++;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index ecd6bb4..a3dc882 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -334,7 +334,7 @@ public final class M10RNativeRenderer {
+             // Exact selector arithmetic on explicitly uncalibrated input variants.
+             // This immutable same-frame diagnostic has no photographic WB authority.
+             try { M10RWbShadow3Y.append(d, frame, characteristics, captureResult, captureRequest,
+-                    M10_CM_A, M10_CM_D65); }
++                    M10_CM_A, M10_CM_D65, RENDERED_COLOR); }
+             catch (RuntimeException | LinkageError | OutOfMemoryError ignored) { /* diagnostic only */ }
+         }
+         timing3E.next("rawNormalizationWithInlineMeterStats");
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
+new file mode 100644
+index 0000000..d1902e9
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
+@@ -0,0 +1,147 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/** Bounded, per-frame test of the public-DNG calibration in Leica target space. */
++final class M10RWbReferenceTrial {
++    // B,G0,G1,R for each of the two recorded target-camera calibration groups.
++    private static final int[] ANCHORS = {8687,10331,10242,3437,4826,9848,9812,4962};
++    private static final double TARGET_WHITE = 15000.0;
++    private static final int STEPS = 128, MAX_ITERATIONS = 8;
++    private static final double[] IDENTITY = {1,0,0,0,1,0,0,0,1};
++
++    static JSONObject evaluate(JSONObject raw, M10RWbShadow3Y.Profile[] profiles,
++            double[] targetA, double[] targetD65, M10RWbExposureTrial exposure,
++            M10RRenderedColor1A color, byte[] config, byte[] table) throws JSONException {
++        JSONObject log = new JSONObject().put("revision", "M10R_WB_REFERENCE_GRID_V1")
++                .put("diagnosticOnly", true).put("applied", false).put("calibration", "public_DNG_body_A")
++                .put("targetHeadroom", TARGET_WHITE).put("exposureStatus", exposure.status);
++        if (exposure.packetValue == null) return log.put("status", exposure.status);
++        try {
++            if (color == null) throw new IllegalArgumentException("TARGET_MODEL_MISSING");
++            M10RWbShadow3Y.Profile daylight = endpoint(profiles, 21), tungsten = endpoint(profiles, 17);
++            double[] sourceDay = sourceMatrix(daylight), sourceA = sourceMatrix(tungsten);
++            double[][] means = normalizedMeans(raw);
++            byte[] packet = M10RWbShadow3Y.experimentPacket();
++            ByteBuffer header = ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN);
++            header.putShort(0x36, exposure.packetValue.shortValue());
++            for (int i = 0; i < ANCHORS.length; i++) header.putShort(0x4c + i * 2, (short) ANCHORS[i]);
++            log.put("p36Estimate", exposure.packetValue).put("p34Fixed", header.getShort(0x34));
++
++            Trial[] cache = new Trial[STEPS + 1];
++            JSONArray paths = new JSONArray();
++            log.put("profilePaths", paths);
++            int agreed = -1;
++            for (int start : new int[]{STEPS / 4, 3 * STEPS / 4}) {
++                int index = start;
++                JSONArray path = new JSONArray();
++                paths.put(path);
++                boolean[] seen = new boolean[STEPS + 1];
++                for (int pass = 0; ; pass++) {
++                    if (seen[index]) return log.put("status", "PROFILE_CYCLE");
++                    if (pass == MAX_ITERATIONS) return log.put("status", "PROFILE_ITERATION_LIMIT");
++                    path.put(index);
++                    seen[index] = true;
++                    if (cache[index] == null) {
++                        double f = (double) index / STEPS;
++                        double[] transform = M10RWbShadow3Y.multiply(blend(targetD65, targetA, f),
++                                M10RWbShadow3Y.inverse3(blend(sourceDay, sourceA, f)));
++                        cache[index] = new Trial(means, transform, packet, color, config, table);
++                    }
++                    int next = cache[index].next;
++                    if (next == index) break;
++                    index = next;
++                }
++                if (agreed >= 0 && agreed != index) return log.put("status", "AMBIGUOUS_PROFILE");
++                agreed = index;
++            }
++            Trial result = cache[agreed];
++            JSONObject neutral = M10RWbShadow3Y.inverseNeutral(result.transform, result.gains);
++            if (!neutral.has("phoneUnitGreenNeutral")) return log.put("status", "INVALID_SOURCE_NEUTRAL");
++            return log.put("profileIndex128", agreed).put("targetKelvin", result.kelvin)
++                    .put("targetGainsRGB", new JSONArray(result.gains))
++                    .put("phoneUnitGreenNeutral", neutral.getJSONArray("phoneUnitGreenNeutral"))
++                    .put("measuredClassWeight", result.measuredWeight)
++                    .put("totalFinalWeight", result.totalWeight)
++                    .put("omittedCells", result.omitted).put("status", "DIAGNOSTIC_CANDIDATE");
++        } catch (IllegalArgumentException failure) {
++            return log.put("status", "NO_CANDIDATE").put("reason", failure.getMessage());
++        }
++    }
++
++    private static final class Trial {
++        final int[] gains;
++        final int measuredWeight, totalWeight;
++        final double[] transform;
++        final int next, omitted;
++        final double kelvin;
++
++        Trial(double[][] means, double[] transform, byte[] packet, M10RRenderedColor1A color,
++                byte[] config, byte[] table) {
++            this.transform = transform;
++            long[][] records = M10RWbShadow3Y.recordsFor(means, transform, 1, true);
++            int count = 0;
++            for (long[] record : records) if (record[0] == 0) count++;
++            omitted = count;
++            M10RWbSelector3Y.Result selected = M10RWbSelector3Y.evaluate(records, packet, config, table);
++            gains = selected.selectedGainsRgb;
++            measuredWeight = selected.measuredClassWeight;
++            totalWeight = selected.totalFinalWeight;
++            if (!"unsigned_weighted_mix".equals(selected.selectionRoute) || selected.measuredClassWeight <= 0)
++                throw new IllegalArgumentException("NO_MEASURED_COLOUR_WEIGHT");
++            M10RRenderedColor1A.Result target = color.select(true, selected.selectedGainsRgb, IDENTITY, IDENTITY);
++            if (!target.applied || !Double.isFinite(target.kelvin))
++                throw new IllegalArgumentException("TARGET_WHITE_UNRESOLVED");
++            kelvin = target.kelvin;
++            if (kelvin < 2856 || kelvin > 6504) throw new IllegalArgumentException("OUTSIDE_PROFILE_INTERVAL");
++            next = (int) Math.round(STEPS * (1 / kelvin - 1 / 6504.0) / (1 / 2856.0 - 1 / 6504.0));
++        }
++    }
++
++    private static M10RWbShadow3Y.Profile endpoint(M10RWbShadow3Y.Profile[] profiles, int id) {
++        M10RWbShadow3Y.Profile found = null;
++        if (profiles != null) for (M10RWbShadow3Y.Profile p : profiles) {
++            if (p == null || p.illuminant == null || p.illuminant != id) continue;
++            if (found != null) throw new IllegalArgumentException("AMBIGUOUS_ILLUMINANT");
++            found = p;
++        }
++        if (found == null) throw new IllegalArgumentException("MISSING_ILLUMINANT");
++        return found;
++    }
++
++    private static double[] sourceMatrix(M10RWbShadow3Y.Profile profile) {
++        M10RWbShadow3Y.requireMatrix(profile.calibration);
++        M10RWbShadow3Y.requireMatrix(profile.color);
++        return M10RWbShadow3Y.multiply(profile.calibration, profile.color);
++    }
++
++    private static double[] blend(double[] day, double[] tungsten, double weight) {
++        M10RWbShadow3Y.requireMatrix(day);
++        M10RWbShadow3Y.requireMatrix(tungsten);
++        double[] blended = new double[9];
++        for (int i = 0; i < 9; i++) blended[i] = (1 - weight) * day[i] + weight * tungsten[i];
++        return blended;
++    }
++
++    static double[][] normalizedMeans(JSONObject raw) throws JSONException {
++        double[] sums = M10RWbShadow3Y.doubles(raw.getJSONArray("blackSubtractedSumsCellMajor"), 1408);
++        double[] black = M10RWbShadow3Y.doubles(raw.getJSONArray("blackByCfaPhase"), 4);
++        int[] counts = M10RWbShadow3Y.integers(raw.getJSONArray("sampleCounts"), 352);
++        int white = raw.getInt("white"), cfa = raw.getInt("cfa");
++        if (cfa < 0 || cfa > 3 || white < 2 || white > 65535)
++            throw new IllegalArgumentException("UNSUPPORTED_RAW_METADATA");
++        for (int phase = 0; phase < 4; phase++) {
++            if (black[phase] < 0 || black[phase] >= white)
++                throw new IllegalArgumentException("INVALID_RAW_HEADROOM");
++            // The sampler stores canonical R,Gr,Gb,B sums and raster-order black levels.
++            int channel = M10RFirmwareRaw2R.canonicalChannel(cfa, phase);
++            double scale = TARGET_WHITE / (white - black[phase]);
++            for (int i = channel; i < sums.length; i += 4) sums[i] *= scale;
++        }
++        return M10RWbShadow3Y.phoneMeans(counts, sums);
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
+index 3e409e3..dbad458 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
+@@ -71,6 +71,12 @@ public final class M10RWbShadow3Y {
+     static void append(JSONObject destination, ImageFrame frame,
+             CameraCharacteristics characteristics, CaptureResult result,
+             CaptureRequest request, double[] targetA, double[] targetD65) {
++        append(destination, frame, characteristics, result, request, targetA, targetD65, null);
++    }
++
++    static void append(JSONObject destination, ImageFrame frame, CameraCharacteristics characteristics,
++            CaptureResult result, CaptureRequest request, double[] targetA, double[] targetD65,
++            M10RRenderedColor1A targetColor) {
+         final long start = System.nanoTime();
+         JSONObject output = null;
+         try {
+@@ -103,6 +109,14 @@ public final class M10RWbShadow3Y {
+             M10RWbExposureTrial exposureTrial = exposureFromBinding(
+                     destination.optJSONObject("rawBinding4A"), frame.timestamp, result.getFrameNumber());
+             output = evaluate(raw, profiles, assets.configuration, assets.table, targetA, targetD65, exposureTrial);
++            if (targetColor != null) {
++                try {
++                    output.put("targetCalibrationTrial", M10RWbReferenceTrial.evaluate(raw, profiles,
++                            targetA, targetD65, exposureTrial, targetColor, assets.configuration, assets.table));
++                } catch (JSONException | RuntimeException | LinkageError | OutOfMemoryError failure) {
++                    output.put("targetCalibrationTrial", new JSONObject().put("status", "DIAGNOSTIC_UNAVAILABLE"));
++                }
++            }
+             output.put("actualPhotographicFrameBound", true)
+                     .put("requestedAwbMode", optional(request == null ? null
+                             : request.get(CaptureRequest.CONTROL_AWB_MODE)))
+@@ -503,12 +517,12 @@ public final class M10RWbShadow3Y {
+         return out;
+     }
+ 
+-    private static void requireMatrix(double[] m) {
++    static void requireMatrix(double[] m) {
+         if (m == null || m.length != 9) throw new IllegalArgumentException("matrix_missing_or_wrong_shape");
+         for (double v : m) if (!Double.isFinite(v)) throw new IllegalArgumentException("matrix_nonfinite");
+     }
+ 
+-    private static double[] multiply(double[] a, double[] b) {
++    static double[] multiply(double[] a, double[] b) {
+         double[] out = new double[9];
+         for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++)
+             out[3 * r + c] = a[3 * r] * b[c] + a[3 * r + 1] * b[3 + c] + a[3 * r + 2] * b[6 + c];
+@@ -577,7 +591,7 @@ public final class M10RWbShadow3Y {
+         return b.array();
+     }
+ 
+-    private static int[] integers(JSONArray values, int size) throws JSONException {
++    static int[] integers(JSONArray values, int size) throws JSONException {
+         if (values.length() != size) throw new IllegalArgumentException("integer_array_shape");
+         int[] out = new int[size];
+         for (int i = 0; i < size; i++) {
+@@ -589,7 +603,7 @@ public final class M10RWbShadow3Y {
+         return out;
+     }
+ 
+-    private static double[] doubles(JSONArray values, int size) throws JSONException {
++    static double[] doubles(JSONArray values, int size) throws JSONException {
+         if (values.length() != size) throw new IllegalArgumentException("double_array_shape");
+         double[] out = new double[size];
+         for (int i = 0; i < size; i++) {
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrialTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrialTest.java
+new file mode 100644
+index 0000000..4904078
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrialTest.java
+@@ -0,0 +1,51 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import org.json.JSONArray;
++import org.json.JSONObject;
++import org.junit.Test;
++import java.util.Arrays;
++import static org.junit.Assert.*;
++
++public class M10RWbReferenceTrialTest {
++    @Test public void equalSceneAtDifferentDepthsAndBayerLayoutsProducesSameNormalizedGrid() throws Exception {
++        int[][] rasterToChannel = {{0,1,2,3},{1,0,3,2},{2,3,0,1},{3,2,1,0}};
++        for (int white : new int[]{1023, 4095, 16383}) {
++            for (int cfa = 0; cfa < 4; cfa++) {
++                int[] black = {33, 47, 61, 75};
++                int[] counts = new int[352];
++                Arrays.fill(counts, 4);
++                double[] sums = new double[1408];
++                for (int p = 0; p < 4; p++) {
++                    int channel = rasterToChannel[cfa][p];
++                    for (int i = channel; i < sums.length; i += 4)
++                        sums[i] = (white - black[p]) * (channel + 1);
++                }
++                JSONObject raw = new JSONObject().put("cfa", cfa).put("white", white)
++                        .put("blackByCfaPhase", new JSONArray(black))
++                        .put("sampleCounts", new JSONArray(counts))
++                        .put("blackSubtractedSumsCellMajor", new JSONArray(sums));
++                for (double[] rgb : M10RWbReferenceTrial.normalizedMeans(raw)) {
++                    assertEquals(3750, rgb[0], 1e-8);
++                    assertEquals(9375, rgb[1], 1e-8);
++                    assertEquals(15000, rgb[2], 1e-8);
++                }
++                raw.put("blackByCfaPhase", new JSONArray(new int[]{0,0,0,white}));
++                try {
++                    M10RWbReferenceTrial.normalizedMeans(raw);
++                    fail("Expected invalid black level to reject this stream");
++                } catch (IllegalArgumentException expected) {
++                    assertEquals("INVALID_RAW_HEADROOM", expected.getMessage());
++                }
++            }
++        }
++    }
++
++    @Test public void unboundOrOutOfRangeFramesCannotPublishAWhite() throws Exception {
++        for (M10RWbExposureTrial exposure : new M10RWbExposureTrial[]{
++                M10RWbExposureTrial.unbound(), M10RWbExposureTrial.fromCapture(415294L, 100, 1.63f)}) {
++            JSONObject result = M10RWbReferenceTrial.evaluate(null, null, null, null, exposure, null, null, null);
++            assertEquals(exposure.status, result.getString("status"));
++            assertTrue(!result.has("phoneUnitGreenNeutral") && !result.getBoolean("applied"));
++        }
++    }
++}
