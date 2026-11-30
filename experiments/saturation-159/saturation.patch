@@ -1,0 +1,922 @@
+diff --git a/app/build.gradle b/app/build.gradle
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29017
++        versionCode 29018
+         buildConfigField 'boolean', 'M10R_UNIT_GREEN_RENDER',
+                 providers.gradleProperty('m10rUnitGreenRender').getOrElse('false')
+         buildConfigField 'boolean', 'M10R_PEER_PHOTO_WB',
+@@ -80,7 +80,7 @@
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.58-m10r-live-view-fixed-iso-test'
++        versionName '1.59-m10r-saturation-test'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/cpp/m10rColour3H.cpp b/app/src/main/cpp/m10rColour3H.cpp
+--- a/app/src/main/cpp/m10rColour3H.cpp
++++ b/app/src/main/cpp/m10rColour3H.cpp
+@@ -1,4 +1,5 @@
+ #include "m10rOutputGamut1A.h"
++#include "m10rSaturation.h"
+ #include "m10rToneCal1A.h"
+ #include "m10rToneCache3H.h"
+ #include <chrono>
+@@ -66,6 +67,16 @@
+ }
+ }
+ 
++#ifdef M10R_SATURATION_TILES_ONLY
++extern "C" JNIEXPORT jboolean JNICALL
++Java_com_particlesdevs_photoncamera_m10r_M10RSaturationNative_cached(
++        JNIEnv* env, jclass,
++        jshortArray jrgb, jint pixels, jdouble inverseStorageScale,
++        jdoubleArray jsrc, jintArray jca9, jdoubleArray jworkingMat,
++        jdoubleArray joutMat, jintArray jtone, jintArray jdg,
++        jintArray jargb, jlongArray jcounts, jboolean cc1BeforeDg,
++        jboolean cacheEnabled, jlongArray jperf, jint saturationWord) {
++#else
+ extern "C" JNIEXPORT jboolean JNICALL
+ Java_com_particlesdevs_photoncamera_m10r_M10RColour3H_nativeProcessTile(
+         JNIEnv* env, jclass,
+@@ -74,6 +85,8 @@
+         jdoubleArray joutMat, jintArray jtone, jintArray jdg,
+         jintArray jargb, jlongArray jcounts, jboolean cc1BeforeDg,
+         jboolean cacheEnabled, jlongArray jperf) {
++    constexpr int saturationWord = 8192;
++#endif
+     using Clock = std::chrono::steady_clock;
+     const auto started = Clock::now();
+     if (!jperf || env->GetArrayLength(jperf) < 10) return JNI_FALSE;
+@@ -160,9 +173,10 @@
+             const double nb = db / static_cast<double>(DG_OUT_MAX);
+             // COLORORDER1A: frozen photographic hypothesis, not an ASIC routing proof.
+             // False preserves accepted/metering arithmetic; true moves only CC1 before DG.
+-            const double outR = cc1BeforeDg ? nr : outMat[0]*nr + outMat[1]*ng + outMat[2]*nb;
+-            const double outG = cc1BeforeDg ? ng : outMat[3]*nr + outMat[4]*ng + outMat[5]*nb;
+-            const double outB = cc1BeforeDg ? nb : outMat[6]*nr + outMat[7]*ng + outMat[8]*nb;
++            double outR = cc1BeforeDg ? nr : outMat[0]*nr + outMat[1]*ng + outMat[2]*nb;
++            double outG = cc1BeforeDg ? ng : outMat[3]*nr + outMat[4]*ng + outMat[5]*nb;
++            double outB = cc1BeforeDg ? nb : outMat[6]*nr + outMat[7]*ng + outMat[8]*nb;
++            m10r_saturation::apply(outR, outG, outB, saturationWord);
+             double gamutR=outR, gamutG=outG, gamutB=outB;
+             const int gamutStatus=m10r_outputgamut1a::apply(gamutR,gamutG,gamutB);
+             cnt.v[8]++;
+diff --git a/app/src/main/cpp/m10rColour3I.cpp b/app/src/main/cpp/m10rColour3I.cpp
+--- a/app/src/main/cpp/m10rColour3I.cpp
++++ b/app/src/main/cpp/m10rColour3I.cpp
+@@ -1,4 +1,5 @@
+ #include "m10rOutputGamut1A.h"
++#include "m10rSaturation.h"
+ #include "m10rToneCal1A.h"
+ #include "m10rToneCache3I.h"
+ #include <chrono>
+@@ -66,6 +67,16 @@
+ }
+ }
+ 
++#ifdef M10R_SATURATION_TILES_ONLY
++extern "C" JNIEXPORT jboolean JNICALL
++Java_com_particlesdevs_photoncamera_m10r_M10RSaturationNative_encoded(
++        JNIEnv* env, jclass,
++        jshortArray jrgb, jint pixels, jdouble inverseStorageScale,
++        jdoubleArray jsrc, jintArray jca9, jdoubleArray jworkingMat,
++        jdoubleArray joutMat, jintArray jtone, jintArray jdg,
++        jintArray jargb, jlongArray jcounts, jboolean cc1BeforeDg,
++        jboolean cacheEnabled, jlongArray jperf, jint saturationWord) {
++#else
+ extern "C" JNIEXPORT jboolean JNICALL
+ Java_com_particlesdevs_photoncamera_m10r_M10RColour3I_nativeProcessTile(
+         JNIEnv* env, jclass,
+@@ -74,6 +85,8 @@
+         jdoubleArray joutMat, jintArray jtone, jintArray jdg,
+         jintArray jargb, jlongArray jcounts, jboolean cc1BeforeDg,
+         jboolean cacheEnabled, jlongArray jperf) {
++    constexpr int saturationWord = 8192;
++#endif
+     using Clock = std::chrono::steady_clock;
+     const auto started = Clock::now();
+     if (!jperf || env->GetArrayLength(jperf) < 12) return JNI_FALSE;
+@@ -164,9 +177,10 @@
+             const double nb = db / static_cast<double>(DG_OUT_MAX);
+             // COLORORDER1A: frozen photographic hypothesis, not an ASIC routing proof.
+             // False preserves accepted/metering arithmetic; true moves only CC1 before DG.
+-            const double outR = cc1BeforeDg ? nr : outMat[0]*nr + outMat[1]*ng + outMat[2]*nb;
+-            const double outG = cc1BeforeDg ? ng : outMat[3]*nr + outMat[4]*ng + outMat[5]*nb;
+-            const double outB = cc1BeforeDg ? nb : outMat[6]*nr + outMat[7]*ng + outMat[8]*nb;
++            double outR = cc1BeforeDg ? nr : outMat[0]*nr + outMat[1]*ng + outMat[2]*nb;
++            double outG = cc1BeforeDg ? ng : outMat[3]*nr + outMat[4]*ng + outMat[5]*nb;
++            double outB = cc1BeforeDg ? nb : outMat[6]*nr + outMat[7]*ng + outMat[8]*nb;
++            m10r_saturation::apply(outR, outG, outB, saturationWord);
+             double gamutR=outR, gamutG=outG, gamutB=outB;
+             const int gamutStatus=m10r_outputgamut1a::apply(gamutR,gamutG,gamutB);
+             cnt.v[8]++;
+diff --git a/app/src/main/cpp/m10rRender.cpp b/app/src/main/cpp/m10rRender.cpp
+--- a/app/src/main/cpp/m10rRender.cpp
++++ b/app/src/main/cpp/m10rRender.cpp
+@@ -1,4 +1,5 @@
+ #include "m10rOutputGamut1A.h"
++#include "m10rSaturation.h"
+ #include "m10rToneCal1A.h"
+ #include "m10rDetail4A.h"
+ #include <jni.h>
+@@ -64,6 +65,15 @@
+ }
+ }
+ 
++#ifdef M10R_SATURATION_TILES_ONLY
++extern "C" JNIEXPORT void JNICALL
++Java_com_particlesdevs_photoncamera_m10r_M10RSaturationNative_reference(
++        JNIEnv* env, jclass,
++        jshortArray jrgb, jint pixels, jdouble inverseStorageScale,
++        jdoubleArray jsrc, jintArray jca9, jdoubleArray jworkingMat,
++        jdoubleArray joutMat, jintArray jtone, jintArray jdg,
++        jintArray jargb, jlongArray jcounts, jboolean cc1BeforeDg, jint saturationWord) {
++#else
+ extern "C" JNIEXPORT void JNICALL
+ Java_com_particlesdevs_photoncamera_m10r_M10RNativeRenderer_nativeProcessTile(
+         JNIEnv* env, jclass,
+@@ -71,6 +81,8 @@
+         jdoubleArray jsrc, jintArray jca9, jdoubleArray jworkingMat,
+         jdoubleArray joutMat, jintArray jtone, jintArray jdg,
+         jintArray jargb, jlongArray jcounts, jboolean cc1BeforeDg) {
++    constexpr int saturationWord = 8192;
++#endif
+     if (!jrgb || !jsrc || !jca9 || !jworkingMat || !joutMat || !jtone || !jdg || !jargb || !jcounts || pixels <= 0) return;
+     if (env->GetArrayLength(jsrc) < 9 || env->GetArrayLength(jworkingMat) < 9 || env->GetArrayLength(joutMat) < 9 ||
+         env->GetArrayLength(jca9) < 3 || env->GetArrayLength(jtone) < TONE_ENTRIES ||
+@@ -152,9 +164,10 @@
+             const double nb = db / static_cast<double>(DG_OUT_MAX);
+             // COLORORDER1A: frozen photographic hypothesis, not an ASIC routing proof.
+             // False preserves accepted/metering arithmetic; true moves only CC1 before DG.
+-            const double outR = cc1BeforeDg ? nr : outMat[0]*nr + outMat[1]*ng + outMat[2]*nb;
+-            const double outG = cc1BeforeDg ? ng : outMat[3]*nr + outMat[4]*ng + outMat[5]*nb;
+-            const double outB = cc1BeforeDg ? nb : outMat[6]*nr + outMat[7]*ng + outMat[8]*nb;
++            double outR = cc1BeforeDg ? nr : outMat[0]*nr + outMat[1]*ng + outMat[2]*nb;
++            double outG = cc1BeforeDg ? ng : outMat[3]*nr + outMat[4]*ng + outMat[5]*nb;
++            double outB = cc1BeforeDg ? nb : outMat[6]*nr + outMat[7]*ng + outMat[8]*nb;
++            m10r_saturation::apply(outR, outG, outB, saturationWord);
+             double gamutR=outR, gamutG=outG, gamutB=outB;
+             const int gamutStatus=m10r_outputgamut1a::apply(gamutR,gamutG,gamutB);
+             cnt.v[8]++;
+@@ -187,6 +200,8 @@
+     for (const Counts& c : local) for (int k=0;k<returnedCounts;k++) existing[k] += static_cast<jlong>(c.v[k]);
+     env->SetLongArrayRegion(jcounts, 0, returnedCounts, existing);
+ }
++
++#ifndef M10R_SATURATION_TILES_ONLY
+ 
+ 
+ // Exact Leica M10-R B2Y record 0x1E HighEdge Scale_Table payload.
+@@ -967,3 +982,5 @@
+     AndroidBitmap_unlockPixels(env, bitmap);
+     return static_cast<jlong>(static_cast<int64_t>(w) * static_cast<int64_t>(h));
+ }
++
++#endif
+diff --git a/app/src/main/cpp/m10rSaturation.h b/app/src/main/cpp/m10rSaturation.h
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/cpp/m10rSaturation.h
+@@ -0,0 +1,13 @@
++#pragma once
++
++namespace m10r_saturation {
++// Project placement after RGB gamma. The level words and Q12 luma come from Leica firmware.
++inline void apply(double& r, double& g, double& b, int word) {
++    if (word == 8192) return;
++    const double y = (1224.0 * r + 2403.0 * g + 469.0 * b) / 4096.0;
++    const double gain = word / 8192.0;
++    r = y + gain * (r - y);
++    g = y + gain * (g - y);
++    b = y + gain * (b - y);
++}
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/api/ParseExif.java b/app/src/main/java/com/particlesdevs/photoncamera/api/ParseExif.java
+--- a/app/src/main/java/com/particlesdevs/photoncamera/api/ParseExif.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/api/ParseExif.java
+@@ -155,6 +155,7 @@
+         inter.setAttribute(TAG_COLOR_SPACE, data.COLOR_SPACE);
+         inter.setAttribute(TAG_EXIF_VERSION, data.EXIF_VERSION);
+         inter.setAttribute(TAG_IMAGE_DESCRIPTION, data.IMAGE_DESCRIPTION);
++        if (data.SATURATION != null) inter.setAttribute(ExifInterface.TAG_SATURATION, data.SATURATION);
+         if (data.WHITE_BALANCE != null) inter.setAttribute(TAG_WHITE_BALANCE, data.WHITE_BALANCE);
+         // Rendered still dimensions (set by encoders from the Bitmap; readers
+         // such as gallery details rely on these, notably for HEIC where
+@@ -289,6 +290,7 @@
+         public String PHOTOGRAPHIC_SENSITIVITY;
+         public String ISO_SPEED;
+         public String WHITE_BALANCE;
++        public String SATURATION;
+         public String FRAME_DURATION;
+         /** Rendered still dimensions in pixels; null = do not write. */
+         public String IMAGE_WIDTH;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -97,6 +97,7 @@
+ import com.particlesdevs.photoncamera.processing.parameters.IsoExpoSelector;
+ import com.particlesdevs.photoncamera.m10r.M10RLiveMeterState;
+ import com.particlesdevs.photoncamera.m10r.M10RContrast4B;
++import com.particlesdevs.photoncamera.m10r.M10RSaturation;
+ import com.particlesdevs.photoncamera.m10r.M10RMeasuredFrame3N;
+ import com.particlesdevs.photoncamera.m10r.M10RMeasuredRaw3N;
+ import com.particlesdevs.photoncamera.m10r.M10RMeasuredAdmission3P;
+@@ -551,7 +552,12 @@
+             new com.particlesdevs.photoncamera.m10r.M10RCaptureLifecycle1G();
+     private static final class M10RShotContrast4B {
+         final long ticket; final M10RContrast4B.Level level;
+-        M10RShotContrast4B(long ticket,M10RContrast4B.Level level){this.ticket=ticket;this.level=level;}
++        final M10RSaturation saturation;
++        M10RShotContrast4B(long ticket, M10RContrast4B.Level level, M10RSaturation saturation) {
++            this.ticket=ticket;
++            this.level=level;
++            this.saturation=saturation;
++        }
+     }
+     private volatile M10RShotContrast4B m10rShotContrast4B;
+     private M10RContrast4B.Level m10rCaptureContrast4B(){
+@@ -3738,7 +3744,7 @@
+             }
+             // Freeze before waiting for a background probe or autofocus. A later
+             // settings change applies to preview and the next admitted photograph.
+-            m10rShotContrast4B=new M10RShotContrast4B(admittedTicket4B,M10RContrast4B.current());
++            m10rShotContrast4B=new M10RShotContrast4B(admittedTicket4B, M10RContrast4B.current(), M10RSaturation.current());
+         }
+         takePictureAdmitted1G();
+     }
+@@ -4490,6 +4496,7 @@
+                 // also checks a clear that happens after this generation check.
+                 long previewGeneration4B=com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.currentGeneration4B();
+                 M10RContrast4B.Level previewContrast4B=M10RContrast4B.current();
++                M10RSaturation previewSaturation=M10RSaturation.current();
+                 previewControls=m10rControls1C(previewContrast4B);
+                 Integer steps=mPreviewRequestBuilder.get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION);
+                 double user=PhotonCamera.getSettings().exposureCompensation
+@@ -4497,7 +4504,7 @@
+                 var observation=com.particlesdevs.photoncamera.m10r.M10RPreviewMetadata1E.observe(session,
+                         previewKey,previewControls,mCameraCharacteristics,exact,request,now,user,
+                         com.particlesdevs.photoncamera.m10r.M10RPreviewMetadata1E.requestMatchesCurrentControls(
+-                                request,mPreviewRequestBuilder)).withContrast(previewContrast4B);
++                                request,mPreviewRequestBuilder)).withPhotoSettings(previewContrast4B, previewSaturation);
+                 if(observation.generation4B!=previewGeneration4B)return;
+                 com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.observe(observation);
+                 if(observation.meterEvidence)m10rBackgroundPreview1A();
+@@ -4829,12 +4836,16 @@
+         if (singlePhoto1G && !m10rShot1G.submitted(shotTicket1G)) return;
+         try {
+             if(singlePhoto1G){
+-                M10RContrast4B.Level frozenContrast4B=m10rCaptureContrast4B();
++                M10RShotContrast4B settings = m10rShotContrast4B;
++                if (settings == null || settings.ticket != shotTicket1G)
++                    throw new IllegalStateException("Missing settings for admitted photograph");
++                M10RContrast4B.Level frozenContrast4B=settings.level;
+                 if(report==null)report=new com.particlesdevs.photoncamera.m10r.M10RExposureReport1C(
+                         new org.json.JSONObject().put("contrastSetting4B",frozenContrast4B.preferenceValue)
+                                 .put("contrastSelectionSource4B","shutter_admission"),frozenContrast4B);
+                 else if(report.contrast4B!=frozenContrast4B)
+                     throw new IllegalStateException("contrast selection differs from admitted photograph");
++                report=report.withSaturation(settings.saturation);
+             }
+             if (null == mCameraDevice) {
+                 throw new IllegalStateException("Camera closed before capture");
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RColour3H.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RColour3H.java
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RColour3H.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RColour3H.java
+@@ -26,6 +26,13 @@
+     boolean process(short[] rgb, int count, double inverseStorageScale,
+             double[] src, int[] ca9, double[] working, double[] out, int[] tone,
+             int[] dg, int[] argb, long[] counts, boolean cc1BeforeDg) {
++        return process(rgb, count, inverseStorageScale, src, ca9, working, out, tone, dg,
++                argb, counts, cc1BeforeDg, M10RSaturation.STANDARD);
++    }
++
++    boolean process(short[] rgb, int count, double inverseStorageScale,
++            double[] src, int[] ca9, double[] working, double[] out, int[] tone,
++            int[] dg, int[] argb, long[] counts, boolean cc1BeforeDg, M10RSaturation saturation) {
+         if (!BuildConfig.M10R_TONE_CACHE3H || !AVAILABLE) {
+             fallbackBands++;
+             status = BuildConfig.M10R_TONE_CACHE3H ? "library_unavailable_3G_fallback" : "disabled_3G_control";
+@@ -33,8 +40,13 @@
+         }
+         final boolean applied;
+         try {
+-            applied = nativeProcessTile(rgb, count, inverseStorageScale, src, ca9,
+-                    working, out, tone, dg, argb, counts, cc1BeforeDg, true, performance);
++            if (saturation == M10RSaturation.STANDARD) {
++                applied = nativeProcessTile(rgb, count, inverseStorageScale, src, ca9,
++                        working, out, tone, dg, argb, counts, cc1BeforeDg, true, performance);
++            } else {
++                applied = M10RSaturationNative.cached(rgb, count, inverseStorageScale, src, ca9,
++                        working, out, tone, dg, argb, counts, cc1BeforeDg, true, performance, saturation.gainWord);
++            }
+         } catch (UnsatisfiedLinkError failure) {
+             fallbackBands++;
+             status = "symbol_unavailable_3G_fallback";
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RColour3I.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RColour3I.java
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RColour3I.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RColour3I.java
+@@ -27,6 +27,13 @@
+     boolean process(short[] rgb, int count, double inverseStorageScale,
+             double[] src, int[] ca9, double[] working, double[] out, int[] tone,
+             int[] dg, int[] argb, long[] counts, boolean cc1BeforeDg) {
++        return process(rgb, count, inverseStorageScale, src, ca9, working, out, tone, dg,
++                argb, counts, cc1BeforeDg, M10RSaturation.STANDARD);
++    }
++
++    boolean process(short[] rgb, int count, double inverseStorageScale,
++            double[] src, int[] ca9, double[] working, double[] out, int[] tone,
++            int[] dg, int[] argb, long[] counts, boolean cc1BeforeDg, M10RSaturation saturation) {
+         if (!BuildConfig.M10R_TONE_ENCODE3I || !BuildConfig.M10R_TONE_CACHE3H || !AVAILABLE) {
+             fallbackBands++;
+             status = !BuildConfig.M10R_TONE_ENCODE3I || !BuildConfig.M10R_TONE_CACHE3H ? "disabled_parent_control" : "library_unavailable_3H_fallback";
+@@ -34,8 +41,13 @@
+         }
+         final boolean applied;
+         try {
+-            applied = nativeProcessTile(rgb, count, inverseStorageScale, src, ca9,
+-                    working, out, tone, dg, argb, counts, cc1BeforeDg, true, performance);
++            if (saturation == M10RSaturation.STANDARD) {
++                applied = nativeProcessTile(rgb, count, inverseStorageScale, src, ca9,
++                        working, out, tone, dg, argb, counts, cc1BeforeDg, true, performance);
++            } else {
++                applied = M10RSaturationNative.encoded(rgb, count, inverseStorageScale, src, ca9,
++                        working, out, tone, dg, argb, counts, cc1BeforeDg, true, performance, saturation.gainWord);
++            }
+         } catch (UnsatisfiedLinkError failure) {
+             fallbackBands++;
+             status = "symbol_unavailable_3H_fallback";
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureNative1B.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureNative1B.java
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureNative1B.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureNative1B.java
+@@ -62,14 +62,22 @@
+                     frameTimestampNs,matrixRevision,cc1BeforeDg,sourceWhite,level);
+         }
+         public int[] render(short[] normalizedRgb, double inverseScale) {
++            return render(normalizedRgb, inverseScale, M10RSaturation.STANDARD);
++        }
++        int[] render(short[] normalizedRgb, double inverseScale, M10RSaturation saturation) {
+             if (normalizedRgb == null || normalizedRgb.length == 0 || normalizedRgb.length % 3 != 0
+                     || normalizedRgb.length > 3 * 65536 || !Double.isFinite(inverseScale) || inverseScale <= 0)
+                 throw new IllegalArgumentException("bounded RGB probe and finite scale required");
+             int pixels = normalizedRgb.length / 3;
+             int[] out = new int[pixels];
+             long[] counts = new long[24];
+-            nativeRender(normalizedRgb, pixels, inverseScale, sourceToTarget, ca9, targetToWorking,
+-                    workingToOutput, M10RContrast4B.nativeToneTable(contrast4B), M10RToneDg1A.nativeDgTable(), out, counts, cc1BeforeDg);
++            if (saturation == M10RSaturation.STANDARD) {
++                nativeRender(normalizedRgb, pixels, inverseScale, sourceToTarget, ca9, targetToWorking,
++                        workingToOutput, M10RContrast4B.nativeToneTable(contrast4B), M10RToneDg1A.nativeDgTable(), out, counts, cc1BeforeDg);
++            } else {
++                M10RSaturationNative.reference(normalizedRgb, pixels, inverseScale, sourceToTarget, ca9, targetToWorking,
++                        workingToOutput, M10RContrast4B.nativeToneTable(contrast4B), M10RToneDg1A.nativeDgTable(), out, counts, cc1BeforeDg, saturation.gainWord);
++            }
+             // The inherited native routine can return early on allocation/shape failure.
+             // Never turn unfilled output into an apparently highlight-safe black frame.
+             if (counts[8] != pixels) throw new IllegalStateException("incomplete native colour probe");
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureReport1C.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureReport1C.java
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureReport1C.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureReport1C.java
+@@ -2,18 +2,26 @@
+ /** Immutable request tag; the saved sidecar receives THIS shot's selection, not global mutable state. */
+ public final class M10RExposureReport1C {
+     public final String json;
++    public final M10RSaturation saturation;
+     public final M10RRawBinding4A.CameraContext rawContext4A;
+     public final M10RContrast4B.Level contrast4B;
+     public M10RExposureReport1C(org.json.JSONObject value){this(value,M10RContrast4B.Level.STANDARD);}
+     public M10RExposureReport1C(org.json.JSONObject value,M10RContrast4B.Level contrast){
+         if(value==null)throw new IllegalArgumentException();
++        saturation=M10RSaturation.STANDARD;
+         json=value.toString();rawContext4A=null;contrast4B=M10RContrast4B.normalized(contrast);
+     }
+-    private M10RExposureReport1C(String json,M10RRawBinding4A.CameraContext context,M10RContrast4B.Level contrast){
++    private M10RExposureReport1C(String json,M10RRawBinding4A.CameraContext context,M10RContrast4B.Level contrast, M10RSaturation saturation){
++        this.saturation=saturation;
+         this.json=json;this.rawContext4A=context;this.contrast4B=contrast;
+     }
++    public M10RExposureReport1C withSaturation(M10RSaturation level) {
++        if (level == null) throw new IllegalArgumentException("Missing saturation");
++        return level == saturation ? this : new M10RExposureReport1C(json, rawContext4A, contrast4B, level);
++    }
++
+     /** Retain the exact exposure payload while binding this request's RAW source. */
+     public M10RExposureReport1C withRawContext4A(M10RRawBinding4A.CameraContext context){
+-        return new M10RExposureReport1C(json,context,contrast4B);
++        return new M10RExposureReport1C(json,context,contrast4B,saturation);
+     }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -48,6 +48,18 @@
+             double[] srcToTargetCamera, int[] ca9, double[] targetToWorking,
+             double[] workingToSrgb, int[] toneTable, int[] dgTable,
+             int[] argbOut, long[] exactCounts, boolean cc1BeforeDg);
++
++    static void renderReferenceTile(short[] rgb, int pixels, double inverseScale,
++            double[] src, int[] ca9, double[] working, double[] output, int[] tone, int[] dg,
++            int[] argb, long[] counts, boolean cc1BeforeDg, M10RSaturation level) {
++        if (level == M10RSaturation.STANDARD) {
++            nativeProcessTile(rgb, pixels, inverseScale, src, ca9, working, output, tone, dg,
++                    argb, counts, cc1BeforeDg);
++        } else {
++            M10RSaturationNative.reference(rgb, pixels, inverseScale, src, ca9, working, output,
++                    tone, dg, argb, counts, cc1BeforeDg, level.gainWord);
++        }
++    }
+     private static native long nativeEdgePass(Bitmap bitmap, int iso);
+     private static native long nativeDetailPass4A(Bitmap bitmap, int iso,
+             double[] options, double[] stats);
+@@ -221,6 +233,8 @@
+         JSONObject d = new JSONObject();
+         final M10RContrast4B.Level contrast4B = M10RContrast4B.fromRequest(captureRequest);
+         M10RContrast4B.append(d, captureRequest);
++        final M10RSaturation saturation = M10RSaturation.fromRequest(captureRequest);
++        saturation.append(d, captureRequest);
+         d.put("appVersionName", BuildConfig.VERSION_NAME);
+         d.put("appVersionCode", BuildConfig.VERSION_CODE);
+         d.put("schema", SCHEMA);
+@@ -481,16 +495,16 @@
+                 if (!colour3I.process(bgr, pixels, inverseStorageScale,
+                         srcToTargetCamera, ca9, targetToWorking, workingToSrgb,
+                         nativeToneTable, nativeDgTable, argb, nativeExactCounts,
+-                        BuildConfig.M10R_COLOR_ORDER1A && renderedColor.applied) &&
++                        BuildConfig.M10R_COLOR_ORDER1A && renderedColor.applied, saturation) &&
+                     !colour3H.process(bgr, pixels, inverseStorageScale,
+                         srcToTargetCamera, ca9, targetToWorking, workingToSrgb,
+                         nativeToneTable, nativeDgTable, argb, nativeExactCounts,
+-                        BuildConfig.M10R_COLOR_ORDER1A && renderedColor.applied)) {
+-                nativeProcessTile(
++                        BuildConfig.M10R_COLOR_ORDER1A && renderedColor.applied, saturation)) {
++                renderReferenceTile(
+                         bgr, pixels, inverseStorageScale,
+                         srcToTargetCamera, ca9, targetToWorking, workingToSrgb,
+                         nativeToneTable, nativeDgTable, argb, nativeExactCounts,
+-                        BuildConfig.M10R_COLOR_ORDER1A && renderedColor.applied);
++                        BuildConfig.M10R_COLOR_ORDER1A && renderedColor.applied, saturation);
+                 }
+                 timing3E.next("bandDiagnosticJson");
+                 gamutRowBands.put(new JSONObject()
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColour1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColour1A.java
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColour1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColour1A.java
+@@ -105,7 +105,7 @@
+             for(int x=0;x<3;x++)undo[y*3+x]/=gains[y]*(boost/100.0);
+         }
+         M10RExposureNative1B.Context context=factory.create(o);
+-        int[] argb=context.render(cube(),4.0);
++        int[] argb=context.render(cube(),4.0,o.saturation);
+         byte[] pixels=new byte[argb.length*4];
+         for(int i=0;i<argb.length;i++) {
+             pixels[4*i]=(byte)(argb[i]>>>16);pixels[4*i+1]=(byte)(argb[i]>>>8);
+@@ -129,6 +129,7 @@
+         public final Object owner;public final String key,controls,reason;
+         final String whiteBalanceKey;
+         final M10RContrast4B.Level contrast4B;
++        final M10RSaturation saturation;
+         final long generation4B;
+         public final long observedNs;public final boolean ready;
+         final byte[] pixels,inverse;final float[] undo;
+@@ -136,13 +137,14 @@
+             owner=o.owner;key=o.key;controls=o.controls;observedNs=o.observedNs;this.ready=ready;
+             whiteBalanceKey=o.whiteBalanceKey;
+             contrast4B=o.contrast4B;
++            saturation=o.saturation;
+             generation4B=o.generation4B;
+             this.reason=reason;this.pixels=pixels;this.inverse=inverse;this.undo=undo;
+         }
+         static Frame failure(M10RPreviewState1A.Observation o,String why){return new Frame(o,false,why,null,null,null);}
+         boolean matches(M10RPreviewState1A.Observation o) {
+             return o!=null&&owner==o.owner&&key.equals(o.key)&&controls.equals(o.controls)
+-                    &&whiteBalanceKey.equals(o.whiteBalanceKey)&&contrast4B==o.contrast4B
++                    &&whiteBalanceKey.equals(o.whiteBalanceKey)&&contrast4B==o.contrast4B&&saturation==o.saturation
+                     &&generation4B==o.generation4B;
+         }
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
+@@ -17,6 +17,7 @@
+     private static Object currentOwner;
+     private static String currentControls,currentKey,currentWhiteBalanceKey;
+     private static M10RContrast4B.Level currentContrast4B;
++    private static M10RSaturation currentSaturation;
+     private static long generation4B;
+     private static volatile M10RPreviewPlan1A plan;
+     // Display-only pairing tolerates a result arriving just after its texture. It is
+@@ -80,6 +81,7 @@
+         public final Object owner;
+         public final String key,controls;
+         public final M10RContrast4B.Level contrast4B;
++        public final M10RSaturation saturation;
+         /** A clear retires this observation permanently, even if controls later return. */
+         public final long generation4B;
+         final String whiteBalanceKey;
+@@ -121,6 +123,7 @@
+                 throw new IllegalArgumentException("preview observation binding");
+             this.owner=owner;this.key=key;this.controls=controls;characteristics=c;result=r;
+             contrast4B=M10RContrast4B.Level.STANDARD;
++            saturation=M10RSaturation.STANDARD;
+             generation4B=currentGeneration4B();
+             whiteBalanceKey=M10RSourceWhite3N.requestKey(r==null?null:r.getRequest());
+             timestamp=ts;exposureNs=ns;iso=sensitivity;observedNs=now;
+@@ -129,7 +132,8 @@
+             meterEvidence=captureEvidence||requestMeterSeed;
+             referenceEvSource=captureEvidence?"reported_preview_EV":requestMeterSeed?"matched_request_EV":"display_only_request_EV";
+         }
+-        private Observation(Observation source,M10RContrast4B.Level contrast){
++        private Observation(Observation source,M10RContrast4B.Level contrast, M10RSaturation saturation){
++            this.saturation=saturation;
+             owner=source.owner;key=source.key;controls=source.controls;whiteBalanceKey=source.whiteBalanceKey;
+             characteristics=source.characteristics;result=source.result;timestamp=source.timestamp;
+             observedNs=source.observedNs;exposureNs=source.exposureNs;iso=source.iso;
+@@ -138,8 +142,11 @@
+             contrast4B=M10RContrast4B.normalized(contrast);generation4B=source.generation4B;
+         }
+         public Observation withContrast(M10RContrast4B.Level contrast){
++            return withPhotoSettings(contrast, saturation);
++        }
++        public Observation withPhotoSettings(M10RContrast4B.Level contrast, M10RSaturation level) {
+             M10RContrast4B.Level selected=M10RContrast4B.normalized(contrast);
+-            return selected==contrast4B?this:new Observation(this,selected);
++            return selected==contrast4B && level==saturation ? this : new Observation(this,selected,level);
+         }
+     }
+     public static synchronized void observe(Observation o) {
+@@ -151,6 +158,7 @@
+         }
+         currentOwner=o.owner;currentControls=o.controls;currentKey=o.key;currentWhiteBalanceKey=o.whiteBalanceKey;
+         currentContrast4B=o.contrast4B;
++        if (currentSaturation == null) currentSaturation=o.saturation;
+         frames.addLast(o);while(frames.size()>48)frames.removeFirst();
+         if(o.captureEvidence&&(captureReference==null||o.timestamp>captureReference.timestamp))
+             captureReference=o;
+@@ -163,7 +171,7 @@
+      * This does not acknowledge a displayed plan or authorize plan reuse. */
+     public static synchronized Observation captureReference(Object owner,String key,String controls,long now){
+         Observation o=captureReference;
+-        return current(o)&&o.owner==owner&&o.key.equals(key)&&o.controls.equals(controls)
++        return currentExposure(o)&&o.owner==owner&&o.key.equals(key)&&o.controls.equals(controls)
+                 &&now>=o.observedNs&&now-o.observedNs<=M10RExposure1A.MAX_AGE_NS?o:null;
+     }
+     /** Request-EV seeds retain physical timestamp, exposure and ISO. This lookup
+@@ -171,7 +179,7 @@
+      * separately requires complete, reported colour metadata. */
+     public static synchronized Observation meterReference(Object owner,String key,String controls,long now){
+         Observation o=meterReference;
+-        return current(o)&&o.owner==owner&&o.key.equals(key)&&o.controls.equals(controls)
++        return currentExposure(o)&&o.owner==owner&&o.key.equals(key)&&o.controls.equals(controls)
+                 &&now>=o.observedNs&&now-o.observedNs<=M10RExposure1A.MAX_AGE_NS?o:null;
+     }
+     public static synchronized Observation forTexture(long timestamp,long now) {
+@@ -197,7 +205,14 @@
+         rejectedResults++;lastRejected=reason==null?"unspecified_incomplete_result":reason;
+         unavailable("preview_result_incomplete");
+     }
++    /** Colour preferences can change while the current meter reference and plan are still valid. */
++    public static synchronized void selectSaturation(M10RSaturation level) {
++        currentSaturation=level;
++    }
+     public static synchronized boolean current(Observation o) {
++        return currentExposure(o) && o.saturation==currentSaturation;
++    }
++    private static boolean currentExposure(Observation o) {
+         return o!=null&&currentOwner==o.owner&&o.controls.equals(currentControls)&&o.key.equals(currentKey)
+                 &&o.whiteBalanceKey.equals(currentWhiteBalanceKey)&&o.contrast4B==currentContrast4B
+                 &&o.generation4B==generation4B;
+@@ -216,6 +231,7 @@
+         generation4B++;
+         frames.clear();captureReference=null;meterReference=null;plan=null;currentOwner=null;currentControls=null;currentKey=null;currentWhiteBalanceKey=null;
+         currentContrast4B=null;
++        currentSaturation=null;
+         resetDiagnostics();
+         unavailable("waiting_for_preview");
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RSaturation.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RSaturation.java
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RSaturation.java
+@@ -0,0 +1,48 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.hardware.camera2.CaptureRequest;
++import com.particlesdevs.photoncamera.settings.PreferenceKeys;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/** Camera gain words used by the experimental output-referred colour adjustment. */
++public enum M10RSaturation {
++    LOW("low", 6964, 1),
++    STANDARD("standard", 8192, 0),
++    HIGH("high", 9830, 2);
++
++    public final String preferenceValue;
++    public final int gainWord;
++    public final int exifValue;
++
++    M10RSaturation(String value, int gainWord, int exifValue) {
++        this.preferenceValue = value;
++        this.gainWord = gainWord;
++        this.exifValue = exifValue;
++    }
++
++    public static M10RSaturation fromPreference(String value) {
++        for (M10RSaturation level : values()) {
++            if (level.preferenceValue.equals(value)) return level;
++        }
++        return STANDARD;
++    }
++
++    public static M10RSaturation current() {
++        return fromPreference(PreferenceKeys.getM10RSaturationValue());
++    }
++
++    public static M10RSaturation fromRequest(CaptureRequest request) {
++        Object tag = request == null ? null : request.getTag();
++        return tag instanceof M10RExposureReport1C ? ((M10RExposureReport1C) tag).saturation : STANDARD;
++    }
++
++    void append(JSONObject diagnostics, CaptureRequest request) throws JSONException {
++        diagnostics.put("saturation", new JSONObject()
++                .put("setting", preferenceValue)
++                .put("gainWord", gainWord)
++                .put("unityWord", 8192)
++                .put("stage", this == STANDARD ? "bypass_1_58" : "after_rgb_gamma_before_output_gamut")
++                .put("requestBound", request != null && request.getTag() instanceof M10RExposureReport1C));
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RSaturationNative.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RSaturationNative.java
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RSaturationNative.java
+@@ -0,0 +1,18 @@
++package com.particlesdevs.photoncamera.m10r;
++
++/** Loaded only when a non-Standard colour render is requested. */
++final class M10RSaturationNative {
++    static { System.loadLibrary("m10rsaturation159"); }
++
++    private M10RSaturationNative() {}
++
++    static native void reference(short[] rgb, int pixels, double inverseScale,
++            double[] src, int[] ca9, double[] working, double[] output, int[] tone, int[] dg,
++            int[] argb, long[] counts, boolean cc1BeforeDg, int saturationWord);
++    static native boolean cached(short[] rgb, int pixels, double inverseScale,
++            double[] src, int[] ca9, double[] working, double[] output, int[] tone, int[] dg,
++            int[] argb, long[] counts, boolean cc1BeforeDg, boolean cache, long[] perf, int saturationWord);
++    static native boolean encoded(short[] rgb, int pixels, double inverseScale,
++            double[] src, int[] ca9, double[] working, double[] output, int[] tone, int[] dg,
++            int[] argb, long[] counts, boolean cc1BeforeDg, boolean cache, long[] perf, int saturationWord);
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
+@@ -12,6 +12,7 @@
+ import com.particlesdevs.photoncamera.processing.processor.HdrxProcessor;
+ import com.particlesdevs.photoncamera.processing.processor.UnlimitedProcessor;
+ import com.particlesdevs.photoncamera.m10r.M10RNativeRenderer;
++import com.particlesdevs.photoncamera.m10r.M10RSaturation;
+ import com.particlesdevs.photoncamera.m10r.M10RStageTiming3E;
+ import java.nio.file.Path;
+ import java.util.ArrayList;
+@@ -91,9 +92,11 @@
+                     capture1b.diagnostics.put("jpegParent", String.valueOf(capture1Jpeg.getParent()));
+                     Log.d(TAG, "M10-R CAPTURE1B JPEGSAVE1 publishing JPEG: " + capture1Jpeg);
+                     saveTiming3E.next("jpegEncodeWriteAndExif");
++                    ParseExif.ExifData jpegExif = ParseExif.parseM10rStill(captureResult);
++                    jpegExif.SATURATION = Integer.toString(M10RSaturation.fromRequest(captureRequest).exifValue);
+                     jpegSaved = ImageSaver.Util.saveBitmapAsJPGM10R(
+                             capture1Jpeg, capture1b.bitmap, 95,
+-                            ParseExif.parseM10rStill(captureResult));
++                            jpegExif);
+                     saveTiming3E.next("postJpegBookkeeping");
+                     capture1b.diagnostics.put("jpegSaved", jpegSaved);
+                     M10RNativeRenderer.persistBreadcrumb(capture1Dng, jpegSaved ? "after_jpeg_saved" : "after_jpeg_failed");
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+--- a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+@@ -52,6 +52,7 @@
+         COMMON_KEYS.add(Key.KEY_SAVE_HEIC.mValue);
+         // The selected Leica rendering is shared across physical cameras.
+         COMMON_KEYS.add(Key.KEY_M10R_CONTRAST.mValue);
++        COMMON_KEYS.add(Key.KEY_M10R_SATURATION.mValue);
+         COMMON_KEYS.add(Key.KEY_ZOOM_LOCK.mValue);
+         COMMON_KEYS.add(Key.KEY_AUTO_ZOOM_SWITCH.mValue);
+         // Video settings are global: per-lens copies would resurrect another
+@@ -90,6 +91,7 @@
+         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_HDRX, resources.getBoolean(R.bool.pref_hdrx_mode_default));
+         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_SAVE_HEIC, resources.getBoolean(R.bool.pref_save_heic_default));
+         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_M10R_CONTRAST, resources.getString(R.string.pref_m10r_contrast_default));
++        settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_M10R_SATURATION, resources.getString(R.string.pref_m10r_contrast_default));
+         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_EIS_PHOTO, resources.getBoolean(R.bool.pref_eis_photo_default));
+         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_ZOOM_LOCK, resources.getBoolean(R.bool.pref_zoom_lock_default));
+         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_AUTO_ZOOM_SWITCH, resources.getBoolean(R.bool.pref_auto_zoom_switch_default));
+@@ -146,6 +148,9 @@
+                 // Retire colour workers and exposure plans before another preview
+                 // result arrives. Already admitted stills carry their own selection.
+                 com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.clear(null);
++            } else if (key.equals(Key.KEY_M10R_SATURATION.mValue)) {
++                com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.selectSaturation(
++                        com.particlesdevs.photoncamera.m10r.M10RSaturation.current());
+             }
+             
+             if (isPerLensSettingsOn()) {
+@@ -453,6 +458,15 @@
+         }
+     }
+ 
++    public static String getM10RSaturationValue() {
++        if (preferenceKeys == null) return "standard";
++        try {
++            return preferenceKeys.settingsManager.getString(SCOPE_GLOBAL, Key.KEY_M10R_SATURATION, "standard");
++        } catch (ClassCastException invalidRestoredPreference) {
++            return "standard";
++        }
++    }
++
+     public static int getAlignMethodValue() {
+         return preferenceKeys.settingsManager.getInteger(SCOPE_GLOBAL, Key.KEY_ALIGN_METHOD);
+     }
+@@ -796,6 +810,7 @@
+         KEY_FRAME_COUNT(R.string.pref_frame_count_key),
+         KEY_CONTRAST_SEEKBAR(R.string.pref_contrast_seekbar_key),
+         KEY_M10R_CONTRAST(R.string.pref_m10r_contrast_key),
++        KEY_M10R_SATURATION(R.string.pref_m10r_saturation_key),
+         KEY_SHARPNESS_SEEKBAR(R.string.pref_sharpness_seekbar_key),
+         KEY_EXPOCOMPENSATE_SEEKBAR(R.string.pref_expocompensation_seekbar_key),
+         KEY_SATURATION_SEEKBAR(R.string.pref_saturation_seekbar_key),
+diff --git a/app/src/main/res/values/m10r_contrast4b.xml b/app/src/main/res/values/m10r_contrast4b.xml
+--- a/app/src/main/res/values/m10r_contrast4b.xml
++++ b/app/src/main/res/values/m10r_contrast4b.xml
+@@ -1,5 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
++    <string name="pref_m10r_saturation_key" translatable="false">pref_m10r_saturation</string>
+     <string name="pref_m10r_contrast_key" translatable="false">pref_m10r_contrast</string>
+     <string name="pref_m10r_contrast_default" translatable="false">standard</string>
+     <string name="m10r_photo_settings">M10-R photo settings</string>
+diff --git a/app/src/main/res/xml/preferences.xml b/app/src/main/res/xml/preferences.xml
+--- a/app/src/main/res/xml/preferences.xml
++++ b/app/src/main/res/xml/preferences.xml
+@@ -150,6 +150,15 @@
+                 android:layout="@layout/preference_with_margin"
+                 android:key="@string/pref_m10r_contrast_key"
+                 android:title="@string/m10r_contrast"
++                app:useSimpleSummaryProvider="true"
++                android:icon="@drawable/ic_saturation"
++                android:entries="@array/m10r_contrast_entries"
++                android:entryValues="@array/m10r_contrast_values"
++                android:defaultValue="@string/pref_m10r_contrast_default"/>
++        <ListPreference
++                android:layout="@layout/preference_with_margin"
++                android:key="@string/pref_m10r_saturation_key"
++                android:title="@string/saturation"
+                 app:useSimpleSummaryProvider="true"
+                 android:icon="@drawable/ic_saturation"
+                 android:entries="@array/m10r_contrast_entries"
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RContrastNative4BTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RContrastNative4BTest.java
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RContrastNative4BTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RContrastNative4BTest.java
+@@ -132,6 +132,71 @@
+                         context.withContrast(null).revision);
+             }
+         }
++    }
++
++    @Test public void saturationMatchesArchivedPostGammaStudyInPreviewAndEveryStillKernel() throws Exception {
++        // Hashes produced separately with the archived 1.58 study implementation, little-endian ARGB.
++        String[] expected = {
++                "76d15c7ec475c841ef1f99d352418a28a0ca9221a934fe989013336df03ed258",
++                "17cea260b25f1465908d00ece3376536519bf350e0a6e79fa1c4fd5d3f541ee6",
++                "760df0553539412bbd90f08b739775e90f1f4b7a7fbf20128daecc1920fc7de8"};
++        int[] gray = {0, 128, 512, 1024, 2048, 4096, 16383};
++        int pixels = 257 + gray.length;
++        short[] samples = new short[pixels * 3];
++        for (int i = 0; i < 257; i++) {
++            samples[3*i] = (short)((i*317+29)%12001);
++            samples[3*i+1] = (short)((i*107+53)%11003);
++            samples[3*i+2] = (short)((i*43+197)%13001);
++        }
++        for (int i = 0; i < gray.length; i++)
++            java.util.Arrays.fill(samples, 3*(257+i), 3*(258+i), (short)gray[i]);
++        short[] original = samples.clone();
++        double[] id = {1,0,0,0,1,0,0,0,1};
++        int[] gains = {256,256,256};
++        var context = new M10RExposureNative1B.Context(id,gains,id,id,"fixture",123L);
++        int[] meter = context.render(samples,1);
++        for (M10RSaturation level : M10RSaturation.values()) {
++            int[] preview = context.render(samples,1,level);
++            assertEquals(level.name(),expected[level.ordinal()],sha256(pack(preview,4)));
++            int[] reference = new int[pixels], cached = new int[pixels], encoded = new int[pixels];
++            long[] refCounts = new long[24], cacheCounts = new long[24], encodeCounts = new long[24];
++            M10RNativeRenderer.renderReferenceTile(samples,pixels,1,id,gains,id,id,frozenMedium,
++                    frozenDg,reference,refCounts,true,level);
++            assertTrue(new M10RColour3H().process(samples,pixels,1,id,gains,id,id,frozenMedium,
++                    frozenDg,cached,cacheCounts,true,level));
++            assertTrue(new M10RColour3I().process(samples,pixels,1,id,gains,id,id,frozenMedium,
++                    frozenDg,encoded,encodeCounts,true,level));
++            assertArrayEquals(preview,reference);
++            assertArrayEquals(reference,cached);
++            assertArrayEquals(reference,encoded);
++            assertArrayEquals(refCounts,cacheCounts);
++            assertArrayEquals(refCounts,encodeCounts);
++            for (int i=257; i<pixels; i++) assertEquals(meter[i],preview[i]);
++            assertArrayEquals(meter,context.render(samples,1));
++            assertArrayEquals(original,samples);
++        }
++    }
++
++    @Test public void saturationIsBoundToTheShotAndLegacySelectionsDefaultToStandard() throws Exception {
++        var original = new M10RExposureReport1C(new JSONObject(), M10RContrast4B.Level.HIGH);
++        var low = original.withSaturation(M10RSaturation.LOW);
++        var tagged = mock(android.hardware.camera2.CaptureRequest.class);
++        when(tagged.getTag()).thenReturn(low.withRawContext4A(null));
++        assertSame(M10RSaturation.LOW,M10RSaturation.fromRequest(tagged));
++        assertSame(M10RContrast4B.Level.HIGH,M10RContrast4B.fromRequest(tagged));
++        assertSame(M10RSaturation.STANDARD,original.saturation);
++        assertSame(M10RSaturation.STANDARD,M10RSaturation.fromRequest(null));
++        assertSame(M10RSaturation.STANDARD,M10RSaturation.fromPreference("invalid"));
++        assertSame(M10RSaturation.STANDARD,M10RSaturation.fromPreference(null));
++        JSONObject diagnostics = new JSONObject();
++        M10RSaturation.fromRequest(tagged).append(diagnostics,tagged);
++        JSONObject entry = diagnostics.getJSONObject("saturation");
++        assertEquals("low",entry.getString("setting"));
++        assertEquals(6964,entry.getInt("gainWord"));
++        assertTrue(entry.getBoolean("requestBound"));
++        assertEquals(1,M10RSaturation.LOW.exifValue);
++        assertEquals(0,M10RSaturation.STANDARD.exifValue);
++        assertEquals(2,M10RSaturation.HIGH.exifValue);
+     }
+ 
+     @Test public void selectedProfilesReachNativePixelsForColorAndSparseDngSamples() throws Exception {
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RManualPreviewCache3OTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RManualPreviewCache3OTest.java
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RManualPreviewCache3OTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RManualPreviewCache3OTest.java
+@@ -107,7 +107,7 @@
+         var delivered=M10RRequestedWhite3OTest.gains(2,1,1,1.5f);
+         when(result.get(CaptureResult.COLOR_CORRECTION_GAINS)).thenReturn(delivered);
+         var nativeContext=mock(M10RExposureNative1B.Context.class);
+-        when(nativeContext.render(any(short[].class),eq(4.0))).thenReturn(new int[]{0xff808080});
++        when(nativeContext.render(any(short[].class),eq(4.0),eq(M10RSaturation.STANDARD))).thenReturn(new int[]{0xff808080});
+         var frame=M10RPreviewColour1A.build(observe(result,0),ignored->nativeContext);
+         assertArrayEquals(new float[]{.5f,0,0,0,1,0,0,0,2f/3f},frame.undo,0);
+         assertTrue(frame.ready);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColourRecovery1JTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColourRecovery1JTest.java
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColourRecovery1JTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColourRecovery1JTest.java
+@@ -43,7 +43,7 @@
+         when(chars.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS)).thenReturn(16);
+         when(request.get(CaptureRequest.CONTROL_AE_MODE)).thenReturn(CaptureRequest.CONTROL_AE_MODE_ON);
+         when(request.get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION)).thenReturn(0);
+-        when(nativeContext.render(any(short[].class),eq(4.0))).thenReturn(new int[33*33*33]);
++        when(nativeContext.render(any(short[].class),eq(4.0),eq(M10RSaturation.STANDARD))).thenReturn(new int[33*33*33]);
+     }
+     @After public void cleanup() throws Exception {
+         resetCache();M10RPreviewState1A.clear(null);
+@@ -99,7 +99,7 @@
+         }
+         assertEquals(START+3960*MS,latest.observedNs);
+         assertNull(M10RPreviewState1A.captureReference(owner,"main","controls",START+3960*MS));
+-        verify(nativeContext,times(13)).render(any(short[].class),eq(4.0));
++        verify(nativeContext,times(13)).render(any(short[].class),eq(4.0),eq(M10RSaturation.STANDARD));
+     }
+ 
+     @Test public void realBinderRestoresColourAfterFiveCaptureSizedGapsWithoutCaptureAcknowledgement() {
+@@ -136,7 +136,29 @@
+         var sparse=observe(r,2000,true);var failed=refresh(sparse,START+2000*MS);
+         assertNotNull(failed);assertFalse(failed.ready);
+         assertEquals("incomplete_controlled_preview_metadata",failed.reason);
+-        verify(nativeContext,times(1)).render(any(short[].class),eq(4.0));
++        verify(nativeContext,times(1)).render(any(short[].class),eq(4.0),eq(M10RSaturation.STANDARD));
++    }
++
++    @Test public void saturationChangeRetiresPreviousLutAndRebuildsForNewLevel() throws Exception {
++        var standard = observe(0,0);
++        var normalColour = buildColour(standard);
++        assertTrue(normalColour.matches(standard));
++        var high = standard.withPhotoSettings(standard.contrast4B,M10RSaturation.HIGH);
++        M10RPreviewState1A.selectSaturation(M10RSaturation.HIGH);
++        assertSame(standard,M10RPreviewState1A.captureReference(owner,"main","controls",START));
++        assertSame(standard,M10RPreviewState1A.meterReference(owner,"main","controls",START));
++        M10RPreviewState1A.observe(standard); // An older callback can still finish after the change.
++        assertFalse(M10RPreviewState1A.current(standard));
++        M10RPreviewState1A.observe(high);
++        assertFalse(M10RPreviewState1A.current(standard));
++        assertTrue(M10RPreviewState1A.current(high));
++        assertFalse(normalColour.matches(high));
++        when(nativeContext.render(any(short[].class),eq(4.0),eq(M10RSaturation.HIGH)))
++                .thenReturn(new int[33*33*33]);
++        var highColour = buildColour(high);
++        assertTrue(highColour.matches(high));
++        assertFalse(highColour.matches(standard));
++        verify(nativeContext).render(any(short[].class),eq(4.0),eq(M10RSaturation.HIGH));
+     }
+ 
+     @Test public void changedRequestControlsCannotRefreshColour() {
