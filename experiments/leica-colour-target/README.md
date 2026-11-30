@@ -27,3 +27,13 @@ This is original M10-R sensor data passed through Leica's own matrices. It follo
 3. Validate on held-out patches, then apply it per physical camera stream.
 
 Re-run the extraction with [extract_patches.py](extract_patches.py).
+
+## Findings against the chart reference (no phone data)
+
+Datacolor's 48 reference colours come from darktable's measured table. Leica's rendering was compared with them after calibrating the Camera Raw tone from the 12 grey patches. [Numbers](leica_vs_reference_analysis.json)
+
+- **Leica's colour is close to the true colour:** mean ΔE2000 2.1 over 48 patches, which is about the size of this method's uncertainty.
+- **A single 3×3 "Leica signature" does not help:** held-out error is 2.57 without it and 2.62 with it.
+- **A smooth hue-dependent model helps somewhat:** held-out error drops from 4.5 to 3.7 ΔE76 on 30 colour patches. Greens, cyans and yellow-greens render about 15–20% less saturated and yellows about 10% less; hue shifts stay within a few degrees.
+
+Leica colour is therefore mostly accurate colour with somewhat muted greens and yellows. The larger unknown is how far the phone's own colour departs from the truth, and only a phone shot of the same chart can measure that. Do not ship a correction from this data alone.
