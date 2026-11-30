@@ -1,14 +1,14 @@
 # M10rCamera
 
-The current Android implementation is the
-[COLOURCACHE3H checkpoint](checkpoints/colourcache3h/README.md), version
-**1.39-m10r-colourcache3h-test**. Its pinned source overlay assembles the same
-PhotonCamera-based app as the delivered test build.
+The current Android test build is **1.58-m10r-live-view-fixed-iso-test** (29017).
+In Photo and Motion, the Live View meter chooses the shutter speed at either Auto
+ISO or the photographer's selected ISO. The checkpoint includes the complete
+patch sequence, build instructions, exposure replay and first handset test.
+[Build and verify 1.58](experiments/live-view-158/README.md)
 
-See the checkpoint for build instructions, exact source/native hashes, validation
-results, PHOTO/MOTION support and remaining phone checks. Earlier investigation
-documents and tools remain under `research/`, `tests/` and `tools/`; historical
-development branches are retained.
+The [COLOURCACHE3H checkpoint](checkpoints/colourcache3h/README.md) documents
+the earlier 1.39 renderer. Earlier investigations and tools are under
+`research/`, `tests/` and `tools/`.
 
 ## Latest work
 

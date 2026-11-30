@@ -1,0 +1,1186 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index e986c5b..abf4805 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29012
++        versionCode 29013
+         buildConfigField 'boolean', 'M10R_PEER_PHOTO_WB',
+                 providers.gradleProperty('m10rPeerPhotoWb').getOrElse('false')
+         // Same-frame selector diagnostics only; source Auto/manual authority is unchanged.
+@@ -78,7 +78,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.53-m10r-source-calibration-test'
++        versionName '1.54-m10r-factory-matrices-test'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index be67329..aad6ff8 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -61,7 +61,7 @@ public final class M10RNativeRenderer {
+     private static final double[] D50_XY = {0.3457, 0.3585};
+ 
+     // Validated M10-R target profile fixtures from RENDER_PARITY1A.
+-    // CM1 = Standard A (2856 K), CM2 = D65 (6504 K), XYZ -> M10-R camera.
++    // Factory warm and cool profiles map XYZ into M10-R camera RGB.
+     private static final double[] M10_CM_A = {
+             0.71240234, -0.25000000, -0.04345703,
+            -0.57373047,  1.55224609,  0.35961914,
+@@ -2213,9 +2213,7 @@ public final class M10RNativeRenderer {
+     }
+ 
+     private static double[] interpolateM10Profile(double kelvin) {
+-        if (kelvin <= 2856.0) return M10_CM_A.clone();
+-        if (kelvin >= 6504.0) return M10_CM_D65.clone();
+-        double g = (1.0/kelvin - 1.0/6504.0) / (1.0/2856.0 - 1.0/6504.0);
++        double g = M10RRenderedColor1A.factoryWarmWeight(kelvin);
+         double[] out = new double[9];
+         for (int i=0;i<9;i++) out[i] = g*M10_CM_A[i] + (1.0-g)*M10_CM_D65[i];
+         return out;
+@@ -2337,7 +2335,9 @@ public final class M10RNativeRenderer {
+                 .put("requested",BuildConfig.M10R_RENDERED_COLOR1A)
+                 .put("applied",r.applied).put("reason",r.reason)
+                 .put("meterMatricesChanged",BuildConfig.M10R_METER_RENDERER1M && BuildConfig.M10R_RENDERED_COLOR1A)
+-                .put("temperaturePairProvenance","nominal_2856_6504_reference_fixture_bridge")
++                .put("temperaturePairProvenance","M10R_firmware_30.22.23.34_section_73")
++                .put("targetWarmKelvin", M10RRenderedColor1A.FACTORY_WARM_K)
++                .put("targetCoolKelvin", M10RRenderedColor1A.FACTORY_COOL_K)
+                 .put("ispMacParityClaimed",false)
+                 .put("targetToWorking",json(r.targetToWorking))
+                 .put("workingToOutput",json(r.workingToOutput));
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RRenderedColor1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RRenderedColor1A.java
+index 7915b7e..ad9efd6 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RRenderedColor1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RRenderedColor1A.java
+@@ -3,10 +3,13 @@ package com.particlesdevs.photoncamera.m10r;
+ /**
+  * Firmware-derived capture-state and rendered-coefficient preparation.
+  * This preserves the current native pixel loop, not the ISP's MAC arithmetic.
+- * Nominal 2856/6504 K is the validated fixture bridge, not a decoded enum parser.
++ * The internal target profile uses the two temperatures stored in firmware section 73.
+  */
+ final class M10RRenderedColor1A {
+     static final String REVISION = "M10R_RENDERED_COLOR1A_CAPTURE_CC0_CC1";
++    static final double FACTORY_WARM_K = 2850.0;
++    static final double FACTORY_COOL_K = 6807.0;
++
+     private static final double[] D50 = {.3457, .3585};
+     private static final double[] BRADFORD = {
+         .8951,.2664,-.1614, -.7502,1.7135,.0367, .0389,-.0685,1.0296
+@@ -123,8 +126,15 @@ final class M10RRenderedColor1A {
+         }
+         throw new AssertionError("scale selection");
+     }
++    static double factoryWarmWeight(double kelvin) {
++        if (kelvin <= FACTORY_WARM_K) return 1.0;
++        if (kelvin >= FACTORY_COOL_K) return 0.0;
++        return (1.0 / kelvin - 1.0 / FACTORY_COOL_K)
++                / (1.0 / FACTORY_WARM_K - 1.0 / FACTORY_COOL_K);
++    }
++
+     private double[] profile(double kelvin) {
+-        double f=Math.max(0,Math.min(1,(1/kelvin-1/6504.0)/(1/2856.0-1/6504.0)));
++        double f = factoryWarmWeight(kelvin);
+         double[] p=new double[9];
+         for (int i=0;i<9;i++) p[i]=f*profileA[i]+(1-f)*profileD65[i];
+         return p;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
+index 62d2436..d44aebc 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
+@@ -111,7 +111,11 @@ final class M10RWbReferenceTrial {
+                     seen[slot] = true;
+                     if (cache[slot] == null) {
+                         double f = temperatureFraction(index);
+-                        double[] transform = M10RWbShadow3Y.multiply(M10RWbSourceProfiles.blend(targetD65, targetA, Math.max(0, f)),
++                        // Search positions and physical source interpolation use the nominal grid.
++                        // The target matrix uses the calibrated temperature of that position.
++                        double searchKelvin = 1.0 / (1.0 / D65_K + f * RECIPROCAL_KELVIN_SPAN);
++                        double weight = M10RRenderedColor1A.factoryWarmWeight(searchKelvin);
++                        double[] transform = M10RWbShadow3Y.multiply(M10RWbSourceProfiles.blend(targetD65, targetA, weight),
+                                 M10RWbShadow3Y.inverse3(source.at(f)));
+                         try {
+                             cache[slot] = new Trial(means, transform, packet, color, config, table, brightComparison, effects, mode == Mode.PEER_RANGE);
+@@ -134,7 +138,10 @@ final class M10RWbReferenceTrial {
+             JSONObject neutral = M10RWbShadow3Y.inverseNeutral(result.transform, result.gains);
+             if (!neutral.has("phoneUnitGreenNeutral")) return log.put("status", "INVALID_SOURCE_NEUTRAL");
+             if (result.kelvin > D65_K)
+-                log.put("targetMatrixEndpoint", "D65").put("temperatureIndex", agreed);
++                log.put("temperatureIndex", agreed);
++            double matrixKelvin = 1.0 / (1.0 / D65_K + temperatureFraction(agreed) * RECIPROCAL_KELVIN_SPAN);
++            if (matrixKelvin >= M10RRenderedColor1A.FACTORY_COOL_K)
++                log.put("targetMatrixEndpoint", "D65");
+             log.put("sourceWarmWeight", source.warmWeight(temperatureFraction(agreed)))
+                     .put("profileIndex128", Math.max(0, agreed)).put("targetKelvin", result.kelvin)
+                     .put("targetGainsRGB", new JSONArray(result.gains))
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RColourPreparation3NTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RColourPreparation3NTest.java
+index d02ad7f..0fae832 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RColourPreparation3NTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RColourPreparation3NTest.java
+@@ -18,7 +18,7 @@ import org.mockito.MockedStatic;
+ import static org.junit.Assert.*;
+ import static org.mockito.Mockito.*;
+ 
+-/** Compared with a fixed corpus captured from the untouched GUARDOFF3L implementation. */
++/** Frozen sensor inputs and frame bindings with independently projected factory-calibrated colours. */
+ public class M10RColourPreparation3NTest {
+     private static MockedStatic<Base64> base64;
+     @BeforeClass public static void keys() throws Exception {
+@@ -40,9 +40,32 @@ public class M10RColourPreparation3NTest {
+             JSONObject corpus=new JSONObject(new String(in.readAllBytes(),StandardCharsets.UTF_8));
+             assertEquals("ce859a197e33ab100a020766429e7728ac2323164104ac28636b1a14f7ae4365",
+                     corpus.getString("sourceRendererSha256"));
+-            return corpus;
++            return withFactoryExpectations(corpus);
+         }
+     }
++    // Preserve the frozen phone inputs and diagnostics. Only the quantities that depend on
++    // the target calibration change. The expected matrices come from an independent NumPy
++    // replay, and probe pixels use the same native binary that reproduced the historical corpus.
++    static JSONObject withFactoryExpectations(JSONObject corpus) throws Exception {
++        JSONObject projections = M10RRenderedColor1ATest.resource("/sourcewhite3n/factory_colour_expectations.json");
++        JSONArray cases = corpus.getJSONArray("cases");
++        assertEquals(cases.length(), projections.length());
++        for (int i = 0; i < cases.length(); i++) {
++            JSONObject capture = cases.getJSONObject(i);
++            JSONObject expected = projections.getJSONObject(capture.getString("id"));
++            capture.put("targetAsn", expected.getJSONArray("targetAsn"));
++            for (String variant : new String[]{"legacy", "renderedBeforeOrder", "renderedCurrentOrder"}) {
++                JSONObject state = capture.getJSONObject(variant);
++                state.put("ca9", expected.getJSONArray("ca9"));
++                state.put("sourceToTarget", expected.getJSONArray("sourceToTarget"));
++                String matrix = variant.equals("legacy") ? "legacyTargetToWorking" : "renderedTargetToWorking";
++                state.put("targetToWorking", expected.getJSONArray(matrix));
++                state.put("argb", expected.getJSONObject("argb").getJSONArray(variant));
++            }
++        }
++        return corpus;
++    }
++
+     private static double[] doubles(JSONArray array) throws Exception {
+         double[] result=new double[array.length()];
+         for(int i=0;i<result.length;i++)result[i]=array.getDouble(i);
+@@ -99,15 +122,15 @@ public class M10RColourPreparation3NTest {
+     }
+     private static void assertPrepared(JSONObject golden,M10RNativeRenderer.PreparedColour prepared) throws Exception {
+         JSONObject expected=golden.getJSONObject("legacy");
+-        assertArrayEquals(doubles(golden.getJSONArray("targetAsn")),prepared.copyTargetAsn(),0);
++        assertArrayEquals(doubles(golden.getJSONArray("targetAsn")),prepared.copyTargetAsn(),5e-14);
+         assertArrayEquals(ints(expected.getJSONArray("ca9")),prepared.copyCa9());
+-        assertArrayEquals(doubles(expected.getJSONArray("sourceToTarget")),prepared.copySourceToTargetCamera(),0);
+-        assertArrayEquals(doubles(expected.getJSONArray("targetToWorking")),prepared.copyTargetToWorking(),0);
++        assertArrayEquals(doubles(expected.getJSONArray("sourceToTarget")),prepared.copySourceToTargetCamera(),5e-14);
++        assertArrayEquals(doubles(expected.getJSONArray("targetToWorking")),prepared.copyTargetToWorking(),5e-14);
+         assertArrayEquals(doubles(expected.getJSONArray("workingToOutput")),prepared.copyWorkingToOutput(),0);
+     }
+     private static void assertContext(JSONObject expected,M10RExposureNative1B.Context actual) throws Exception {
+         for(String name:new String[]{"sourceToTarget","targetToWorking","workingToOutput"})
+-            assertArrayEquals(doubles(expected.getJSONArray(name)),(double[])field(actual,name),0);
++            assertArrayEquals(doubles(expected.getJSONArray(name)),(double[])field(actual,name),5e-14);
+         assertArrayEquals(ints(expected.getJSONArray("ca9")),(int[])field(actual,"ca9"));
+         assertEquals(expected.getBoolean("cc1BeforeDg"),field(actual,"cc1BeforeDg"));
+         assertEquals(expected.getString("revision"),actual.revision);
+@@ -115,7 +138,7 @@ public class M10RColourPreparation3NTest {
+         assertEquals(expected.getLong("frameTimestampNs"),actual.frameTimestampNs);
+     }
+ 
+-    @Test public void sharedPreparationAndLegacyFactoryMatchOriginalGoldenExactly() throws Exception {
++    @Test public void sharedPreparationAndLegacyFactoryMatchCalibratedReference() throws Exception {
+         JSONArray cases=corpus().getJSONArray("cases");
+         for(int i=0;i<cases.length();i++) {
+             JSONObject golden=cases.getJSONObject(i);var f=fixture(golden);JSONObject d=new JSONObject();
+@@ -134,7 +157,7 @@ public class M10RColourPreparation3NTest {
+         }
+     }
+ 
+-    @Test public void allOriginalNativeProbePixelsAndRenderedCoefficientVariantsRemainExact() throws Exception {
++    @Test public void allCalibratedNativeProbePixelsAndRenderedVariantsMatch() throws Exception {
+         JSONArray cases=corpus().getJSONArray("cases");
+         Field p=M10RNativeRenderer.class.getDeclaredField("RENDERED_COLOR");p.setAccessible(true);
+         var rendered=(M10RRenderedColor1A)p.get(null);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RContrastNative4BTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RContrastNative4BTest.java
+index 6805792..1d337fc 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RContrastNative4BTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RContrastNative4BTest.java
+@@ -39,7 +39,7 @@ public class M10RContrastNative4BTest {
+     };
+ 
+     private static MockedStatic<Base64> base64;
+-    private static JSONObject probe, goldenCorpus;
++    private static JSONObject probe, goldenCorpus, originalCorpus;
+     private static int[] frozenMedium, frozenDg;
+     private static Method nativeRender;
+     private static M10RRenderedColor1A renderedColor;
+@@ -75,7 +75,9 @@ public class M10RContrastNative4BTest {
+ 
+         byte[] golden = resource(probe.getString("existingGoldenResource"));
+         assertEquals(probe.getString("existingGoldenSha256"), sha256(golden));
+-        goldenCorpus = new JSONObject(new String(golden, StandardCharsets.UTF_8));
++        String original = new String(golden, StandardCharsets.UTF_8);
++        originalCorpus = new JSONObject(original);
++        goldenCorpus = M10RColourPreparation3NTest.withFactoryExpectations(new JSONObject(original));
+         nativeRender = M10RExposureNative1B.class.getDeclaredMethod("nativeRender",
+                 short[].class, int.class, double.class, double[].class, int[].class,
+                 double[].class, double[].class, int[].class, int[].class,
+@@ -91,7 +93,20 @@ public class M10RContrastNative4BTest {
+         finally { M10RSourceCalibration3CTest.restore(); }
+     }
+ 
+-    @Test public void standardAndMissingSelectionKeepEveryFrozenNativeGoldenPixel() throws Exception {
++    @Test public void historicalCalibrationReproducesEveryArchivedPixel() throws Exception {
++        JSONArray cases = originalCorpus.getJSONArray("cases");
++        for (int i = 0; i < cases.length(); i++) {
++            JSONObject capture = cases.getJSONObject(i);
++            for (String variant : VARIANTS) {
++                JSONObject state = capture.getJSONObject(variant);
++                assertArrayEquals(capture.getString("id") + " " + variant, ints(state.getJSONArray("argb")),
++                        reference(shorts(capture.getJSONArray("sensorRgbU16")), capture.getDouble("inverseScale"),
++                                state, frozenMedium));
++            }
++        }
++    }
++
++    @Test public void standardAndMissingSelectionMatchFactoryCalibratedPixels() throws Exception {
+         JSONArray cases = goldenCorpus.getJSONArray("cases");
+         for (int i = 0; i < cases.length(); i++) {
+             JSONObject golden = cases.getJSONObject(i);
+@@ -107,7 +122,7 @@ public class M10RContrastNative4BTest {
+                 int[] expected = ints(state.getJSONArray("argb"));
+                 // Frozen output oracle plus independent old table invocation:
+                 // neither expected path consults the new profile selector.
+-                assertArrayEquals(label + " frozen 4A-compatible output", expected,
++                assertArrayEquals(label + " factory-calibrated output", expected,
+                         context.render(rgb, inverseScale));
+                 assertArrayEquals(label + " explicit old MEDIUM/DG arguments", expected,
+                         reference(rgb, inverseScale, state, frozenMedium));
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDimWhiteBalanceTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDimWhiteBalanceTest.java
+index f697e6e..5aed33e 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDimWhiteBalanceTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDimWhiteBalanceTest.java
+@@ -33,7 +33,7 @@ public class M10RDimWhiteBalanceTest {
+                 Files.readAllBytes(ASSETS.resolve("classification_table3r.bin")));
+         assertEquals(trial.toString(),"DIAGNOSTIC_CANDIDATE",trial.getString("status"));
+         assertEquals("DIM_REFERENCE_EQUIVALENT_STATE",trial.getString("brightnessSource"));
+-        assertEquals(2862.414,trial.getDouble("targetKelvin"),.05);
++        assertEquals(2862.315,trial.getDouble("targetKelvin"),.05);
+         assertEquals(92,trial.getInt("measuredClassWeight"));
+         assertEquals("[[32,128,127],[96,128,127]]",trial.getJSONArray("profilePaths").toString());
+         return new JSONObject().put("raw",raw).put("vendor",raw.getJSONArray("vendor")).put("trial",trial);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalanceTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalanceTest.java
+index bef504d..3eef07a 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalanceTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalanceTest.java
+@@ -107,7 +107,7 @@ public class M10RPhotoWhiteBalanceTest {
+         try (var log = mockStatic(com.particlesdevs.photoncamera.util.Log.class)) {
+             JSONArray captures = fixture.getJSONArray("captures");
+             captures.put(M10RDimWhiteBalanceTest.capture(camera));
+-            int[][] expected = {{898,256,368}, {630,256,500}, {524,256,630}};
++            int[][] expected = {{897,256,368}, {630,256,500}, {524,256,630}};
+             for (int i = 0; i < captures.length(); i++) {
+                 JSONObject shot = fixture.getJSONArray("captures").getJSONObject(i);
+                 JSONObject raw = shot.getJSONObject("raw"), trial = shot.getJSONObject("trial");
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRenderedColor1ATest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRenderedColor1ATest.java
+index cd9d9b5..5aef9ec 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRenderedColor1ATest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRenderedColor1ATest.java
+@@ -10,8 +10,9 @@ import static org.junit.Assert.*;
+ 
+ /** Golden values come from the frozen Python/firmware evidence, not this Java implementation. */
+ public class M10RRenderedColor1ATest {
+-    static JSONObject fixture() throws Exception {
+-        try (InputStream in=M10RRenderedColor1ATest.class.getResourceAsStream("/m10r_rendered_color1a.json")) {
++    static JSONObject fixture() throws Exception { return resource("/m10r_rendered_color1a.json"); }
++    static JSONObject resource(String path) throws Exception {
++        try (InputStream in=M10RRenderedColor1ATest.class.getResourceAsStream(path)) {
+             assertNotNull(in);return new JSONObject(new String(in.readAllBytes(),StandardCharsets.UTF_8));
+         }
+     }
+@@ -38,15 +39,16 @@ public class M10RRenderedColor1ATest {
+     @Test public void recoveredReferencesAndPhoneNeutralsMatchGoldenValues() throws Exception {
+         JSONObject f=fixture();M10RRenderedColor1A p=prep(f);JSONArray cases=f.getJSONArray("cases");
+         assertEquals(12,cases.length());
++        JSONObject expected = resource("/factory_matrix_expectations.json");
+         for(int i=0;i<cases.length();i++) {
+-            JSONObject c=cases.getJSONObject(i),e=c.getJSONObject("expected");
++            JSONObject c=cases.getJSONObject(i),e=expected.getJSONObject(c.getString("id"));
+             M10RRenderedColor1A.Result r=apply(p,c,true);assertTrue(c.getString("id"),r.applied);
+             assertArrayEquals(integerMatrix(e.getJSONArray("integers")),r.cc0.integers);
+             assertEquals(e.getInt("scale_code"),r.cc0.scale);
+             assertArrayEquals(matrix(e.getJSONArray("effective_for_current_input")),r.targetToWorking,1e-12);
+             assertArrayEquals(doubles(e.getJSONArray("white_xy")),r.whiteXy,1e-12);
+             assertEquals(e.getDouble("kelvin"),r.kelvin,1e-7);
+-            assertEquals(e.getJSONArray("iterations").length(),r.passes);
++            assertEquals(e.getInt("iterationCount"),r.passes);
+             assertArrayEquals(new int[]{1041,-372,-157,-117,631,-1,-4,-78,595},r.cc1.integers);
+         }
+     }
+diff --git a/app/src/test/resources/factory_matrix_expectations.json b/app/src/test/resources/factory_matrix_expectations.json
+new file mode 100644
+index 0000000..8f10863
+--- /dev/null
++++ b/app/src/test/resources/factory_matrix_expectations.json
+@@ -0,0 +1,518 @@
++{
++  "01": {
++    "integers": [
++      [
++        406,
++        56,
++        17
++      ],
++      [
++        23,
++        612,
++        -157
++      ],
++      [
++        21,
++        -241,
++        699
++      ]
++    ],
++    "scale_code": 0,
++    "effective_for_current_input": [
++      [
++        2.7784881591796875,
++        0.109375,
++        0.0505828857421875
++      ],
++      [
++        0.15740203857421875,
++        1.1953125,
++        -0.4671478271484375
++      ],
++      [
++        0.14371490478515625,
++        -0.470703125,
++        2.0798492431640625
++      ]
++    ],
++    "white_xy": [
++      0.32859197930344225,
++      0.34406061700046336
++    ],
++    "kelvin": 5668.43191399852,
++    "iterationCount": 6
++  },
++  "02": {
++    "integers": [
++      [
++        405,
++        52,
++        22
++      ],
++      [
++        21,
++        609,
++        -151
++      ],
++      [
++        21,
++        -253,
++        711
++      ]
++    ],
++    "scale_code": 0,
++    "effective_for_current_input": [
++      [
++        2.6634979248046875,
++        0.1015625,
++        0.0683135986328125
++      ],
++      [
++        0.1381072998046875,
++        1.189453125,
++        -0.46887969970703125
++      ],
++      [
++        0.1381072998046875,
++        -0.494140625,
++        2.2077713012695312
++      ]
++    ],
++    "white_xy": [
++      0.3387652583182343,
++      0.3534305363215351
++    ],
++    "kelvin": 5249.75991862705,
++    "iterationCount": 5
++  },
++  "03": {
++    "integers": [
++      [
++        406,
++        56,
++        17
++      ],
++      [
++        23,
++        611,
++        -156
++      ],
++      [
++        21,
++        -242,
++        700
++      ]
++    ],
++    "scale_code": 0,
++    "effective_for_current_input": [
++      [
++        2.7784881591796875,
++        0.109375,
++        0.05084228515625001
++      ],
++      [
++        0.15740203857421875,
++        1.193359375,
++        -0.46655273437500006
++      ],
++      [
++        0.14371490478515625,
++        -0.47265625,
++        2.093505859375
++      ]
++    ],
++    "white_xy": [
++      0.32922079767801743,
++      0.3452595469383844
++    ],
++    "kelvin": 5639.79035120512,
++    "iterationCount": 6
++  },
++  "04": {
++    "integers": [
++      [
++        401,
++        56,
++        22
++      ],
++      [
++        22,
++        605,
++        -148
++      ],
++      [
++        22,
++        -260,
++        717
++      ]
++    ],
++    "scale_code": 0,
++    "effective_for_current_input": [
++      [
++        2.7075576782226562,
++        0.109375,
++        0.06915283203125
++      ],
++      [
++        0.1485443115234375,
++        1.181640625,
++        -0.46520996093750006
++      ],
++      [
++        0.1485443115234375,
++        -0.5078125,
++        2.253753662109375
++      ]
++    ],
++    "white_xy": [
++      0.336963355012051,
++      0.35661323663162725
++    ],
++    "kelvin": 5325.247591639296,
++    "iterationCount": 5
++  },
++  "05": {
++    "integers": [
++      [
++        407,
++        55,
++        17
++      ],
++      [
++        23,
++        614,
++        -158
++      ],
++      [
++        21,
++        -238,
++        696
++      ]
++    ],
++    "scale_code": 0,
++    "effective_for_current_input": [
++      [
++        2.7853317260742188,
++        0.107421875,
++        0.05019378662109375
++      ],
++      [
++        0.15740203857421875,
++        1.19921875,
++        -0.4665069580078125
++      ],
++      [
++        0.14371490478515625,
++        -0.46484375,
++        2.05499267578125
++      ]
++    ],
++    "white_xy": [
++      0.3276411781399416,
++      0.34224717751490535
++    ],
++    "kelvin": 5712.884512127821,
++    "iterationCount": 6
++  },
++  "06": {
++    "integers": [
++      [
++        406,
++        57,
++        16
++      ],
++      [
++        24,
++        612,
++        -157
++      ],
++      [
++        21,
++        -239,
++        697
++      ]
++    ],
++    "scale_code": 0,
++    "effective_for_current_input": [
++      [
++        2.818756103515625,
++        0.111328125,
++        0.0472412109375
++      ],
++      [
++        0.1666259765625,
++        1.1953125,
++        -0.46355438232421875
++      ],
++      [
++        0.1457977294921875,
++        -0.466796875,
++        2.0579452514648438
++      ]
++    ],
++    "white_xy": [
++      0.3258721742908062,
++      0.3423830322401745
++    ],
++    "kelvin": 5792.284379361244,
++    "iterationCount": 6
++  },
++  "07": {
++    "integers": [
++      [
++        404,
++        62,
++        13
++      ],
++      [
++        25,
++        613,
++        -160
++      ],
++      [
++        21,
++        -234,
++        692
++      ]
++    ],
++    "scale_code": 0,
++    "effective_for_current_input": [
++      [
++        2.925079345703125,
++        0.12109375,
++        0.0374908447265625
++      ],
++      [
++        0.18100738525390625,
++        1.197265625,
++        -0.46142578125
++      ],
++      [
++        0.15204620361328125,
++        -0.45703125,
++        1.99566650390625
++      ]
++    ],
++    "white_xy": [
++      0.317875144874968,
++      0.3371051662658047
++    ],
++    "kelvin": 6186.307222755847,
++    "iterationCount": 6
++  },
++  "08": {
++    "integers": [
++      [
++        406,
++        60,
++        14
++      ],
++      [
++        25,
++        614,
++        -160
++      ],
++      [
++        20,
++        -233,
++        692
++      ]
++    ],
++    "scale_code": 0,
++    "effective_for_current_input": [
++      [
++        2.8992919921874996,
++        0.1171875,
++        0.040374755859375
++      ],
++      [
++        0.17852783203124997,
++        1.19921875,
++        -0.46142578125
++      ],
++      [
++        0.14282226562499997,
++        -0.455078125,
++        1.99566650390625
++      ]
++    ],
++    "white_xy": [
++      0.319540598362948,
++      0.33700603289542286
++    ],
++    "kelvin": 6104.980582187765,
++    "iterationCount": 6
++  },
++  "09": {
++    "integers": [
++      [
++        407,
++        57,
++        15
++      ],
++      [
++        24,
++        614,
++        -159
++      ],
++      [
++        21,
++        -235,
++        694
++      ]
++    ],
++    "scale_code": 0,
++    "effective_for_current_input": [
++      [
++        2.8256988525390625,
++        0.111328125,
++        0.04383087158203125
++      ],
++      [
++        0.1666259765625,
++        1.19921875,
++        -0.46460723876953125
++      ],
++      [
++        0.1457977294921875,
++        -0.458984375,
++        2.0279083251953125
++      ]
++    ],
++    "white_xy": [
++      0.3245922873589104,
++      0.33992397272790975
++    ],
++    "kelvin": 5855.583055639683,
++    "iterationCount": 6
++  },
++  "10": {
++    "integers": [
++      [
++        408,
++        51,
++        20
++      ],
++      [
++        22,
++        612,
++        -155
++      ],
++      [
++        21,
++        -246,
++        704
++      ]
++    ],
++    "scale_code": 0,
++    "effective_for_current_input": [
++      [
++        2.6832275390625,
++        0.099609375,
++        0.060882568359375
++      ],
++      [
++        0.144683837890625,
++        1.1953125,
++        -0.47183990478515625
++      ],
++      [
++        0.1381072998046875,
++        -0.48046875,
++        2.14306640625
++      ]
++    ],
++    "white_xy": [
++      0.33634118064877666,
++      0.34890155238226883
++    ],
++    "kelvin": 5339.46836818253,
++    "iterationCount": 5
++  },
++  "063633": {
++    "integers": [
++      [
++        398,
++        -8,
++        104
++      ],
++      [
++        9,
++        571,
++        -86
++      ],
++      [
++        40,
++        -658,
++        1113
++      ]
++    ],
++    "scale_code": 0,
++    "effective_for_current_input": [
++      [
++        2.1468048095703125,
++        -0.015625,
++        0.54510498046875
++      ],
++      [
++        0.04854583740234375,
++        1.115234375,
++        -0.4507598876953125
++      ],
++      [
++        0.21575927734375,
++        -1.28515625,
++        5.833671569824219
++      ]
++    ],
++    "white_xy": [
++      0.420286029024947,
++      0.44625642416968764
++    ],
++    "kelvin": 3601.436013461876,
++    "iterationCount": 5
++  },
++  "063649": {
++    "integers": [
++      [
++        396,
++        -3,
++        101
++      ],
++      [
++        10,
++        570,
++        -86
++      ],
++      [
++        39,
++        -644,
++        1098
++      ]
++    ],
++    "scale_code": 0,
++    "effective_for_current_input": [
++      [
++        2.172271728515625,
++        -0.005859375,
++        0.5232162475585938
++      ],
++      [
++        0.0548553466796875,
++        1.11328125,
++        -0.4455108642578125
++      ],
++      [
++        0.21393585205078125,
++        -1.2578125,
++        5.6880340576171875
++      ]
++    ],
++    "white_xy": [
++      0.41712147447911363,
++      0.445548143979445
++    ],
++    "kelvin": 3654.600564137266,
++    "iterationCount": 5
++  }
++}
+diff --git a/app/src/test/resources/photowb/two-captures.json b/app/src/test/resources/photowb/two-captures.json
+index e2af06d..3e6130e 100644
+--- a/app/src/test/resources/photowb/two-captures.json
++++ b/app/src/test/resources/photowb/two-captures.json
+@@ -78,7 +78,7 @@
+       },
+       "trial": {
+         "status": "DIAGNOSTIC_CANDIDATE",
+-        "targetKelvin": 6050.177068949338,
++        "targetKelvin": 6038.09629818941,
+         "targetGainsRGB": [
+           897,
+           256,
+@@ -92,9 +92,9 @@
+         ],
+         "measuredClassWeight": 32,
+         "phoneUnitGreenNeutral": [
+-          0.3556360448755962,
++          0.3553600619731977,
+           1,
+-          0.5930415748623257
++          0.5916345327196215
+         ]
+       },
+       "vendor": [
+@@ -111,7 +111,7 @@
+       },
+       "trial": {
+         "status": "DIAGNOSTIC_CANDIDATE",
+-        "targetKelvin": 3510.7706573362593,
++        "targetKelvin": 3510.8072940871,
+         "targetGainsRGB": [
+           630,
+           256,
+@@ -125,9 +125,9 @@
+         ],
+         "measuredClassWeight": 49,
+         "phoneUnitGreenNeutral": [
+-          0.48399100134748396,
++          0.48391218425817206,
+           1,
+-          0.41791519677794986
++          0.4177029999536359
+         ]
+       },
+       "vendor": [
+diff --git a/app/src/test/resources/sourcewhite3n/factory_colour_expectations.json b/app/src/test/resources/sourcewhite3n/factory_colour_expectations.json
+new file mode 100644
+index 0000000..a43f1b8
+--- /dev/null
++++ b/app/src/test/resources/sourcewhite3n/factory_colour_expectations.json
+@@ -0,0 +1,287 @@
++{
++  "113938": {
++    "targetAsn": [
++      0.31007376098394296,
++      1.0,
++      0.6177268849434724
++    ],
++    "ca9": [
++      826,
++      256,
++      414
++    ],
++    "sourceToTarget": [
++      0.7646270180391562,
++      -0.07044275407504141,
++      0.07267337477114236,
++      -0.08635628319636224,
++      0.953674225382634,
++      0.25170313873166916,
++      -0.037130828786485354,
++      -0.0957264372624902,
++      1.2526544751817401
++    ],
++    "legacyTargetToWorking": [
++      2.5696902560371835,
++      0.09061336664850984,
++      0.07846334105026084,
++      0.12282069195865929,
++      1.1902646344388583,
++      -0.47379851646875126,
++      0.13314434629140862,
++      -0.5021979313256374,
++      2.261320102334249
++    ],
++    "renderedTargetToWorking": [
++      2.5711669921875,
++      0.08984375,
++      0.0789642333984375,
++      0.12603759765625,
++      1.19140625,
++      -0.473785400390625,
++      0.1323394775390625,
++      -0.501953125,
++      2.2583770751953125
++    ],
++    "argb": {
++      "legacy": [
++        -16777216,
++        -487722,
++        -719568,
++        -12848128,
++        -720652,
++        -1,
++        -720802,
++        -12454656,
++        -1190661,
++        -15000806,
++        -5921371,
++        -2236963,
++        -1,
++        -1
++      ],
++      "renderedBeforeOrder": [
++        -16777216,
++        -487721,
++        -718543,
++        -12913664,
++        -720651,
++        -1,
++        -720803,
++        -12520192,
++        -1190405,
++        -15000805,
++        -5921371,
++        -2236706,
++        -1,
++        -1
++      ],
++      "renderedCurrentOrder": [
++        -16777216,
++        -2130479,
++        -720836,
++        -16712960,
++        -8257290,
++        -1,
++        -720750,
++        -16712960,
++        -1387781,
++        -15000805,
++        -5921371,
++        -2236707,
++        -1,
++        -1
++      ]
++    }
++  },
++  "130701": {
++    "targetAsn": [
++      0.2324121359095627,
++      1.0,
++      0.5216103374488114
++    ],
++    "ca9": [
++      1101,
++      256,
++      491
++    ],
++    "sourceToTarget": [
++      0.6663534369222999,
++      -0.06552323679987872,
++      0.0803610092255936,
++      -0.19786503106563155,
++      1.0061281380940839,
++      0.3037081524614153,
++      -0.1307145946677534,
++      0.06175577779877764,
++      1.0748563392983987
++    ],
++    "legacyTargetToWorking": [
++      2.9830950472798428,
++      0.1635022861759661,
++      0.13025502783193724,
++      0.1835641981512878,
++      1.1056574376515937,
++      -0.4290006425503071,
++      0.21445653624759592,
++      -0.7172502106240508,
++      3.0525623024067343
++    ],
++    "renderedTargetToWorking": [
++      2.9819869995117188,
++      0.1640625,
++      0.13111114501953125,
++      0.1847991943359375,
++      1.10546875,
++      -0.4307937622070313,
++      0.2183990478515625,
++      -0.716796875,
++      3.0530166625976567
++    ],
++    "argb": {
++      "legacy": [
++        -16777216,
++        -487461,
++        -715204,
++        -7079424,
++        -2000137,
++        -1,
++        -715204,
++        -5964800,
++        -204552,
++        -15000805,
++        -5921371,
++        -2236963,
++        -1,
++        -1
++      ],
++      "renderedBeforeOrder": [
++        -16777216,
++        -487204,
++        -714691,
++        -7079424,
++        -1934601,
++        -1,
++        -714691,
++        -5964800,
++        -204552,
++        -15000805,
++        -5921371,
++        -2236706,
++        -1,
++        -1
++      ],
++      "renderedCurrentOrder": [
++        -16777216,
++        -1934376,
++        -720822,
++        -16712960,
++        -5545994,
++        -1,
++        -720822,
++        -16712960,
++        -204548,
++        -15000805,
++        -5921371,
++        -2236962,
++        -1,
++        -1
++      ]
++    }
++  },
++  "130948": {
++    "targetAsn": [
++      0.24455469316130926,
++      1.0,
++      0.5070406589249555
++    ],
++    "ca9": [
++      1047,
++      256,
++      505
++    ],
++    "sourceToTarget": [
++      0.6626038566023136,
++      -0.06323756145525504,
++      0.08190260196974627,
++      -0.1821955917243777,
++      1.0060272183841763,
++      0.2968319036978463,
++      -0.12091939366349001,
++      0.06817407538410863,
++      1.05523654195692
++    ],
++    "legacyTargetToWorking": [
++      2.874869332866922,
++      0.14743231749386823,
++      0.15497107846400027,
++      0.1670982588890803,
++      1.1072892035215325,
++      -0.4324828822386747,
++      0.21379877909345704,
++      -0.7475731281804844,
++      3.20378209425368
++    ],
++    "renderedTargetToWorking": [
++      2.87567138671875,
++      0.1484375,
++      0.15411376953125,
++      0.16774749755859375,
++      1.107421875,
++      -0.4315185546875,
++      0.21567535400390625,
++      -0.748046875,
++      3.20556640625
++    ],
++    "argb": {
++      "legacy": [
++        -16777216,
++        -487457,
++        -716483,
++        -7865856,
++        -1869833,
++        -1,
++        -716483,
++        -6489344,
++        -204807,
++        -15000806,
++        -5921371,
++        -2236963,
++        -1,
++        -1
++      ],
++      "renderedBeforeOrder": [
++        -16777216,
++        -487200,
++        -715971,
++        -7800320,
++        -1935113,
++        -1,
++        -715971,
++        -6358016,
++        -204551,
++        -15000805,
++        -5921371,
++        -2236706,
++        -1,
++        -1
++      ],
++      "renderedCurrentOrder": [
++        -16777216,
++        -2065190,
++        -720819,
++        -16712960,
++        -5743114,
++        -1,
++        -720819,
++        -16712960,
++        -204804,
++        -15000805,
++        -5921371,
++        -2236963,
++        -1,
++        -1
++      ]
++    }
++  }
++}
