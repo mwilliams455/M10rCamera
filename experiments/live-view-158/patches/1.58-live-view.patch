@@ -1,0 +1,631 @@
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29016
++        versionCode 29017
+         buildConfigField 'boolean', 'M10R_UNIT_GREEN_RENDER',
+                 providers.gradleProperty('m10rUnitGreenRender').getOrElse('false')
+         buildConfigField 'boolean', 'M10R_PEER_PHOTO_WB',
+@@ -80,7 +80,7 @@
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.57-m10r-target-neutral-scale-test'
++        versionName '1.58-m10r-live-view-fixed-iso-test'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -4389,9 +4389,11 @@
+         }
+     });
+ 
++    public boolean usesM10RLiveViewMetering() {
++        return CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode);
++    }
+     private boolean m10rAuto1C(){
+-        return CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)&&paramController!=null
+-                &&paramController.getCurrentISOValue()==0&&paramController.getCurrentExposureValue()==0;
++        return usesM10RLiveViewMetering() && paramController!=null && paramController.getCurrentExposureValue()==0;
+     }
+     public boolean isM10RLiveViewAuto1U(){return m10rAuto1C();}
+     public com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.Selection m10rDisplayedExposure1U(){
+@@ -4456,6 +4458,7 @@
+     private boolean m10rCurrent1C(com.particlesdevs.photoncamera.m10r.M10RExposureCamera1C.Input in){
+         final boolean background=in!=null&&in==m10rBackgroundInput1A;
+         return in!=null&&isCameraResumed&&m10rAuto1C()&&mCaptureSession==in.session
++                &&paramController.getCurrentISOValue()==in.fixedIso
+                 &&mImageReaderRaw==in.reader&&mCameraDevice==in.device
+                 &&mPreviewRequestBuilder==in.previewBuilder&&mCameraCharacteristics==in.characteristics
+                 &&java.util.Objects.equals(physicalID,in.physicalId)
+@@ -4637,7 +4640,8 @@
+                     p.characteristics,meter,mBackgroundHandler,key,physicalID,mCameraDevice.getId(),mCameraDevice,
+                     mPreviewRequestBuilder,meterWb3O == null ? m10rControls1C(selectedContrast4B)
+                             : m10rControls1C(meterWb3O.controlKey,selectedContrast4B),
+-                    ++m10rProbeSequence1C,referenceEV,userEV,!p.captureEvidence,m10rMeteringConfig1U(),selectedContrast4B);
++                    ++m10rProbeSequence1C,referenceEV,userEV,!p.captureEvidence,m10rMeteringConfig1U(),selectedContrast4B,
++                    (int)paramController.getCurrentISOValue());
+             m10rPendingInput1C=in;
+             if(background)m10rBackgroundInput1A=in;
+             Integer flash=mPreviewRequestBuilder.get(CaptureRequest.FLASH_MODE);
+@@ -4698,7 +4702,7 @@
+                     com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.select(output!=null?output.probe:null,
+                     request,fallback,new com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.Limits(
+                     ns.getLower(),ns.getUpper(),isos.getLower(),isos.getUpper(),
+-                    in.characteristics.get(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY)));
++                    in.characteristics.get(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY),in.fixedIso));
+             if(!selection.apply)throw new IllegalStateException("no fresh safe exposure selection");
+             org.json.JSONObject d=new org.json.JSONObject();
+             d.put("contrastSetting4B",in.contrast4B.preferenceValue);
+@@ -4715,6 +4719,8 @@
+                     .put("fixedExposureBiasEv",0)
+                     .put("additionalRawFrames",0)
+                     .put("additionalColourPasses",0));
++            d.put("liveViewExposureProgram",in.fixedIso==0?"auto_shutter_auto_iso":"auto_shutter_fixed_iso");
++            d.put("selectedFixedIso",in.fixedIso==0?org.json.JSONObject.NULL:in.fixedIso);
+             d.put("meteringMode",in.metering==null?"historical_replay":in.metering.mode.name());
+             d.put("meteringBinding",in.metering==null?"historical_replay":in.metering.key());
+             d.put("meterReferenceRevision","M10R_PREVIEW1I_METER_REFERENCE");
+@@ -4754,7 +4760,7 @@
+                     .put("fixedExposureBiasEv",0)
+                     .put("sceneExposurePolicyChanged",false));
+             d.put("rawGainRevision",com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.RAW_GAIN_REVISION);
+-            d.put("rawGainPolicy","physical_analog_range_or_fresh_verified_RAW_ISO");
++            d.put("rawGainPolicy",in.fixedIso==0?"physical_analog_range_or_fresh_verified_RAW_ISO":"user_fixed_physical_ISO");
+             d.put("backgroundMeterRevision","M10R_PREVIEW1L_CONTINUOUS_AE_METER");
+             d.put("meterRequestTemplate",background?CameraDevice.TEMPLATE_PREVIEW:CameraDevice.TEMPLATE_STILL_CAPTURE);
+             Integer meterAe=in.builder.get(CaptureRequest.CONTROL_AE_MODE);
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureCamera1C.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureCamera1C.java
+@@ -26,6 +26,7 @@
+         public final long id; public final double referenceUserEv,userEv;
+         public final boolean requestEvMeterSeed;
+         public final M10RMetering1U.Config metering;
++        public final int fixedIso;
+         public final M10RContrast4B.Level contrast4B;
+         public final long previewGeneration4B;
+         public final M10RExposureTrace1D trace = new M10RExposureTrace1D();
+@@ -51,6 +52,14 @@
+                 CaptureRequest.Builder b,Handler handler,String key,String physical,String deviceId,
+                 Object device,Object previewBuilder,String controls,long id,double referenceUserEv,double userEv,
+                 boolean requestEvMeterSeed,M10RMetering1U.Config metering,M10RContrast4B.Level contrast){
++            this(session,reader,c,b,handler,key,physical,deviceId,device,previewBuilder,controls,id,
++                    referenceUserEv,userEv,requestEvMeterSeed,metering,contrast,0);
++        }
++        public Input(CameraCaptureSession session,ImageReader reader,CameraCharacteristics c,
++                CaptureRequest.Builder b,Handler handler,String key,String physical,String deviceId,
++                Object device,Object previewBuilder,String controls,long id,double referenceUserEv,double userEv,
++                boolean requestEvMeterSeed,M10RMetering1U.Config metering,M10RContrast4B.Level contrast,int fixedIso){
++            this.fixedIso=fixedIso;
+             this.metering=metering;
+             contrast4B=M10RContrast4B.normalized(contrast);
+             previewGeneration4B=M10RPreviewState1A.currentGeneration4B();
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureCapture1B.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureCapture1B.java
+@@ -8,11 +8,18 @@
+     public static final class Limits {
+         public final long minNs,maxNs;public final int minIso,maxIso;
+         public final Integer maxAnalogIso;
++        public final int fixedIso;
+         public Limits(long minNs,long maxNs,int minIso,int maxIso){
+             this(minNs,maxNs,minIso,maxIso,null);
+         }
+         public Limits(long minNs,long maxNs,int minIso,int maxIso,Integer maxAnalogIso){
+-            if(minNs<=0||maxNs<minNs||minIso<=0||maxIso<minIso)throw new IllegalArgumentException("device ranges");
++            this(minNs,maxNs,minIso,maxIso,maxAnalogIso,0);
++        }
++        public Limits(long minNs,long maxNs,int minIso,int maxIso,Integer maxAnalogIso,int fixedIso){
++            if(minNs<=0||maxNs<minNs||minIso<=0||maxIso<minIso
++                    ||(fixedIso!=0&&(fixedIso<minIso||fixedIso>maxIso)))
++                throw new IllegalArgumentException("exposure or selected ISO outside device range");
++            this.fixedIso=fixedIso;
+             this.minNs=minNs;this.maxNs=maxNs;this.minIso=minIso;this.maxIso=maxIso;
+             // Missing or contradictory characteristics cannot justify a guessed cap.
+             this.maxAnalogIso=maxAnalogIso!=null&&maxAnalogIso>=minIso&&maxAnalogIso<=maxIso?maxAnalogIso:null;
+@@ -81,7 +88,8 @@
+         // Preview-only fallback and rejected/stale/wrong-source probes grant no such evidence.
+         int verified=p.ready()?probe.referenceIso:0;
+         int ceiling=lim.maxAnalogIso==null?lim.maxIso:Math.min(lim.maxIso,Math.max(lim.maxAnalogIso,verified));
+-        M10RPhoneExposure2U.Result phone=M10RPhoneExposure2U.allocate(d,lim.minNs,lim.maxNs,lim.minIso,ceiling);
++        M10RPhoneExposure2U.Result phone=M10RPhoneExposure2U.allocate(d,lim.minNs,lim.maxNs,lim.minIso,
++                lim.fixedIso==0?ceiling:lim.maxIso,lim.fixedIso);
+         return new Selection(p,d,true,false,fb,phone.physicalClamped,phone.exposureNs,phone.iso,
+                 fb?0:p.appliedAutoEv,phone.residualEv,ceiling,verified,
+                 brightCorrection,phone.targetProduct,phone);
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhoneExposure2U.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhoneExposure2U.java
+@@ -11,10 +11,11 @@
+ 
+     public static final class Result {
+         public final long exposureNs;
+-        public final int iso;
++        public final int iso, requestedFixedIso;
+         public final boolean physicalClamped;
+         public final double targetProduct,oracleProduct,targetMinusOracleEv,residualEv;
+-        private Result(long ns,int iso,boolean clamped,double target,double oracle){
++        private Result(long ns,int iso,boolean clamped,double target,double oracle,int fixedIso){
++            requestedFixedIso=fixedIso;
+             exposureNs=ns;this.iso=iso;physicalClamped=clamped;
+             targetProduct=target;oracleProduct=oracle;
+             targetMinusOracleEv=log2(target/oracle);
+@@ -28,7 +29,12 @@
+     }
+ 
+     public static Result allocate(M10RAe1BPolicy.Decision d,long minNs,long maxNs,int minIso,int maxIso){
+-        if(d==null||!d.valid||d.oracle==null||minNs<=0||maxNs<minNs||minIso<=0||maxIso<minIso)
++        return allocate(d,minNs,maxNs,minIso,maxIso,0);
++    }
++
++    public static Result allocate(M10RAe1BPolicy.Decision d,long minNs,long maxNs,int minIso,int maxIso,int fixedIso){
++        if(d==null||!d.valid||d.oracle==null||minNs<=0||maxNs<minNs||minIso<=0||maxIso<minIso
++                ||(fixedIso!=0&&(fixedIso<minIso||fixedIso>maxIso)))
+             throw new IllegalArgumentException("valid decision and physical ranges required");
+         // Use the reference and its explicit delta, before any Leica SV correction,
+         // Q8 rounding or firmware shutter clamp. Already-applied EV is removed by
+@@ -36,6 +42,12 @@
+         double target=(double)d.previewExposureNs*d.previewIso*Math.pow(2,d.exposureCorrectionEv);
+         if(!(target>0)||!Double.isFinite(target))throw new IllegalArgumentException("invalid phone target");
+         long oracleNs=Math.max(1,Math.round(d.oracle.shutterSeconds*1e9));
++        double oracleProduct=(double)oracleNs*d.oracle.iso;
++        if(fixedIso!=0) {
++            double wantedNs=target/fixedIso;
++            return new Result(clampTime(wantedNs,minNs,maxNs),fixedIso,wantedNs<minNs||wantedNs>maxNs,
++                    target,oracleProduct,fixedIso);
++        }
+         double preferredNs=target/d.oracle.iso;
+         long ns=clampTime(preferredNs,minNs,maxNs);
+         // Clamp before narrowing to int: long shutter/ISO transfers must not wrap.
+@@ -44,6 +56,6 @@
+         ns=clampTime(target/iso,minNs,maxNs);
+         boolean clamped=preferredNs<minNs||preferredNs>maxNs
+                 ||d.oracle.iso<minIso||d.oracle.iso>maxIso;
+-        return new Result(ns,iso,clamped,target,(double)oracleNs*d.oracle.iso);
++        return new Result(ns,iso,clamped,target,oracleProduct,0);
+     }
+ }
+--- a/app/src/main/java/com/particlesdevs/photoncamera/manual/ParamController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/manual/ParamController.java
+@@ -63,6 +63,13 @@
+         this.captureController = captureController;
+     }
+ 
++    /** Repeating frames provide the meter's physical reference. The still request carries the selected ISO. */
++    private void resumeLiveViewMeter(CaptureRequest.Builder builder) {
++        builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, null);
++        builder.set(CaptureRequest.SENSOR_SENSITIVITY, null);
++        captureController.resetPreviewAEMode();
++    }
++
+     public void setShutter(long shutterNs, int currentISO) {
+         CaptureRequest.Builder builder = captureController.mPreviewRequestBuilder;
+         if (builder == null) {
+@@ -70,14 +77,13 @@
+             return;
+         }
+         if (shutterNs == ManualParamModel.EXPOSURE_AUTO) {
+-            if (currentISO == ManualParamModel.ISO_AUTO)// check if ISO is Auto
+-            {
+-                captureController.resetPreviewAEMode();
+-            }
++            if (captureController.usesM10RLiveViewMetering()) resumeLiveViewMeter(builder);
++            else if (currentISO == ManualParamModel.ISO_AUTO) captureController.resetPreviewAEMode();
+         } else {
+             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
+             builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, Math.min(shutterNs, ExposureIndex.sec / 5));
+-            builder.set(CaptureRequest.SENSOR_SENSITIVITY, captureController.mPreviewIso);
++            builder.set(CaptureRequest.SENSOR_SENSITIVITY, currentISO > 0 && captureController.usesM10RLiveViewMetering()
++                    ? currentISO : captureController.mPreviewIso);
+         }
+         captureController.rebuildPreviewBuilder();
+     }
+@@ -88,7 +94,9 @@
+             Log.w(TAG, "setISO(): mPreviewRequestBuilder is null");
+             return;
+         }
+-        if (isoVal == ManualParamModel.ISO_AUTO) {
++        if (currentExposure == ManualParamModel.EXPOSURE_AUTO && captureController.usesM10RLiveViewMetering()) {
++            resumeLiveViewMeter(builder);
++        } else if (isoVal == ManualParamModel.ISO_AUTO) {
+             if (currentExposure == ManualParamModel.EXPOSURE_AUTO) // check if Exposure is Auto
+             {
+                 captureController.resetPreviewAEMode();
+@@ -96,7 +104,8 @@
+         } else {
+             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
+             builder.set(CaptureRequest.SENSOR_SENSITIVITY, isoVal);
+-            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, captureController.mPreviewExposureTime);
++            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, currentExposure > 0 && captureController.usesM10RLiveViewMetering()
++                    ? Math.min((long) currentExposure, ExposureIndex.sec / 5) : captureController.mPreviewExposureTime);
+         }
+         captureController.rebuildPreviewBuilder();
+     }
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/parameters/IsoExpoSelector.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/parameters/IsoExpoSelector.java
+@@ -146,8 +146,9 @@
+         m10rAe1BPendingSelection=null;
+         if(s==null||!s.apply||s.manualBypass||s.allocation==null||s.allocation.oracle==null)
+             throw new IllegalArgumentException("invalid E1C allocation");
++        int fixedIso=s.phoneExposure==null?0:s.phoneExposure.requestedFixedIso;
+         if(!CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)
+-                ||c.getParamController().getCurrentISOValue()!=0||c.getParamController().getCurrentExposureValue()!=0)
++                ||c.getParamController().getCurrentISOValue()!=fixedIso||c.getParamController().getCurrentExposureValue()!=0)
+             throw new IllegalStateException("manual ownership changed");
+         ExpoPair pair=new ExpoPair(s.exposureNs,getEXPLOW(),getEXPHIGH(),s.iso,getISOLOW(),getISOHIGH(),getISOAnalog());
+         pair.curlayer=ExpoPair.exposureLayer.Normal;
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+@@ -1046,18 +1046,9 @@
+                 String exposureStr;
+                 String isoStr;
+                 if (isZsl || (captureController!=null&&captureController.isM10RLiveViewAuto1U())) {
+-                    Long expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+-                    Integer isoVal = result.get(CaptureResult.SENSOR_SENSITIVITY);
+-                    long expTime = (expNs != null) ? expNs : (captureController != null ? captureController.mPreviewExposureTime : 10000000L);
+-                    int iso = (isoVal != null) ? isoVal : (captureController != null ? captureController.mPreviewIso : 100);
+-                    var live=captureController==null?null:captureController.m10rDisplayedExposure1U();
+-                    if(live!=null){expTime=live.exposureNs;iso=live.iso;}
+-                    exposureStr = ExposureIndex.sec2string(ExposureIndex.time2sec(expTime)) + "s";
+-                    if(captureController!=null&&captureController.isM10RLiveViewAuto1U()) {
+-                        int mode=PreferenceKeys.getAeMeteringStd();
+-                        exposureStr += " · "+getString(mode==2?R.string.ae_metering_spot:mode==0?R.string.ae_metering_center:R.string.ae_metering_average);
+-                    }
+-                    isoStr = String.valueOf(iso);
++                    var labels = liveExposureLabels(result);
++                    exposureStr = labels.first;
++                    isoStr = String.valueOf(labels.second);
+                 } else {
+                     IsoExpoSelector.ExpoPair expoPair = IsoExpoSelector.GenerateExpoPair(-1, captureController);
+                     exposureStr = expoPair.ExposureString() + "s";
+@@ -1130,6 +1121,30 @@
+         });
+     }
+ 
++    private android.util.Pair<String,Integer> liveExposureLabels(CaptureResult result) {
++        Long time = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
++        Integer iso = result.get(CaptureResult.SENSOR_SENSITIVITY);
++        boolean metered = captureController.isM10RLiveViewAuto1U();
++        var live = metered ? captureController.m10rDisplayedExposure1U() : null;
++        int fixedIso = metered ? (int) captureController.getParamController().getCurrentISOValue() : 0;
++        if (live != null) {
++            time = live.exposureNs;
++            iso = live.iso;
++        } else if (fixedIso > 0) {
++            // The repeating AE frame may have a different ISO and shutter from the final still.
++            iso = fixedIso;
++        }
++        if (time == null) time = captureController.mPreviewExposureTime;
++        if (iso == null) iso = captureController.mPreviewIso;
++        String shutter = live == null && fixedIso > 0 ? "—" : ExposureIndex.sec2string(ExposureIndex.time2sec(time)) + "s";
++        if (metered) {
++            int mode = PreferenceKeys.getAeMeteringStd();
++            shutter += " · " + getString(mode == 2 ? R.string.ae_metering_spot :
++                    mode == 0 ? R.string.ae_metering_center : R.string.ae_metering_average);
++        }
++        return android.util.Pair.create(shutter, iso);
++    }
++
+     private long lastHudUpdateTime = 0;
+     private static final long HUD_UPDATE_INTERVAL_MS = 150; // Smooth 6.6 Hz update rate to eliminate jitter
+     private long lastScreenLogMs = 0;
+@@ -1149,19 +1164,9 @@
+         boolean isZsl = (captureController != null && captureController.isZslMode());
+ 
+         if (isZsl || (captureController!=null&&captureController.isM10RLiveViewAuto1U())) {
+-            Long expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+-            Integer isoVal = result.get(CaptureResult.SENSOR_SENSITIVITY);
+-            long expTime = (expNs != null) ? expNs : (captureController != null ? captureController.mPreviewExposureTime : 10000000L);
+-            int iso = (isoVal != null) ? isoVal : (captureController != null ? captureController.mPreviewIso : 100);
+-
+-            var live=captureController==null?null:captureController.m10rDisplayedExposure1U();
+-                    if(live!=null){expTime=live.exposureNs;iso=live.iso;}
+-                    exposureStr = ExposureIndex.sec2string(ExposureIndex.time2sec(expTime)) + "s";
+-                    if(captureController!=null&&captureController.isM10RLiveViewAuto1U()) {
+-                        int mode=PreferenceKeys.getAeMeteringStd();
+-                        exposureStr += " · "+getString(mode==2?R.string.ae_metering_spot:mode==0?R.string.ae_metering_center:R.string.ae_metering_average);
+-                    }
+-            isoStr = "ISO " + iso;
++            var labels = liveExposureLabels(result);
++            exposureStr = labels.first;
++            isoStr = "ISO " + labels.second;
+         } else {
+             IsoExpoSelector.ExpoPair expoPair = IsoExpoSelector.GenerateExpoPair(-1, captureController);
+             exposureStr = expoPair.ExposureString() + "s";
+@@ -2030,7 +2035,7 @@
+             Boolean flashAvailable = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+             mCameraUIView.showFlashButton(flashAvailable != null && flashAvailable);
+             manualModeConsole.setPreserveManualWb(PreferenceKeys.isPreserveManualWbOn());
+-            manualModeConsole.init(activity, characteristics);
++            manualModeConsole.init(activity, characteristics, CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode));
+             captureController.setManualModeConsole(manualModeConsole);
+             manualModeConsole.onResume();
+         }
+--- a/app/src/test/java/android/util/Log.java
++++ b/app/src/test/java/android/util/Log.java
+@@ -1,6 +1,10 @@
+ package android.util;
+ 
+ public class Log {
++    public static int v(String tag, String msg) {
++        return 0;
++    }
++
+     public static int d(String tag, String msg) {
+         System.out.println("DEBUG: " + tag + ": " + msg);
+         return 0;
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RCaptureMeterReference1ITest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RCaptureMeterReference1ITest.java
+@@ -55,7 +55,8 @@
+         Fixture(int ev) throws Exception {this(ev,false);}
+         Fixture(int ev,int mode) throws Exception {this(ev,false,mode);}
+         Fixture(int ev,boolean historical) throws Exception {this(ev,historical,1);}
+-        Fixture(int ev,boolean historical,int mode) throws Exception {
++        Fixture(int ev,boolean historical,int mode) throws Exception {this(ev,historical,mode,0);}
++        Fixture(int ev,boolean historical,int mode,int fixedIso) throws Exception {
+             this.historical=historical;
+             set("m10rMeasuredRaw3N",mock(M10RMeasuredRaw3N.class));
+             set("m10rMeasuredAdmission3P", new M10RMeasuredAdmission3P());
+@@ -95,7 +96,9 @@
+             when(chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)).thenReturn(isos);
+             set("mCameraDevice",device);set("mCaptureSession",session);set("mImageReaderRaw",reader);
+             set("mPreviewRequestBuilder",preview);set("mBackgroundHandler",mock(Handler.class));
+-            set("paramController",mock(ParamController.class));set("physicalID","2");set("logicalID","2");
++            ParamController parameters=mock(ParamController.class);
++            when(parameters.getCurrentISOValue()).thenReturn((double)fixedIso);
++            set("paramController",parameters);set("physicalID","2");set("logicalID","2");
+             set("cameraEventsListener",events);set("m10rShot1G",gate);set("m10rExposure1C",exposure);set("isCameraResumed",true);
+             doNothing().when(controller).applyZoom(any(CaptureRequest.Builder.class),anyBoolean());
+             doNothing().when(controller).unlockFocus();doReturn(false).when(controller).isVideoMode();
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RFixedIsoLiveViewTest.java
+@@ -0,0 +1,151 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CameraDevice;
++import android.content.Context;
++import android.content.res.Resources;
++import android.util.Range;
++import com.particlesdevs.photoncamera.circularbarlib.control.ManualParamModel;
++import com.particlesdevs.photoncamera.circularbarlib.control.models.IsoModel;
++import com.particlesdevs.photoncamera.circularbarlib.ui.views.knobview.ShadowTextDrawable;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import com.particlesdevs.photoncamera.capture.CaptureController;
++import com.particlesdevs.photoncamera.manual.ParamController;
++import com.particlesdevs.photoncamera.processing.parameters.IsoExpoSelector;
++import org.json.JSONObject;
++import org.junit.*;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++public class M10RFixedIsoLiveViewTest {
++    @BeforeClass public static void installKeys() throws Exception { M10RCaptureMeterReference1ITest.keys(); }
++    @AfterClass public static void restoreKeys() throws Exception { M10RCaptureMeterReference1ITest.restoreKeys(); }
++
++    @Test public void eachMeterFeedsSameFixedIsoPreviewPlanAndStillRequest() throws Exception {
++        CaptureResult old = CaptureController.mPreviewCaptureResult;
++        try (var logging=mockStatic(com.particlesdevs.photoncamera.util.Log.class)) {
++            for (int mode : new int[]{0, 1, 2}) try (var f = new M10RCaptureMeterReference1ITest.Fixture(0,false,mode,200)) {
++                f.start(true);
++                assertEquals(200, f.admitted.fixedIso);
++                f.finish(M10RLiveViewCapture1UTest.output(f));
++                var plan = M10RPreviewState1A.plan();
++                assertNotNull(plan);
++                assertEquals(200, plan.selection.iso);
++                assertEquals(200, plan.selection.phoneExposure.requestedFixedIso);
++                assertEquals(Math.round(plan.selection.targetExposureProduct/200), plan.selection.exposureNs);
++                var report = new JSONObject(plan.report.json);
++                assertEquals("auto_shutter_fixed_iso", report.getString("liveViewExposureProgram"));
++                assertEquals(f.admitted.metering.mode.name(),report.getString("meteringMode"));
++                assertEquals(1, report.getInt("photographicRawFrameCount"));
++                assertFalse(report.getBoolean("frameFusion"));
++
++                CaptureController.mPreviewCaptureResult=f.result;
++                IsoExpoSelector.prepareM10rExposure1CCapture(f.controller,plan.selection);
++                var still=mock(CaptureRequest.Builder.class);
++                IsoExpoSelector.setExpo(still,0,f.controller);
++                verify(still).set(CaptureRequest.SENSOR_SENSITIVITY,200);
++                verify(still).set(CaptureRequest.SENSOR_EXPOSURE_TIME,plan.selection.exposureNs);
++                verify(f.device).createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
++                verify(f.meter,never()).set(CaptureRequest.CONTROL_AE_MODE,CaptureRequest.CONTROL_AE_MODE_OFF);
++            }
++        } finally { CaptureController.mPreviewCaptureResult=old; }
++    }
++
++    @Test public void oldFixedIsoCannotBePublishedOrFrozenAfterControlsChange() throws Exception {
++        try (var f = new M10RCaptureMeterReference1ITest.Fixture(0,false,1,200)) {
++            f.start(true);
++            var output=M10RLiveViewCapture1UTest.output(f);
++            when(f.controller.getParamController().getCurrentISOValue()).thenReturn(400.0);
++            f.finish(output);
++            assertNull(M10RPreviewState1A.plan());
++        }
++        try (var f = new M10RCaptureMeterReference1ITest.Fixture(0,false,1,200)) {
++            f.start(true);
++            f.finish(M10RLiveViewCapture1UTest.output(f));
++            var selection=M10RPreviewState1A.plan().selection;
++            when(f.controller.getParamController().getCurrentISOValue()).thenReturn(0.0);
++            assertThrows(IllegalStateException.class,()->IsoExpoSelector.prepareM10rExposure1CCapture(f.controller,selection));
++            when(f.controller.getParamController().getCurrentISOValue()).thenReturn(200.0);
++            when(f.controller.getParamController().getCurrentExposureValue()).thenReturn(10_000_000.0);
++            assertFalse(f.controller.isM10RLiveViewAuto1U());
++            assertThrows(IllegalStateException.class,()->IsoExpoSelector.prepareM10rExposure1CCapture(f.controller,selection));
++        }
++    }
++
++    @Test public void fixedIsoUsesReportedRangeAndOnlyShutterLimitsTheTarget() {
++        var sofa=M10RPhoneExposure2UTest.decision(9_375_000,1094,0);
++        var oneHundred=M10RPhoneExposure2U.allocate(sofa,11041,33_430_445_787L,50,12800,100);
++        assertEquals(102_562_500, oneHundred.exposureNs);
++        assertEquals(100, oneHundred.iso);
++        assertFalse(oneHundred.physicalClamped);
++        var fifty=M10RPhoneExposure2U.allocate(sofa,11041,50_000_000L,50,12800,50);
++        assertEquals(50,fifty.iso); assertEquals(50_000_000L,fifty.exposureNs);
++        assertTrue(fifty.physicalClamped); assertTrue(fifty.residualEv<0);
++        var fastest=M10RPhoneExposure2U.allocate(sofa,3_000_000L,50_000_000L,50,12800,6400);
++        assertTrue(fastest.physicalClamped); assertTrue(fastest.residualEv>0);
++        assertEquals(6400,fastest.iso); assertEquals(3_000_000L,fastest.exposureNs);
++        assertThrows(IllegalArgumentException.class,()->new M10RExposureCapture1B.Limits(10,10000,50,12800,3200,25));
++    }
++
++    @Test public void freshReferenceFallbackHonoursSelectedIsoEvenAboveAutomaticAnalogCeiling() {
++        var request=M10RLiveView1UTest.request(new M10RMetering1U.Config(M10RMetering1U.Mode.MULTI_FIELD),0);
++        var reference=new M10RExposureCapture1B.Reference(request.cameraKey,request.session,request.shutterNs,
++                40_000_000L,125,0,0);
++        var limits=new M10RExposureCapture1B.Limits(1000,1_000_000_000L,50,12800,3200,6400);
++        var selection=M10RExposureCapture1B.select(null,request,reference,limits);
++        assertTrue(selection.apply && selection.fallback); assertEquals(6400,selection.iso);
++        assertEquals(781_250L,selection.exposureNs); assertEquals(0,selection.appliedAutoEv,0);
++        assertFalse(M10RExposureCapture1B.select(null,request,null,limits).apply);
++    }
++
++    @Test @SuppressWarnings("unchecked")
++    public void physicalDialLabelsMatchRequestsOnSensorsWithDifferentMinimumIso() {
++        try (var draws=mockConstruction(ShadowTextDrawable.class)) {
++            Context context=mock(Context.class);
++            when(context.getResources()).thenReturn(mock(Resources.class));
++            for (int minIso : new int[]{50,100,200}) {
++                CameraCharacteristics chars=mock(CameraCharacteristics.class);
++                Range<Integer> physical=mock(Range.class), normalized=mock(Range.class);
++                when(physical.getLower()).thenReturn(minIso);
++                when(physical.getUpper()).thenReturn(minIso*128);
++                when(normalized.getLower()).thenReturn(100);
++                when(normalized.getUpper()).thenReturn(12800);
++                when(chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)).thenReturn(physical);
++                var params=new ManualParamModel();
++                var dial=new IsoModel(context,chars,physical,params,label->{},null);
++                assertEquals(Integer.toString(minIso),dial.getKnobInfoList().get(1).text);
++                for (var item : dial.getKnobInfoList()) {
++                    if (item.tick==0) continue;
++                    dial.onSelectedKnobItemChanged(item);
++                    assertEquals(Integer.parseInt(item.text),params.getCurrentISOValue(),0);
++                }
++                var legacy=new IsoModel(context,chars,normalized,params,label->{},null);
++                assertEquals("100",legacy.getKnobInfoList().get(1).text);
++                assertEquals(minIso,legacy.getKnobInfoList().get(1).value,0);
++            }
++        }
++    }
++
++    @Test public void previewKeepsMeteringAtFixedIsoAndRestoresExplicitManualControls() throws Exception {
++        try (var f=new M10RCaptureMeterReference1ITest.Fixture(0)) {
++            CaptureController controller=mock(CaptureController.class);
++            controller.mPreviewRequestBuilder=mock(CaptureRequest.Builder.class);
++            when(controller.usesM10RLiveViewMetering()).thenReturn(true);
++            controller.mPreviewIso=125; controller.mPreviewExposureTime=8_000_000L;
++            var param=new ParamController(controller);
++            param.setISO(400,0);
++            param.setShutter(0,400);
++            verify(controller,times(2)).resetPreviewAEMode();
++            verify(controller.mPreviewRequestBuilder,times(2)).set(CaptureRequest.SENSOR_SENSITIVITY,null);
++            verify(controller.mPreviewRequestBuilder,never()).set(CaptureRequest.SENSOR_SENSITIVITY,400);
++            param.setShutter(16_000_000L,400);
++            param.setISO(400,16_000_000L);
++            verify(controller.mPreviewRequestBuilder,times(2)).set(CaptureRequest.SENSOR_SENSITIVITY,400);
++            verify(controller.mPreviewRequestBuilder,times(2)).set(CaptureRequest.SENSOR_EXPOSURE_TIME,16_000_000L);
++            when(controller.usesM10RLiveViewMetering()).thenReturn(false);
++            param.setISO(400,0);
++            verify(controller.mPreviewRequestBuilder).set(CaptureRequest.SENSOR_EXPOSURE_TIME,8_000_000L);
++        }
++    }
++}
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RStillModes3ATest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RStillModes3ATest.java
+@@ -43,13 +43,16 @@
+                 assertFalse(CameraMode.usesM10RStillPipeline(mode));
+         } finally {IsoExpoSelector.HDR=hdr;}
+     }
+-    @Test public void bothModesEnableM10rAutoPreviewAndRetainManualBypass() throws Exception {
++    @Test public void meteredShutterAcceptsEitherIsoSettingAndManualShutterBypasses() throws Exception {
+         try(var f=new M10RCaptureMeterReference1ITest.Fixture(0)) {
+             Settings s=PhotonCamera.getSettings();ParamController p=f.controller.getParamController();
+             for(CameraMode mode:CameraMode.values()) {
+                 s.selectedMode=mode;when(p.getCurrentISOValue()).thenReturn(0.0);when(p.getCurrentExposureValue()).thenReturn(0.0);
+                 assertEquals(mode==CameraMode.PHOTO||mode==CameraMode.MOTION,f.controller.isM10RLiveViewAuto1U());
+-                when(p.getCurrentISOValue()).thenReturn(100.0);assertFalse(f.controller.isM10RLiveViewAuto1U());
++                when(p.getCurrentISOValue()).thenReturn(100.0);
++                assertEquals(mode==CameraMode.PHOTO||mode==CameraMode.MOTION,f.controller.isM10RLiveViewAuto1U());
++                when(p.getCurrentExposureValue()).thenReturn(1000000.0);
++                assertFalse(f.controller.isM10RLiveViewAuto1U());
+                 when(p.getCurrentISOValue()).thenReturn(0.0);when(p.getCurrentExposureValue()).thenReturn(1000000.0);
+                 assertFalse(f.controller.isM10RLiveViewAuto1U());
+             }
+--- a/circularbarlib/src/main/java/com/particlesdevs/photoncamera/circularbarlib/api/ManualModeConsole.java
++++ b/circularbarlib/src/main/java/com/particlesdevs/photoncamera/circularbarlib/api/ManualModeConsole.java
+@@ -10,6 +10,9 @@
+ public interface ManualModeConsole {
+ 
+     void init(Activity activity, CameraCharacteristics cameraCharacteristics);
++    default void init(Activity activity, CameraCharacteristics cameraCharacteristics, boolean physicalIsoLabels) {
++        init(activity, cameraCharacteristics);
++    }
+ 
+     void onResume();
+ 
+--- a/circularbarlib/src/main/java/com/particlesdevs/photoncamera/circularbarlib/console/ManualModeConsoleImpl.java
++++ b/circularbarlib/src/main/java/com/particlesdevs/photoncamera/circularbarlib/console/ManualModeConsoleImpl.java
+@@ -93,9 +93,14 @@
+ 
+     @Override
+     public void init(Activity activity, CameraCharacteristics cameraCharacteristics) {
++        init(activity, cameraCharacteristics, false);
++    }
++
++    @Override
++    public void init(Activity activity, CameraCharacteristics cameraCharacteristics, boolean physicalIsoLabels) {
+         viewObserver = new ViewObserver(activity);
+         addObserver();
+-        addKnobs(activity, cameraCharacteristics);
++        addKnobs(activity, cameraCharacteristics, physicalIsoLabels);
+         setupOnClickListeners();
+         setAutoText();
+     }
+@@ -134,7 +139,7 @@
+         manualModeModel.deleteObservers();
+     }
+ 
+-    private void addKnobs(Context context, CameraCharacteristics cameraCharacteristics) {
++    private void addKnobs(Context context, CameraCharacteristics cameraCharacteristics, boolean physicalIsoLabels) {
+         CameraProperties cameraProperties = new CameraProperties(cameraCharacteristics);
+         double preservedWb = (this.preserveManualWb) ? manualParamModel.getCurrentWbValue() : ManualParamModel.WB_AUTO;
+         manualParamModel.reset();
+@@ -145,7 +150,9 @@
+                 manualModeModel::setEvText, v);
+         ((EvModel) evModel).setEvStep(
+                 (cameraCharacteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP).floatValue()));
+-        isoModel = new IsoModel(context, cameraCharacteristics, cameraProperties.isoRange, manualParamModel,
++        android.util.Range<Integer> sensorIso = cameraCharacteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
++        isoModel = new IsoModel(context, cameraCharacteristics,
++                physicalIsoLabels && sensorIso != null ? sensorIso : cameraProperties.isoRange, manualParamModel,
+                 manualModeModel::setIsoText, v);
+         expoTimeModel = new ShutterModel(context, cameraCharacteristics, cameraProperties.expRange, manualParamModel,
+                 manualModeModel::setExposureText, v);
+--- a/circularbarlib/src/main/java/com/particlesdevs/photoncamera/circularbarlib/control/models/IsoModel.java
++++ b/circularbarlib/src/main/java/com/particlesdevs/photoncamera/circularbarlib/control/models/IsoModel.java
+@@ -36,6 +36,9 @@
+         ArrayList<Integer> values = new ArrayList<>();
+         Object isolow = range.getLower();
+         Object isohigh = range.getUpper();
++        // A physical ISO range labels the same sensitivity that Camera2 will receive.
++        Range<Integer> sensorRange = cameraCharacteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
++        double displayScale = range.equals(sensorRange) ? 1.0 : IsoExpoSelector.getMPY(cameraCharacteristics);
+         int miniso = (int) isolow;
+         int maxiso = (int) isohigh;
+         Log.v("IsoModel", "Max iso:" + maxiso);
+@@ -43,10 +46,10 @@
+         for (double isoCnt = Math.log10(1) / Math.log10(2); isoCnt < Math.log10((double) maxiso / miniso) / Math.log10(2); isoCnt += 1.0 / 4.0) {
+             int val = (int) (Math.pow(2.0, isoCnt) * miniso);
+             candidates.add(String.valueOf(val));
+-            values.add((int) (val / IsoExpoSelector.getMPY(cameraCharacteristics)));
++            values.add((int) (val / displayScale));
+         }
+         candidates.add(String.valueOf(isohigh));
+-        values.add((int)((int)isohigh / IsoExpoSelector.getMPY(cameraCharacteristics)));
++        values.add((int)((int)isohigh / displayScale));
+         int indicatorCount = 0;
+         int tick = 0;
+         int preferredIntervalCount = 4;

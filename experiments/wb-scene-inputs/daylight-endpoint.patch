@@ -1,0 +1,139 @@
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
+index 091b5bb..d1e35eb 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
+@@ -12,6 +12,11 @@ final class M10RWbReferenceTrial {
+     private static final int[] ANCHORS = {8687,10331,10242,3437,4826,9848,9812,4962};
+     private static final double TARGET_WHITE = 15000.0;
+     private static final int STEPS = 128, MAX_ITERATIONS = 8;
++    // Keep the 128-step A/D65 grid. The diagnostic daylight extension ends at D75.
++    private static final double A_K = 2856, D65_K = 6504, D75_K = 7504;
++    private static final double RECIPROCAL_KELVIN_SPAN = 1 / A_K - 1 / D65_K;
++    private static final double D75_FRACTION = (1 / D75_K - 1 / D65_K) / RECIPROCAL_KELVIN_SPAN;
++    private static final int COOL_STEPS = (int) Math.ceil(-D75_FRACTION * STEPS);
+     private static final double[] IDENTITY = {1,0,0,0,1,0,0,0,1};
+ 
+     static JSONObject evaluate(JSONObject raw, M10RWbShadow3Y.Profile[] profiles,
+@@ -48,38 +53,41 @@ final class M10RWbReferenceTrial {
+             for (int i = 0; i < ANCHORS.length; i++) header.putShort(0x4c + i * 2, (short) ANCHORS[i]);
+             log.put("p36Estimate", p36).put("p34Fixed", header.getShort(0x34));
+ 
+-            Trial[] cache = new Trial[STEPS + 1];
++            Trial[] cache = new Trial[COOL_STEPS + STEPS + 1];
+             JSONArray paths = new JSONArray();
+             log.put("profilePaths", paths);
+-            int agreed = -1;
++            Integer agreed = null;
+             for (int start : new int[]{STEPS / 4, 3 * STEPS / 4}) {
+                 int index = start;
+                 JSONArray path = new JSONArray();
+                 paths.put(path);
+-                boolean[] seen = new boolean[STEPS + 1];
++                boolean[] seen = new boolean[cache.length];
+                 for (int pass = 0; ; pass++) {
+-                    if (seen[index]) return log.put("status", "PROFILE_CYCLE");
++                    int slot = index + COOL_STEPS;
++                    if (seen[slot]) return log.put("status", "PROFILE_CYCLE");
+                     if (pass == MAX_ITERATIONS) return log.put("status", "PROFILE_ITERATION_LIMIT");
+                     path.put(index);
+-                    seen[index] = true;
+-                    if (cache[index] == null) {
+-                        double f = (double) index / STEPS;
+-                        double[] transform = M10RWbShadow3Y.multiply(M10RWbSourceProfiles.blend(targetD65, targetA, f),
++                    seen[slot] = true;
++                    if (cache[slot] == null) {
++                        double f = temperatureFraction(index);
++                        double[] transform = M10RWbShadow3Y.multiply(M10RWbSourceProfiles.blend(targetD65, targetA, Math.max(0, f)),
+                                 M10RWbShadow3Y.inverse3(source.at(f)));
+-                        cache[index] = new Trial(means, transform, packet, color, config, table, brightComparison);
++                        cache[slot] = new Trial(means, transform, packet, color, config, table, brightComparison);
+                     }
+-                    int next = cache[index].next;
++                    int next = cache[slot].next;
+                     if (next == index) break;
+                     index = next;
+                 }
+-                if (agreed >= 0 && agreed != index) return log.put("status", "AMBIGUOUS_PROFILE");
++                if (agreed != null && agreed != index) return log.put("status", "AMBIGUOUS_PROFILE");
+                 agreed = index;
+             }
+-            Trial result = cache[agreed];
++            Trial result = cache[agreed + COOL_STEPS];
+             JSONObject neutral = M10RWbShadow3Y.inverseNeutral(result.transform, result.gains);
+             if (!neutral.has("phoneUnitGreenNeutral")) return log.put("status", "INVALID_SOURCE_NEUTRAL");
+-            log.put("sourceWarmWeight", source.warmWeight((double) agreed / STEPS))
+-                    .put("profileIndex128", agreed).put("targetKelvin", result.kelvin)
++            if (result.kelvin > D65_K)
++                log.put("targetMatrixEndpoint", "D65").put("temperatureIndex", agreed);
++            log.put("sourceWarmWeight", source.warmWeight(temperatureFraction(agreed)))
++                    .put("profileIndex128", Math.max(0, agreed)).put("targetKelvin", result.kelvin)
+                     .put("targetGainsRGB", new JSONArray(result.gains))
+                     .put("measuredClassWeight", result.measuredWeight)
+                     .put("totalFinalWeight", result.totalWeight)
+@@ -115,6 +123,17 @@ final class M10RWbReferenceTrial {
+         }
+     }
+ 
++    static double temperatureFraction(int index) {
++        return index < 0 ? -index * D75_FRACTION / COOL_STEPS : (double) index / STEPS;
++    }
++
++    static int temperatureIndex(double kelvin) {
++        if (!Double.isFinite(kelvin) || kelvin < A_K || kelvin > D75_K)
++            throw new IllegalArgumentException("OUTSIDE_PROFILE_INTERVAL");
++        double fraction = (1 / kelvin - 1 / D65_K) / RECIPROCAL_KELVIN_SPAN;
++        return (int) Math.round(kelvin > D65_K ? -COOL_STEPS * fraction / D75_FRACTION : STEPS * fraction);
++    }
++
+     private static final class Trial {
+         final int[] gains;
+         final int measuredWeight, totalWeight;
+@@ -150,8 +169,7 @@ final class M10RWbReferenceTrial {
+             if (!target.applied || !Double.isFinite(target.kelvin))
+                 throw new IllegalArgumentException("TARGET_WHITE_UNRESOLVED");
+             kelvin = target.kelvin;
+-            if (kelvin < 2856 || kelvin > 6504) throw new IllegalArgumentException("OUTSIDE_PROFILE_INTERVAL");
+-            next = (int) Math.round(STEPS * (1 / kelvin - 1 / 6504.0) / (1 / 2856.0 - 1 / 6504.0));
++            next = temperatureIndex(kelvin);
+         }
+     }
+ 
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbDaylightEndpointTrialTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbDaylightEndpointTrialTest.java
+new file mode 100644
+index 0000000..df8d760
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbDaylightEndpointTrialTest.java
+@@ -0,0 +1,33 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public class M10RWbDaylightEndpointTrialTest {
++    @Test public void preservesExistingGridAndSeparatesCoolerDaylightFromTargetMatrix() {
++        assertEquals(128, M10RWbReferenceTrial.temperatureIndex(2856));
++        assertEquals(0, M10RWbReferenceTrial.temperatureIndex(6504));
++        double[] identity = {1,0,0,0,1,0,0,0,1};
++        var d65 = new M10RWbShadow3Y.Profile(1, 21, identity, identity);
++        var d75 = new M10RWbShadow3Y.Profile(2, 22, identity, identity);
++        var source = new M10RWbSourceProfiles(d65, 6504, d75, 7504);
++        int sky = M10RWbReferenceTrial.temperatureIndex(6967.51);
++        assertTrue(sky < 0);
++        double f = M10RWbReferenceTrial.temperatureFraction(sky);
++        assertTrue(source.warmWeight(f) > 0 && source.warmWeight(f) < 1);
++        int coolEnd = M10RWbReferenceTrial.temperatureIndex(7504);
++        assertEquals(0, source.warmWeight(M10RWbReferenceTrial.temperatureFraction(coolEnd)), 1e-12);
++        for (int index = coolEnd; index <= 128; index++) {
++            double weight = M10RWbReferenceTrial.temperatureFraction(index);
++            double kelvin = 1 / (1 / 6504.0 + weight * (1 / 2856.0 - 1 / 6504.0));
++            assertEquals(index, M10RWbReferenceTrial.temperatureIndex(Math.min(7504,Math.max(2856,kelvin))));
++        }
++    }
++
++    @Test public void keepsUnexaminedExtremesOutsideTheDiagnostic() {
++        for (double k : new double[]{2855.9, 7504.1, Double.NaN, Double.POSITIVE_INFINITY}) {
++            try { M10RWbReferenceTrial.temperatureIndex(k); fail("Out-of-range white accepted"); }
++            catch (IllegalArgumentException e) { assertEquals("OUTSIDE_PROFILE_INTERVAL",e.getMessage()); }
++        }
++    }
++}

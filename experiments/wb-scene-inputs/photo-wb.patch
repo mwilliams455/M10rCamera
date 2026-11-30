@@ -1,0 +1,809 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 60decce..b2c0c9a 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,9 @@ android {
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29007
++        versionCode 29008
++        buildConfigField 'boolean', 'M10R_PEER_PHOTO_WB',
++                providers.gradleProperty('m10rPeerPhotoWb').getOrElse('false')
+         // Same-frame selector diagnostics only; source Auto/manual authority is unchanged.
+         buildConfigField 'boolean', 'M10R_WBSELECTOR3Y',
+                 providers.gradleProperty('m10rWbSelector3Y').getOrElse('true')
+@@ -72,7 +74,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.48-m10r-contrast4b-test'
++        versionName '1.49-m10r-photo-wb-test'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+@@ -99,6 +101,10 @@ android {
+     // Preserves parent native libraries; verification/build_native.py builds the
+     // isolated COLOURCACHE3H library for both supported ABIs with private static C++.
+ 
++    packaging {
++        jniLibs.keepDebugSymbols += ['**/libm10rfirmwareshadow.so']
++    }
++
+     compileOptions {
+         sourceCompatibility = JavaVersion.VERSION_17
+         targetCompatibility = JavaVersion.VERSION_17
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java
+index 2b7b2df..b7b2e80 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java
+@@ -22,7 +22,7 @@ public final class M10RAmaze1A implements AutoCloseable {
+ 
+     static M10RAmaze1A open(short[] raw,int width,int height,int cfa,
+             double scale,CaptureResult result,M10RSourceWhite3N sourceWhite,JSONObject d) throws Exception {
+-        if(sourceWhite!=null && sourceWhite.isManual()) {
++        if(sourceWhite!=null && (sourceWhite.isManual() || sourceWhite.isPeer())) {
+             float[] selected=sourceWhite.copySourceNeutral();
+             double selectedR=(double)selected[0]/selected[1],selectedB=(double)selected[2]/selected[1];
+             double[] conditioned=sourceWhite.copyManualAmazeNeutral();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index a3dc882..c9d6b25 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -128,7 +128,12 @@ public final class M10RNativeRenderer {
+     public static final class Result {
+         public final Bitmap bitmap;
+         public final JSONObject diagnostics;
+-        Result(Bitmap bitmap, JSONObject diagnostics) {
++        public final M10RPhotoDngProfile dngProfile;
++
++        Result(Bitmap bitmap, JSONObject diagnostics) { this(bitmap, diagnostics, null); }
++
++        Result(Bitmap bitmap, JSONObject diagnostics, M10RPhotoDngProfile dngProfile) {
++            this.dngProfile = dngProfile;
+             this.bitmap = bitmap;
+             this.diagnostics = diagnostics;
+         }
+@@ -136,12 +141,14 @@ public final class M10RNativeRenderer {
+ 
+     private static final class SourceModel {
+         private final M10RSourceWhite3N sourceWhite;
++        private final M10RPhotoDngProfile dngProfile;
+         private final float[] sensorToXyzD50;
+         private final double[] sceneXy;
+         private final double sceneKelvin;
+         private final double interpolationFactor;
+         SourceModel(M10RSourceWhite3N sourceWhite, float[] sensorToXyzD50, double[] sceneXy,
+-                    double sceneKelvin, double interpolationFactor) {
++                    double sceneKelvin, double interpolationFactor, M10RPhotoDngProfile dngProfile) {
++            this.dngProfile = dngProfile;
+             this.sourceWhite = sourceWhite;
+             this.sensorToXyzD50 = sensorToXyzD50.clone();
+             this.sceneXy = sceneXy.clone();
+@@ -263,7 +270,20 @@ public final class M10RNativeRenderer {
+         final M10RMeterArea1A.Bound meterAreaBound = M10RMeterArea1A.bind();
+         timing3E.next("sourceColourPreparation");
+ // METERAREA1A_INSERT_END
+-        PreparedColour colour = prepareColourForFrame(characteristics, captureResult, captureRequest, d);
++        timing3E.next("photographicRawResponseDiagnostic");
++        // Actual photograph, including manual captures that bypass the automatic RAW probe.
++        try { M10RRawResponse2S.append(d,frame,characteristics,captureResult,captureRequest); }
++        catch(RuntimeException|LinkageError|OutOfMemoryError ignored) { /* diagnostic only */ }
++        if (BuildConfig.M10R_WBSELECTOR3Y) {
++            timing3E.next("sourceWhiteSelectorShadow3Y");
++            try { M10RWbShadow3Y.append(d, frame, characteristics, captureResult, captureRequest,
++                    M10_CM_A, M10_CM_D65, RENDERED_COLOR, BuildConfig.M10R_PEER_PHOTO_WB); }
++            catch (RuntimeException | LinkageError | OutOfMemoryError ignored) { /* diagnostic only */ }
++        }
++        timing3E.next("photographicSourceColour");
++        PreparedColour colour = preparePhotoColour(BuildConfig.M10R_PEER_PHOTO_WB, characteristics, captureResult, captureRequest, d);
++        JSONObject selector = d.optJSONObject("m10rWbSelector3Y");
++        if (selector != null) selector.put("captureWhiteBalanceAuthority", colour.sourceWhite().authority().name());
+         SourceModel source = colour.source;
+         double[] targetAsn = colour.copyTargetAsn();
+         int[] ca9 = colour.copyCa9();
+@@ -325,18 +345,6 @@ public final class M10RNativeRenderer {
+ 
+         double[] black = resolveBlack(characteristics, captureResult);
+         int white = resolveWhite(characteristics, captureResult);
+-        timing3E.next("photographicRawResponseDiagnostic");
+-        // Actual photograph, including manual captures that bypass the automatic RAW probe.
+-        try { M10RRawResponse2S.append(d,frame,characteristics,captureResult,captureRequest); }
+-        catch(RuntimeException|LinkageError|OutOfMemoryError ignored) { /* diagnostic only */ }
+-        if (BuildConfig.M10R_WBSELECTOR3Y) {
+-            timing3E.next("sourceWhiteSelectorShadow3Y");
+-            // Exact selector arithmetic on explicitly uncalibrated input variants.
+-            // This immutable same-frame diagnostic has no photographic WB authority.
+-            try { M10RWbShadow3Y.append(d, frame, characteristics, captureResult, captureRequest,
+-                    M10_CM_A, M10_CM_D65, RENDERED_COLOR); }
+-            catch (RuntimeException | LinkageError | OutOfMemoryError ignored) { /* diagnostic only */ }
+-        }
+         timing3E.next("rawNormalizationWithInlineMeterStats");
+         LensShadingMap map = captureResult.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP);
+         BayerFrame normalized = normalizeBayer(
+@@ -1081,7 +1089,7 @@ public final class M10RNativeRenderer {
+                     .put("excludes", "JPEG_DNG_save_sidecar_IO_and_finally_cleanup"));
+             d.put("renderElapsedMs", (System.nanoTime() - startNs) / 1_000_000.0);
+             d.put("rendererTimingPublicationMs", d.getDouble("renderElapsedMs") - renderTiming3E.elapsedNs / 1_000_000.0);
+-            return new Result(bitmap, d);
++            return new Result(bitmap, d, source.dngProfile);
+         } catch (Throwable t) {
+             if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
+             if (t instanceof Exception) throw (Exception)t;
+@@ -1607,6 +1615,10 @@ public final class M10RNativeRenderer {
+         int ref2 = ref2Obj != null ? (ref2Obj & 0xff) : ref1;
+         float[] cal1 = transform(c.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1));
+         float[] cal2 = transform(c.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM2));
++        if (sourceWhite != null && sourceWhite.isPeer()) {
++            cal1 = sourceWhite.adaptCalibration(cal1);
++            cal2 = sourceWhite.adaptCalibration(cal2);
++        }
+         float[] cm1 = transform(c.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1));
+         float[] cm2 = transform(c.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2));
+         float[] fm1 = transform(c.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1));
+@@ -1661,14 +1673,12 @@ public final class M10RNativeRenderer {
+         d.put("sourceForwardMatrixNormalizationApplied", true);
+         d.put("sourceSensorNeutral", json(neutral));
+         d.put("sourceSensorToXYZD50", jsonMatrix(sensorToXyzD50));
+-        // State the existing authority accurately; this does not introduce an
+-        // unverified scene-statistics selector or apply the diagnostic proposal.
+         d.put("whiteBalanceAuthority3L", new JSONObject()
+                 .put("sourceNeutral", sourceWhite.sourceAuthority())
+                 .put("sceneWhiteConversion", "existing_SOURCECAL3C_D50_and_M10R_target_mapping")
+-                .put("leicaAutomaticSceneNeutralSelectorImplemented", false)
++                .put("leicaAutomaticSceneNeutralSelectorImplemented", sourceWhite.isPeer())
+                 .put("diagnosticWhiteCandidateControlsPixels", false)
+-                .put("newWhiteBalanceAdjustmentApplied", sourceWhite.isManual()));
++                .put("newWhiteBalanceAdjustmentApplied", sourceWhite.isManual() || sourceWhite.isPeer()));
+         JSONObject whiteSnapshot = new JSONObject()
+                 .put("revision", sourceWhite.revision())
+                 .put("authority", sourceWhite.authority().name())
+@@ -1677,9 +1687,9 @@ public final class M10RNativeRenderer {
+                 .put("frameNumber", sourceWhite.frameNumber())
+                 .put("sourceNeutralRepresentation", sourceWhite.isManual()
+                         ? "Photon_Parameters_green_normalized_inverse_request_gains"
+-                        : "original_Camera2_Rational_float_values")
++                        : sourceWhite.isPeer() ? "physical_RAW_unit_green" : "original_Camera2_Rational_float_values")
+                 .put("sourceNeutralRenormalized", sourceWhite.isManual())
+-                .put("sceneWhiteReselected", sourceWhite.isManual());
++                .put("sceneWhiteReselected", sourceWhite.isManual() || sourceWhite.isPeer());
+         if (sourceWhite.isManual()) whiteSnapshot
+                 .put("requestedGainsRGGB", json(sourceWhite.copyRequestedGains()))
+                 .put("selectedSourceNeutral", json(neutral))
+@@ -1687,7 +1697,48 @@ public final class M10RNativeRenderer {
+                 .put("calibratedKelvinClaimed", false)
+                 .put("leicaAutomaticSelectorClaimed", false);
+         d.put("whiteBalanceSnapshot3N", whiteSnapshot);
+-        return new SourceModel(sourceWhite, sensorToXyzD50, xy, kelvin, factor);
++        M10RPhotoDngProfile dng = sourceWhite.isPeer() ? new M10RPhotoDngProfile(
++                sourceWhite, ref1, ref2, cal1, cal2, cm1, cm2, fm1, fm2) : null;
++        return new SourceModel(sourceWhite, sensorToXyzD50, xy, kelvin, factor, dng);
++    }
++
++    static PreparedColour preparePhotoColour(boolean enabled, CameraCharacteristics characteristics,
++            CaptureResult result, CaptureRequest request, JSONObject diagnostics) throws Exception {
++        JSONObject decision = new JSONObject();
++        diagnostics.put("m10rPhotoWhiteBalance", decision);
++        JSONObject selector = diagnostics.optJSONObject("m10rWbSelector3Y");
++        JSONObject raw = diagnostics.optJSONObject("photographicRawResponse2S");
++        String fallback = "PHOTO_WB_DISABLED";
++        if (enabled) {
++            try {
++                Long timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP);
++                Integer requested = request == null ? null : request.get(CaptureRequest.CONTROL_AWB_MODE);
++                Integer delivered = result.get(CaptureResult.CONTROL_AWB_MODE);
++                M10RSourceWhite3N white = M10RPhotoWhiteBalance.select(selector, raw, requested,
++                        delivered, timestamp, result.getFrameNumber());
++                JSONObject trial = selector.getJSONObject("peerCalibrationTrial");
++                JSONObject candidateDiagnostics = new JSONObject();
++                PreparedColour candidate = prepareColour(characteristics, white, candidateDiagnostics);
++                M10RPhotoWhiteBalance.verifyGains(trial.getJSONArray("targetGainsRGB"), candidate.ca9);
++                decision.put("status", "APPLIED").put("profileId", trial.getString("profileId"))
++                        .put("sourceScaleRGB", trial.getJSONArray("sourceScaleRGB"))
++                        .put("targetKelvin", trial.getDouble("targetKelvin"))
++                        .put("targetGainsRGB", trial.getJSONArray("targetGainsRGB"))
++                        .put("renderedGainsRGB", json(candidate.ca9))
++                        .put("physicalAsShotNeutral", json(white.copySourceNeutral()));
++                for (java.util.Iterator<String> keys = candidateDiagnostics.keys(); keys.hasNext();) {
++                    String key = keys.next();
++                    diagnostics.put(key, candidateDiagnostics.get(key));
++                }
++                return candidate;
++            } catch (Exception | LinkageError unavailable) {
++                fallback = unavailable.getMessage();
++            }
++        }
++        PreparedColour existing = prepareColourForFrame(characteristics, result, request, diagnostics);
++        decision.put("status", "BASELINE").put("reason", fallback == null ? "UNAVAILABLE" : fallback)
++                .put("authority", existing.sourceWhite().authority().name());
++        return existing;
+     }
+ 
+     /** Bind source white to this frame's submitted request before any colour work. */
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhotoDngProfile.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhotoDngProfile.java
+new file mode 100644
+index 0000000..15fa6f6
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhotoDngProfile.java
+@@ -0,0 +1,40 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import com.particlesdevs.photoncamera.processing.render.Parameters;
++
++/** Physical-camera profile frozen during JPEG preparation for its sibling DNG. */
++public final class M10RPhotoDngProfile {
++    private final M10RSourceWhite3N white;
++    private final int illuminant1, illuminant2;
++    private final float[] cal1, cal2, color1, color2, forward1, forward2;
++
++    M10RPhotoDngProfile(M10RSourceWhite3N white, int illuminant1, int illuminant2,
++            float[] cal1, float[] cal2, float[] color1, float[] color2, float[] forward1, float[] forward2) {
++        this.white = white;
++        this.illuminant1 = illuminant1;
++        this.illuminant2 = illuminant2;
++        this.cal1 = cal1.clone();
++        this.cal2 = cal2.clone();
++        this.color1 = color1.clone();
++        this.color2 = color2.clone();
++        this.forward1 = forward1.clone();
++        this.forward2 = forward2.clone();
++    }
++
++    public boolean matches(long imageTimestamp, Long resultTimestamp, long frameNumber) {
++        return resultTimestamp != null && resultTimestamp == imageTimestamp
++                && white.sensorTimestampNs() == imageTimestamp && white.frameNumber() == frameNumber;
++    }
++
++    public void apply(Parameters destination) {
++        destination.whitePoint = white.copySourceNeutral();
++        destination.calibrationIlluminant1 = illuminant1;
++        destination.calibrationIlluminant2 = illuminant2;
++        destination.calibrationTransform1 = cal1.clone();
++        destination.calibrationTransform2 = cal2.clone();
++        destination.ColorMatrix1 = color1.clone();
++        destination.ColorMatrix2 = color2.clone();
++        destination.ForwardTransform1 = forward1.clone();
++        destination.ForwardTransform2 = forward2.clone();
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalance.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalance.java
+new file mode 100644
+index 0000000..fecb161
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalance.java
+@@ -0,0 +1,41 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.hardware.camera2.CaptureRequest;
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/** Admit only a measured and converged profile for the frame being photographed. */
++final class M10RPhotoWhiteBalance {
++    static M10RSourceWhite3N select(JSONObject selector, JSONObject raw, Integer requested,
++            Integer delivered, Long timestamp, long frameNumber) throws JSONException {
++        if (requested == null || delivered == null || requested != CaptureRequest.CONTROL_AWB_MODE_AUTO
++                || delivered != CaptureRequest.CONTROL_AWB_MODE_AUTO)
++            throw new IllegalArgumentException("AUTO_WB_NOT_ACTIVE");
++        if (selector == null || !selector.optBoolean("actualPhotographicFrameBound") || raw == null
++                || timestamp == null || timestamp <= 0 || raw.optLong("imageTimestampNs", -1) != timestamp
++                || raw.optLong("resultTimestampNs", -1) != timestamp || raw.optLong("frameNumber", -1) != frameNumber)
++            throw new IllegalArgumentException("RAW_FRAME_UNBOUND");
++        JSONObject trial = selector.optJSONObject("peerCalibrationTrial");
++        if (trial == null) throw new IllegalArgumentException("NO_USABLE_STREAM_PROFILE");
++        if (!"DIAGNOSTIC_CANDIDATE".equals(trial.optString("status")))
++            throw new IllegalArgumentException(trial.optString("status", "PROFILE_UNAVAILABLE"));
++        if (trial.optInt("measuredClassWeight", 0) <= 0)
++            throw new IllegalArgumentException("NO_MEASURED_CLASS_WEIGHT");
++        double[] neutral = M10RWbShadow3Y.doubles(trial.getJSONArray("phoneUnitGreenNeutral"), 3);
++        double[] scale = M10RWbShadow3Y.doubles(trial.getJSONArray("sourceScaleRGB"), 3);
++        return M10RSourceWhite3N.fromMeasuredRaw(
++                new float[]{(float) neutral[0], (float) neutral[1], (float) neutral[2]},
++                scale, timestamp, frameNumber);
++    }
++
++    static void verifyGains(JSONArray selected, int[] reconstructed) throws JSONException {
++        if (selected.length() != 3 || reconstructed.length != 3)
++            throw new IllegalArgumentException("GAIN_COUNT");
++        for (int i = 0; i < 3; i++) {
++            // Allow a single integer code of rounding through the float source-camera matrices.
++            if (Math.abs((long) selected.getInt(i) - reconstructed[i]) > 1)
++                throw new IllegalArgumentException("TARGET_GAIN_ROUNDTRIP");
++        }
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RSourceWhite3N.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RSourceWhite3N.java
+index 555be8e..56286d6 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RSourceWhite3N.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RSourceWhite3N.java
+@@ -16,12 +16,13 @@ public final class M10RSourceWhite3N {
+     static final String SOURCE_AUTHORITY = "capture_result_SENSOR_NEUTRAL_COLOR_POINT";
+     static final String MANUAL_SOURCE_AUTHORITY = "capture_request_COLOR_CORRECTION_GAINS";
+ 
+-    enum Authority { VENDOR_CAPTURE_RESULT, MANUAL_CAPTURE_REQUEST_GAINS }
++    enum Authority { VENDOR_CAPTURE_RESULT, MANUAL_CAPTURE_REQUEST_GAINS, RAW_STREAM_PROFILE }
+ 
+     private final float[] sourceNeutral;
+     private final Long sensorTimestampNs;
+     private final long frameNumber;
+     private final float[] requestedGains;
++    private final double[] calibrationScale;
+ 
+     private M10RSourceWhite3N(float[] sourceNeutral, Long sensorTimestampNs, long frameNumber) {
+         this(sourceNeutral, sensorTimestampNs, frameNumber, null);
+@@ -29,12 +30,38 @@ public final class M10RSourceWhite3N {
+ 
+     private M10RSourceWhite3N(float[] sourceNeutral, Long sensorTimestampNs, long frameNumber,
+             float[] requestedGains) {
++        this(sourceNeutral, sensorTimestampNs, frameNumber, requestedGains, null);
++    }
++
++    private M10RSourceWhite3N(float[] sourceNeutral, Long sensorTimestampNs, long frameNumber,
++            float[] requestedGains, double[] calibrationScale) {
++        this.calibrationScale = calibrationScale == null ? null : calibrationScale.clone();
+         this.sourceNeutral = sourceNeutral.clone();
+         this.sensorTimestampNs = sensorTimestampNs;
+         this.frameNumber = frameNumber;
+         this.requestedGains = requestedGains == null ? null : requestedGains.clone();
+     }
+ 
++    static M10RSourceWhite3N fromMeasuredRaw(float[] neutral, double[] scale, long timestamp, long frame) {
++        if (timestamp <= 0 || frame < 0 || neutral.length != 3 || scale.length != 3
++                || neutral[1] != 1 || scale[1] != 1)
++            throw new IllegalArgumentException("invalid RAW white");
++        for (int i = 0; i < 3; i++) {
++            if (!(neutral[i] > 0) || !Float.isFinite(neutral[i])
++                    || !(scale[i] > 0) || !Double.isFinite(scale[i]))
++                throw new IllegalArgumentException("invalid RAW white");
++        }
++        return new M10RSourceWhite3N(neutral, timestamp, frame, null, scale);
++    }
++
++    float[] adaptCalibration(float[] matrix) {
++        if (!isPeer() || matrix == null) return matrix;
++        float[] scaled = matrix.clone();
++        for (int i = 0; i < scaled.length; i++)
++            scaled[i] = (float) (scaled[i] / calibrationScale[i / 3]);
++        return scaled;
++    }
++
+     /** Missing neutral retains the existing source-calibration admission path. */
+     static M10RSourceWhite3N fromCaptureResult(CaptureResult result) {
+         Rational[] neutral = result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
+@@ -115,7 +142,7 @@ public final class M10RSourceWhite3N {
+      * Auto deliberately uses its original Rational.doubleValue()/green path.
+      */
+     double[] copyManualAmazeNeutral() {
+-        if (!isManual()) throw new IllegalStateException("manual_WB_conditioning_requires_manual_selection");
++        if (!isManual() && !isPeer()) throw new IllegalStateException("selected_WB_conditioning_requires_app_white");
+         return new double[] {
+                 Math.max(1.0 / 16.0, Math.min(16.0, (double) sourceNeutral[0] / sourceNeutral[1])),
+                 Math.max(1.0 / 16.0, Math.min(16.0, (double) sourceNeutral[2] / sourceNeutral[1]))
+@@ -123,9 +150,10 @@ public final class M10RSourceWhite3N {
+     }
+ 
+     boolean isManual() { return requestedGains != null; }
+-    Authority authority() { return isManual() ? Authority.MANUAL_CAPTURE_REQUEST_GAINS : Authority.VENDOR_CAPTURE_RESULT; }
+-    String revision() { return isManual() ? MANUAL_REVISION : REVISION; }
+-    String sourceAuthority() { return isManual() ? MANUAL_SOURCE_AUTHORITY : SOURCE_AUTHORITY; }
++    boolean isPeer() { return calibrationScale != null; }
++    Authority authority() { if (isPeer()) return Authority.RAW_STREAM_PROFILE; return isManual() ? Authority.MANUAL_CAPTURE_REQUEST_GAINS : Authority.VENDOR_CAPTURE_RESULT; }
++    String revision() { if (isPeer()) return "M10R_RAW_PHOTO_WB1"; return isManual() ? MANUAL_REVISION : REVISION; }
++    String sourceAuthority() { if (isPeer()) return "same_frame_RAW_stream_calibration"; return isManual() ? MANUAL_SOURCE_AUTHORITY : SOURCE_AUTHORITY; }
+     float[] copyRequestedGains() { return requestedGains == null ? null : requestedGains.clone(); }
+     float[] copySourceNeutral() { return sourceNeutral.clone(); }
+     Long sensorTimestampNs() { return sensorTimestampNs; }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
+index f9c7476..469b61b 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
+@@ -77,6 +77,12 @@ public final class M10RWbShadow3Y {
+     static void append(JSONObject destination, ImageFrame frame, CameraCharacteristics characteristics,
+             CaptureResult result, CaptureRequest request, double[] targetA, double[] targetD65,
+             M10RRenderedColor1A targetColor) {
++        append(destination, frame, characteristics, result, request, targetA, targetD65, targetColor, false);
++    }
++
++    static void append(JSONObject destination, ImageFrame frame, CameraCharacteristics characteristics,
++            CaptureResult result, CaptureRequest request, double[] targetA, double[] targetD65,
++            M10RRenderedColor1A targetColor, boolean photoMode) {
+         final long start = System.nanoTime();
+         JSONObject output = null;
+         try {
+@@ -108,8 +114,10 @@ public final class M10RWbShadow3Y {
+             Assets assets = assets();
+             M10RWbExposureTrial exposureTrial = exposureFromBinding(
+                     destination.optJSONObject("rawBinding4A"), frame.timestamp, result.getFrameNumber());
+-            output = evaluate(raw, profiles, assets.configuration, assets.table, targetA, targetD65, exposureTrial);
+-            if (targetColor != null) {
++            // The test APK needs only the bound stream profile on the shutter path.
++            output = photoMode ? base().put("status", "PHOTO_PROFILE_EVALUATION")
++                    : evaluate(raw, profiles, assets.configuration, assets.table, targetA, targetD65, exposureTrial);
++            if (!photoMode && targetColor != null) {
+                 try {
+                     JSONObject trial = M10RWbReferenceTrial.evaluate(raw, profiles, targetA, targetD65,
+                             exposureTrial, targetColor, assets.configuration, assets.table);
+@@ -118,7 +126,10 @@ public final class M10RWbShadow3Y {
+                     output.put("targetCalibrationTrial", new JSONObject().put("status", "DIAGNOSTIC_UNAVAILABLE"));
+                 }
+             }
+-            if (targetColor != null) {
++            boolean auto = request != null
++                    && Integer.valueOf(CaptureRequest.CONTROL_AWB_MODE_AUTO).equals(request.get(CaptureRequest.CONTROL_AWB_MODE))
++                    && Integer.valueOf(CaptureRequest.CONTROL_AWB_MODE_AUTO).equals(result.get(CaptureResult.CONTROL_AWB_MODE));
++            if (targetColor != null && (!photoMode || auto)) {
+                 M10RWbPeerProfile.append(output, raw, destination.optJSONObject("rawBinding4A"),
+                         profiles, exposureTrial, targetA, targetD65, targetColor, assets.configuration, assets.table);
+             }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
+index f5f4cee..1d92e34 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
+@@ -113,7 +113,8 @@ public class DefaultSaver extends SaverImplementation {
+                 M10RNativeRenderer.persistBreadcrumb(capture1Dng, "before_dng_save");
+                 saveTiming3E.next("dngEncodeAndWrite");
+                 dngSaved = ImageSaver.Util.saveSingleRawM10RPhysicalCfa(
+-                        capture1Dng, capture1Frame, characteristics, captureResult, captureRequest, cameraRotation);
++                        capture1Dng, capture1Frame, characteristics, captureResult, captureRequest, cameraRotation,
++                        capture1b == null ? null : capture1b.dngProfile);
+                 saveTiming3E.next("postDngBookkeeping");
+                 M10RNativeRenderer.persistBreadcrumb(capture1Dng, dngSaved ? "after_dng_saved" : "after_dng_failed");
+                 processingEventsListener.notifyImageSavedStatus(dngSaved, capture1Dng);
+@@ -124,15 +125,20 @@ public class DefaultSaver extends SaverImplementation {
+                                 "physical_camera2_characteristics");
+                         float[] manualDngNeutral = com.particlesdevs.photoncamera.m10r.M10RSourceWhite3N
+                                 .manualNeutral(captureRequest);
++                        boolean peerProfile = capture1b.dngProfile != null && manualDngNeutral == null
++                                && capture1b.dngProfile.matches(capture1Frame.timestamp,
++                                    captureResult.get(CaptureResult.SENSOR_TIMESTAMP), captureResult.getFrameNumber());
+                         capture1b.diagnostics.put("dngWhiteBalance3O", new org.json.JSONObject()
+                                 .put("revision", "M10R_DNG_REQUEST_WHITE3O")
+                                 .put("saved", dngSaved)
+-                                .put("authority", manualDngNeutral == null
++                                .put("authority", peerProfile ? "same_frame_RAW_stream_calibration" : manualDngNeutral == null
+                                         ? "capture_result_SENSOR_NEUTRAL_COLOR_POINT"
+                                         : "capture_request_COLOR_CORRECTION_GAINS")
+                                 .put("manualAsShotNeutral", manualDngNeutral == null
+                                         ? org.json.JSONObject.NULL : new org.json.JSONArray(manualDngNeutral))
+-                                .put("phoneRawAndCalibrationRetained", true)
++                                .put("phoneRawAndCalibrationRetained", !peerProfile)
++                                .put("rawSamplesRetained", true)
++                                .put("peerSourceProfileWritten", peerProfile && dngSaved)
+                                 .put("syntheticM10rNeutralWrittenToPhoneRaw", false));
+                         capture1b.diagnostics.put("savePathTiming3E", saveTiming3E.finish().json("RAW_acquired_save_branch_through_before_sidecar")
+                                 .put("rendererTiming3EIsNestedInRenderCall", true)
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java
+index 1ca0fe6..127d85d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java
+@@ -15,6 +15,7 @@ import androidx.exifinterface.media.ExifInterface;
+ import com.particlesdevs.photoncamera.api.ParseExif;
+ import com.particlesdevs.photoncamera.control.GyroBurst;
+ import com.particlesdevs.photoncamera.m10r.M10RSourceWhite3N;
++import com.particlesdevs.photoncamera.m10r.M10RPhotoDngProfile;
+ import com.particlesdevs.photoncamera.processing.render.Parameters;
+ 
+ import java.io.IOException;
+@@ -270,7 +271,7 @@ public class ImageSaver {
+                                             CaptureResult captureResult,
+                                             int cameraRotation) {
+             return saveSingleRawInternal(dngFilePath, image, characteristics, captureResult,
+-                    null, cameraRotation, false);
++                    null, cameraRotation, false, null);
+         }
+ 
+         /**
+@@ -294,8 +295,15 @@ public class ImageSaver {
+                                                            CaptureResult captureResult,
+                                                            CaptureRequest captureRequest,
+                                                            int cameraRotation) {
++            return saveSingleRawM10RPhysicalCfa(dngFilePath, image, characteristics, captureResult,
++                    captureRequest, cameraRotation, null);
++        }
++
++        public static boolean saveSingleRawM10RPhysicalCfa(Path dngFilePath, ImageFrame image,
++                CameraCharacteristics characteristics, CaptureResult captureResult,
++                CaptureRequest captureRequest, int cameraRotation, M10RPhotoDngProfile profile) {
+             return saveSingleRawInternal(dngFilePath, image, characteristics, captureResult,
+-                    captureRequest, cameraRotation, true);
++                    captureRequest, cameraRotation, true, profile);
+         }
+ 
+         private static boolean saveSingleRawInternal(Path dngFilePath,
+@@ -304,7 +312,7 @@ public class ImageSaver {
+                                                      CaptureResult captureResult,
+                                                      CaptureRequest captureRequest,
+                                                      int cameraRotation,
+-                                                     boolean physicalCfaAuthority) {
++                                                     boolean physicalCfaAuthority, M10RPhotoDngProfile profile) {
+             if (physicalCfaAuthority) {
+                 try { image.requireM10rRaw16(); }
+                 catch (IllegalArgumentException invalidRaw) {
+@@ -336,6 +344,9 @@ public class ImageSaver {
+             parameters.FillDynamicParameters(captureResult,
+                     manualNeutral == null ? null : captureRequest, iso);
+             if (manualNeutral != null) parameters.whitePoint = manualNeutral;
++            else if (profile != null && profile.matches(image.timestamp,
++                    captureResult.get(CaptureResult.SENSOR_TIMESTAMP), captureResult.getFrameNumber()))
++                profile.apply(parameters);
+             parameters.cameraRotation = cameraRotation;
+             Log.d(TAG, "Camera rotation: " + parameters.cameraRotation);
+             Log.d(TAG, "activearr:" + characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE));
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalanceTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalanceTest.java
+new file mode 100644
+index 0000000..e21955e
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalanceTest.java
+@@ -0,0 +1,100 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.hardware.camera2.*;
++import android.hardware.camera2.params.ColorSpaceTransform;
++import android.util.Rational;
++import com.particlesdevs.photoncamera.processing.render.Parameters;
++import org.json.*;
++import org.junit.*;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++import java.nio.charset.StandardCharsets;
++
++/** Recorded camera matrices and the two independently replayed November RAW solutions. */
++public class M10RPhotoWhiteBalanceTest {
++    @BeforeClass public static void setup() throws Exception { M10RSourceCalibration3CTest.keys(); }
++    @AfterClass public static void restore() throws Exception { M10RSourceCalibration3CTest.restore(); }
++
++    private static JSONObject fixture() throws Exception {
++        try (var in = M10RPhotoWhiteBalanceTest.class.getResourceAsStream("/photowb/two-captures.json")) {
++            return new JSONObject(new String(in.readAllBytes(), StandardCharsets.UTF_8));
++        }
++    }
++
++    private static void matrix(CameraCharacteristics c, CameraCharacteristics.Key<ColorSpaceTransform> key,
++            JSONObject camera, String name) throws Exception {
++        ColorSpaceTransform matrix = M10RSourceCalibration3CTest.matrix(camera.getJSONArray(name));
++        when(c.get(key)).thenReturn(matrix);
++    }
++
++    @Test public void recordedWhitesReachRendererAndPairedDng() throws Exception {
++        JSONObject fixture = fixture(), camera = fixture.getJSONObject("camera");
++        CameraCharacteristics c = mock(CameraCharacteristics.class);
++        when(c.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1)).thenReturn(camera.getInt("referenceIlluminant1"));
++        when(c.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)).thenReturn((byte) camera.getInt("referenceIlluminant2"));
++        matrix(c, CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1, camera, "calibrationTransform1");
++        matrix(c, CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM2, camera, "calibrationTransform2");
++        matrix(c, CameraCharacteristics.SENSOR_COLOR_TRANSFORM1, camera, "colorTransform1");
++        matrix(c, CameraCharacteristics.SENSOR_COLOR_TRANSFORM2, camera, "colorTransform2");
++        matrix(c, CameraCharacteristics.SENSOR_FORWARD_MATRIX1, camera, "forwardMatrix1");
++        matrix(c, CameraCharacteristics.SENSOR_FORWARD_MATRIX2, camera, "forwardMatrix2");
++        try (var log = mockStatic(com.particlesdevs.photoncamera.util.Log.class)) {
++            for (int i = 0; i < 2; i++) {
++                JSONObject shot = fixture.getJSONArray("captures").getJSONObject(i);
++                JSONObject raw = shot.getJSONObject("raw"), trial = shot.getJSONObject("trial");
++                JSONObject selector = new JSONObject().put("actualPhotographicFrameBound", true).put("peerCalibrationTrial", trial);
++                JSONObject diagnostics = new JSONObject().put("m10rWbSelector3Y", selector).put("photographicRawResponse2S", raw);
++                long frame = raw.getLong("frameNumber"), timestamp = raw.getLong("imageTimestampNs");
++                CaptureRequest request = mock(CaptureRequest.class);
++                CaptureResult result = mock(CaptureResult.class);
++                when(request.get(CaptureRequest.CONTROL_AWB_MODE)).thenReturn(1);
++                when(result.get(CaptureResult.CONTROL_AWB_MODE)).thenReturn(1);
++                when(result.get(CaptureResult.SENSOR_TIMESTAMP)).thenReturn(timestamp);
++                when(result.getFrameNumber()).thenReturn(frame);
++                var colour = M10RNativeRenderer.preparePhotoColour(true, c, result, request, diagnostics);
++                assertEquals(diagnostics.toString(), "APPLIED", diagnostics.getJSONObject("m10rPhotoWhiteBalance").getString("status"));
++                assertArrayEquals(i == 0 ? new int[]{898,256,368} : new int[]{630,256,500}, colour.copyCa9());
++                assertTrue(colour.sourceWhite().isPeer());
++                verify(result,never()).get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
++                Object source = M10RSourceCalibration3CTest.field(colour,"source");
++                M10RPhotoDngProfile profile = (M10RPhotoDngProfile) M10RSourceCalibration3CTest.field(source,"dngProfile");
++                assertTrue(profile.matches(timestamp,timestamp,frame));
++                assertFalse(profile.matches(timestamp-1,timestamp,frame));
++                assertFalse(profile.matches(timestamp,timestamp,frame+1));
++                Parameters dng = mock(Parameters.class);
++                profile.apply(dng);
++                assertArrayEquals(colour.sourceWhite().copySourceNeutral(),dng.whitePoint,0f);
++                double redScale = trial.getJSONArray("sourceScaleRGB").getDouble(0);
++                assertEquals(camera.getJSONArray("calibrationTransform1").getDouble(0)/redScale,dng.calibrationTransform1[0],1e-6);
++                assertEquals(camera.getJSONArray("colorTransform1").getDouble(1),dng.ColorMatrix1[1],1e-6);
++
++                JSONArray vendor = shot.getJSONArray("vendor");
++                Rational[] vendorNeutral = new Rational[3];
++                for(int n=0;n<3;n++) vendorNeutral[n] = M10RSourceCalibration3CTest.number(vendor.getDouble(n));
++                when(result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)).thenReturn(vendorNeutral);
++                trial.put("status","PROFILE_CYCLE");
++                var baseline = M10RNativeRenderer.preparePhotoColour(true,c,result,request,diagnostics);
++                assertFalse(baseline.sourceWhite().isPeer());
++                assertEquals("PROFILE_CYCLE",diagnostics.getJSONObject("m10rPhotoWhiteBalance").getString("reason"));
++            }
++        }
++    }
++
++    @Test public void manualPresetUnboundAndUnsupportedFramesRetainExistingAuthority() throws Exception {
++        JSONObject shot = fixture().getJSONArray("captures").getJSONObject(0), raw = shot.getJSONObject("raw");
++        JSONObject trial = shot.getJSONObject("trial");
++        JSONObject selector = new JSONObject().put("actualPhotographicFrameBound",true).put("peerCalibrationTrial",trial);
++        long timestamp = raw.getLong("imageTimestampNs"), frame = raw.getLong("frameNumber");
++        for(Integer mode : new Integer[]{null,0,2}) {
++            assertThrows(IllegalArgumentException.class,()->M10RPhotoWhiteBalance.select(selector,raw,mode,1,timestamp,frame));
++            assertThrows(IllegalArgumentException.class,()->M10RPhotoWhiteBalance.select(selector,raw,1,mode,timestamp,frame));
++        }
++        assertThrows(IllegalArgumentException.class,()->M10RPhotoWhiteBalance.select(selector,raw,1,1,timestamp+1,frame));
++        assertThrows(IllegalArgumentException.class,()->M10RPhotoWhiteBalance.select(selector,raw,1,1,timestamp,frame+1));
++        trial.put("measuredClassWeight",0);
++        assertThrows(IllegalArgumentException.class,()->M10RPhotoWhiteBalance.select(selector,raw,1,1,timestamp,frame));
++        selector.remove("peerCalibrationTrial");
++        assertThrows(IllegalArgumentException.class,()->M10RPhotoWhiteBalance.select(selector,raw,1,1,timestamp,frame));
++        assertThrows(IllegalArgumentException.class,()->M10RPhotoWhiteBalance.verifyGains(new JSONArray("[897,256,368]"),new int[]{895,256,368}));
++    }
++}
+diff --git a/app/src/test/resources/photowb/two-captures.json b/app/src/test/resources/photowb/two-captures.json
+new file mode 100644
+index 0000000..e2af06d
+--- /dev/null
++++ b/app/src/test/resources/photowb/two-captures.json
+@@ -0,0 +1,140 @@
++{
++  "camera": {
++    "referenceIlluminant1": 21,
++    "referenceIlluminant2": 17,
++    "colorTransform1": [
++      0.8359375,
++      -0.171875,
++      -0.1328125,
++      -0.46875,
++      1.3984375,
++      0.046875,
++      -0.0859375,
++      0.3359375,
++      0.40625
++    ],
++    "colorTransform2": [
++      1.28125,
++      -0.484375,
++      -0.2265625,
++      -0.5859375,
++      1.59375,
++      0.140625,
++      -0.046875,
++      0.1796875,
++      0.703125
++    ],
++    "calibrationTransform1": [
++      1.03125,
++      0.0,
++      0.0,
++      0.0,
++      1.0,
++      0.0,
++      0.0,
++      0.0,
++      1.015625
++    ],
++    "calibrationTransform2": [
++      1.03125,
++      0.0,
++      0.0,
++      0.0,
++      1.0,
++      0.0,
++      0.0,
++      0.0,
++      1.015625
++    ],
++    "forwardMatrix1": [
++      0.6328125,
++      0.109375,
++      0.21875,
++      0.21875,
++      0.7578125,
++      0.0234375,
++      -0.0390625,
++      -0.453125,
++      1.3203125
++    ],
++    "forwardMatrix2": [
++      0.6328125,
++      0.109375,
++      0.21875,
++      0.21875,
++      0.7578125,
++      0.0234375,
++      -0.0390625,
++      -0.453125,
++      1.3203125
++    ]
++  },
++  "captures": [
++    {
++      "raw": {
++        "imageTimestampNs": 854531547842446,
++        "resultTimestampNs": 854531547842446,
++        "frameNumber": 2157
++      },
++      "trial": {
++        "status": "DIAGNOSTIC_CANDIDATE",
++        "targetKelvin": 6050.177068949338,
++        "targetGainsRGB": [
++          897,
++          256,
++          368
++        ],
++        "profileId": "october_peer_sequences_v1",
++        "sourceScaleRGB": [
++          1.4546635714157108,
++          1,
++          1.18546551184976
++        ],
++        "measuredClassWeight": 32,
++        "phoneUnitGreenNeutral": [
++          0.3556360448755962,
++          1,
++          0.5930415748623257
++        ]
++      },
++      "vendor": [
++        0.373046875,
++        1,
++        0.583984375
++      ]
++    },
++    {
++      "raw": {
++        "imageTimestampNs": 854574789678755,
++        "resultTimestampNs": 854574789678755,
++        "frameNumber": 172
++      },
++      "trial": {
++        "status": "DIAGNOSTIC_CANDIDATE",
++        "targetKelvin": 3510.7706573362593,
++        "targetGainsRGB": [
++          630,
++          256,
++          500
++        ],
++        "profileId": "october_peer_sequences_v1",
++        "sourceScaleRGB": [
++          1.4546635714157108,
++          1,
++          1.18546551184976
++        ],
++        "measuredClassWeight": 49,
++        "phoneUnitGreenNeutral": [
++          0.48399100134748396,
++          1,
++          0.41791519677794986
++        ]
++      },
++      "vendor": [
++        0.5009765625,
++        1,
++        0.421875
++      ]
++    }
++  ]
++}
+diff --git a/build.gradle b/build.gradle
+index dadb00f..d0a9e29 100644
+--- a/build.gradle
++++ b/build.gradle
+@@ -1,6 +1,6 @@
+ // Top-level build file where you can add configuration options common to all sub-projects/modules.
+ buildscript {
+-    ext.kotlin_version = '2.2.0'
++    ext.kotlin_version = providers.gradleProperty('m10rKotlinVersion').getOrElse('2.2.0')
+ 
+     repositories {
+         google()
+diff --git a/circularbarlib/build.gradle b/circularbarlib/build.gradle
+index 2b6ebce..f0961ea 100644
+--- a/circularbarlib/build.gradle
++++ b/circularbarlib/build.gradle
+@@ -5,7 +5,7 @@ plugins {
+ apply plugin: 'kotlin-android'
+ 
+ android {
+-    compileSdkVersion 33
++    compileSdkVersion providers.gradleProperty('m10rLibraryCompileSdk').getOrElse('33').toInteger()
+     buildToolsVersion "30.0.3"
+ 
+     defaultConfig {

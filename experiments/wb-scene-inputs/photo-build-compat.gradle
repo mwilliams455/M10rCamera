@@ -1,0 +1,9 @@
+allprojects {
+    configurations.configureEach {
+        resolutionStrategy.eachDependency { d ->
+            if (d.requested.group == 'androidx.lifecycle') d.useVersion('2.10.0')
+            if (d.requested.group == 'androidx.savedstate') d.useVersion('1.4.0')
+            if (d.requested.group == 'org.jetbrains.kotlinx' && d.requested.name.startsWith('kotlinx-coroutines')) d.useVersion('1.10.2')
+        }
+    }
+}

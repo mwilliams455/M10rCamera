@@ -1,0 +1,215 @@
+diff --git a/app/src/main/assets/m10r_wbselector3y/peer_stream_profiles.json b/app/src/main/assets/m10r_wbselector3y/peer_stream_profiles.json
+new file mode 100644
+index 0000000..60a800d
+--- /dev/null
++++ b/app/src/main/assets/m10r_wbselector3y/peer_stream_profiles.json
+@@ -0,0 +1,7 @@
++{
++  "db8e13cbe00b884b2c2e3a2a4b65a78fa14f54da796fc8ffd30e93991f977dfe": {
++    "id": "october_peer_sequences_v1",
++    "physicalFingerprint": "a6f905f84034caa71ac1d765e4c5b4a180157535643b1346587f364ec2d93d26",
++    "sourceScaleRGB": [1.4546635714157108, 1.0, 1.18546551184976]
++  }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java
+new file mode 100644
+index 0000000..724f9a5
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfile.java
+@@ -0,0 +1,96 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import java.io.BufferedReader;
++import java.io.IOException;
++import java.io.InputStreamReader;
++import java.nio.charset.StandardCharsets;
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/** Optional source-camera calibration for comparing RAW-derived whites on a bound stream. */
++final class M10RWbPeerProfile {
++    private static volatile JSONObject profiles;
++
++    private static JSONObject registry() throws IOException, JSONException {
++        JSONObject loaded = profiles;
++        if (loaded != null) return loaded;
++        synchronized (M10RWbPeerProfile.class) {
++            if (profiles == null) {
++                StringBuilder text = new StringBuilder();
++                try (BufferedReader reader = new BufferedReader(new InputStreamReader(
++                        PhotonCamera.getAssetLoader().getInputStream("m10r_wbselector3y/peer_stream_profiles.json"),
++                        StandardCharsets.UTF_8))) {
++                    String line;
++                    while ((line = reader.readLine()) != null) text.append(line);
++                }
++                profiles = new JSONObject(text.toString());
++            }
++            return profiles;
++        }
++    }
++
++    static String streamKey(JSONObject binding, JSONObject raw) {
++        if (binding == null || raw == null || !binding.optBoolean("streamIdentityComplete")
++                || !"IMAGE_AND_SOURCE_RESULT_BOUND".equals(binding.optString("status"))
++                || !binding.optBoolean("sourceIdentityProvenByOutputAndMetadata")
++                || !binding.optBoolean("sourceMatchesRendererCharacteristicsId")
++                || !binding.optBoolean("imageTimestampMatchesSourceResult")) return null;
++        JSONObject geometry = binding.optJSONObject("geometry");
++        JSONObject identity = binding.optJSONObject("deliveredStreamIdentity");
++        JSONArray crop = geometry == null ? null : geometry.optJSONArray("appCropInOriginalImagePixels");
++        int w = raw.optInt("rawWidth", -1), h = raw.optInt("rawHeight", -1);
++        if (identity == null || crop == null || crop.length() != 4 || w <= 0 || h <= 0
++                || crop.optInt(0, -1) != 0 || crop.optInt(1, -1) != 0
++                || crop.optInt(2, -1) != w || crop.optInt(3, -1) != h
++                || identity.optInt("originalWidth", -1) != w || identity.optInt("originalHeight", -1) != h)
++            return null;
++        String key = binding.optString("deliveredStreamIdentitySha256");
++        return key.isEmpty() ? null : key;
++    }
++
++    static M10RWbShadow3Y.Profile[] adapt(M10RWbShadow3Y.Profile[] source, double[] gain) {
++        if (gain == null || gain.length != 3 || gain[1] != 1) throw new IllegalArgumentException("INVALID_SOURCE_SCALE");
++        for (double v : gain) if (!(v > 0) || !Double.isFinite(v)) throw new IllegalArgumentException("INVALID_SOURCE_SCALE");
++        M10RWbShadow3Y.Profile[] adjusted = source.clone();
++        for (int i = 0; i < source.length; i++) {
++            M10RWbShadow3Y.Profile p = source[i];
++            if (p == null || p.illuminant == null) continue;
++            M10RWbShadow3Y.requireMatrix(p.calibration);
++            double[] matrix = p.calibration.clone();
++            // The individual-camera calibration maps into physical sensor coordinates.
++            // Left multiply by inverse(scale) so the proposed white stays in the real sensor basis.
++            for (int n = 0; n < 9; n++) matrix[n] /= gain[n / 3];
++            adjusted[i] = new M10RWbShadow3Y.Profile(p.index, p.illuminant, matrix, p.color);
++        }
++        return adjusted;
++    }
++
++    static JSONObject evaluate(JSONObject profile, JSONObject raw, M10RWbShadow3Y.Profile[] source,
++            M10RWbExposureTrial exposure, double[] targetA, double[] targetD65, M10RRenderedColor1A color,
++            byte[] config, byte[] table) throws JSONException {
++        if (profile == null || !profile.getString("physicalFingerprint").equals(raw.optString("physicalFingerprint")))
++            return null;
++        double[] scale = M10RWbShadow3Y.doubles(profile.getJSONArray("sourceScaleRGB"), 3);
++        JSONObject trial = M10RWbReferenceTrial.peerTrial(raw, adapt(source, scale), exposure,
++                targetA, targetD65, color, config, table);
++        return trial.put("profileId", profile.getString("id")).put("sourceScaleRGB", new JSONArray(scale))
++                .put("source", "HISTORICAL_PEER_ESTIMATE").put("currentFramePhoneWhiteUsed", false);
++    }
++
++    static void append(JSONObject output, JSONObject raw, JSONObject binding, M10RWbShadow3Y.Profile[] source,
++            M10RWbExposureTrial exposure, double[] targetA, double[] targetD65, M10RRenderedColor1A color,
++            byte[] config, byte[] table) throws JSONException {
++        String key = streamKey(binding, raw);
++        if (key == null || (exposure.packetValue == null && exposure.brightComparisonValue() == null)) return;
++        try {
++            JSONObject trial = evaluate(registry().optJSONObject(key), raw, source, exposure,
++                    targetA, targetD65, color, config, table);
++            if (trial != null) output.put("peerCalibrationTrial", trial.put("deliveredStreamIdentitySha256", key));
++        } catch (IOException | JSONException | RuntimeException | LinkageError | OutOfMemoryError failure) {
++            output.put("peerCalibrationTrial", new JSONObject().put("status", "DIAGNOSTIC_UNAVAILABLE")
++                    .put("applied", false));
++        }
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
+index 398b4d5..e7e4545 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
+@@ -47,6 +47,20 @@ final class M10RWbReferenceTrial {
+         return log;
+     }
+ 
++    static JSONObject peerTrial(JSONObject raw, M10RWbShadow3Y.Profile[] profiles,
++            M10RWbExposureTrial exposure, double[] targetA, double[] targetD65,
++            M10RRenderedColor1A color, byte[] config, byte[] table) throws JSONException {
++        Integer brightness = exposure.packetValue;
++        String source = "EXPOSURE_FIT";
++        if (brightness == null) {
++            brightness = exposure.brightComparisonValue();
++            source = "EXTRAPOLATED_EXPOSURE_FIT";
++        }
++        JSONObject log = rangeLog(source).put("revision", "M10R_WB_PEER_STREAM_TRIAL_V1");
++        if (brightness == null) return log.put("status", exposure.status);
++        return solve(log, raw, profiles, targetA, targetD65, brightness, color, config, table, Mode.IR_RANGE);
++    }
++
+     private static JSONObject rangeLog(String brightnessSource) throws JSONException {
+         return new JSONObject().put("revision", "M10R_WB_IR_RANGE_V1").put("diagnosticOnly", true)
+                 .put("applied", false).put("brightnessSource", brightnessSource);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
+index 0c252ca..f9c7476 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbShadow3Y.java
+@@ -118,6 +118,10 @@ public final class M10RWbShadow3Y {
+                     output.put("targetCalibrationTrial", new JSONObject().put("status", "DIAGNOSTIC_UNAVAILABLE"));
+                 }
+             }
++            if (targetColor != null) {
++                M10RWbPeerProfile.append(output, raw, destination.optJSONObject("rawBinding4A"),
++                        profiles, exposureTrial, targetA, targetD65, targetColor, assets.configuration, assets.table);
++            }
+             output.put("actualPhotographicFrameBound", true)
+                     .put("requestedAwbMode", optional(request == null ? null
+                             : request.get(CaptureRequest.CONTROL_AWB_MODE)))
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfileTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfileTest.java
+new file mode 100644
+index 0000000..43c7077
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbPeerProfileTest.java
+@@ -0,0 +1,54 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import org.json.JSONArray;
++import org.json.JSONObject;
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public class M10RWbPeerProfileTest {
++    @Test public void scalesRowsWithoutChangingInputOrSourceIlluminantOrder() {
++        double[] cal = {1,.2,.1, .1,1,.3, .3,.1,.9};
++        double[] identity = {1,0,0,0,1,0,0,0,1};
++        var p = new M10RWbShadow3Y.Profile(1, 23, cal, identity);
++        var empty = new M10RWbShadow3Y.Profile(2, null, null, null);
++        var input = new M10RWbShadow3Y.Profile[]{p,empty};
++        var result = M10RWbPeerProfile.adapt(input, new double[]{2,1,.5});
++        for (int i=0; i<9; i++) {
++            assertEquals(cal[i], p.calibration[i], 0);
++            assertEquals(cal[i] * (i < 3 ? .5 : i < 6 ? 1 : 2), result[0].calibration[i], 0);
++            assertEquals(identity[i], result[0].color[i], 0);
++        }
++        assertEquals(p.illuminant, result[0].illuminant);
++        assertTrue(input != result && result[1] == empty);
++        try {
++            M10RWbPeerProfile.adapt(input, new double[]{Double.NaN,1,1});
++            fail("Nonfinite calibration accepted");
++        } catch (IllegalArgumentException expected) { assertEquals("INVALID_SOURCE_SCALE", expected.getMessage()); }
++    }
++
++    @Test public void usesOnlyBoundOriginalStreamGeometry() throws Exception {
++        JSONObject raw = new JSONObject().put("rawWidth",4096).put("rawHeight",3072);
++        JSONObject geom = new JSONObject().put("appCropInOriginalImagePixels", new JSONArray(new int[]{0,0,4096,3072}));
++        JSONObject b = new JSONObject().put("status","IMAGE_AND_SOURCE_RESULT_BOUND")
++                .put("streamIdentityComplete",true).put("sourceIdentityProvenByOutputAndMetadata",true)
++                .put("sourceMatchesRendererCharacteristicsId",true).put("imageTimestampMatchesSourceResult",true)
++                .put("deliveredStreamIdentitySha256","stream").put("geometry",geom)
++                .put("deliveredStreamIdentity",new JSONObject().put("originalWidth",4096).put("originalHeight",3072));
++        assertEquals("stream",M10RWbPeerProfile.streamKey(b, raw));
++        assertNull(M10RWbPeerProfile.streamKey(null, raw));
++        geom.put("appCropInOriginalImagePixels",new JSONArray(new int[]{8,0,4096,3072}));
++        assertNull(M10RWbPeerProfile.streamKey(b, raw));
++        geom.put("appCropInOriginalImagePixels",new JSONArray(new int[]{0,0,4096,3072}));
++        for (String key : new String[]{"streamIdentityComplete","sourceIdentityProvenByOutputAndMetadata",
++                "sourceMatchesRendererCharacteristicsId","imageTimestampMatchesSourceResult"}) {
++            b.put(key,false);
++            assertNull(M10RWbPeerProfile.streamKey(b, raw));
++            b.put(key,true);
++        }
++        raw.put("rawWidth",8192);
++        assertNull(M10RWbPeerProfile.streamKey(b, raw));
++        assertNull(M10RWbPeerProfile.evaluate(null,raw,null,null,null,null,null,null,null));
++        assertNull(M10RWbPeerProfile.evaluate(new JSONObject().put("physicalFingerprint","different"),
++                raw,null,null,null,null,null,null,null));
++    }
++}

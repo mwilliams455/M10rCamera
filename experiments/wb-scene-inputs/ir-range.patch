@@ -1,0 +1,283 @@
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
+index d1e35eb..398b4d5 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbReferenceTrial.java
+@@ -19,14 +19,20 @@ final class M10RWbReferenceTrial {
+     private static final int COOL_STEPS = (int) Math.ceil(-D75_FRACTION * STEPS);
+     private static final double[] IDENTITY = {1,0,0,0,1,0,0,0,1};
+ 
++    private enum Mode { FIXED_IR, BRIGHT_COMPARISON, IR_RANGE }
++
+     static JSONObject evaluate(JSONObject raw, M10RWbShadow3Y.Profile[] profiles,
+             double[] targetA, double[] targetD65, M10RWbExposureTrial exposure,
+             M10RRenderedColor1A color, byte[] config, byte[] table) throws JSONException {
+         JSONObject log = new JSONObject().put("revision", "M10R_WB_REFERENCE_GRID_V1")
+                 .put("diagnosticOnly", true).put("applied", false).put("calibration", "public_DNG_body_A")
+                 .put("targetHeadroom", TARGET_WHITE).put("exposureStatus", exposure.status);
+-        if (exposure.packetValue != null)
+-            return solve(log, raw, profiles, targetA, targetD65, exposure.packetValue, color, config, table, false);
++        if (exposure.packetValue != null) {
++            solve(log, raw, profiles, targetA, targetD65, exposure.packetValue, color, config, table, Mode.FIXED_IR);
++            log.put("irRangeTrial", solve(rangeLog("EXPOSURE_FIT"), raw, profiles, targetA, targetD65,
++                    exposure.packetValue, color, config, table, Mode.IR_RANGE));
++            return log;
++        }
+         log.put("status", exposure.status);
+         Integer brightValue = exposure.brightComparisonValue();
+         if (brightValue != null) {
+@@ -34,14 +40,22 @@ final class M10RWbReferenceTrial {
+                     .put("exposureEv100", exposure.ev100).put("p36Estimate", brightValue)
+                     .put("brightnessSource", "EXTRAPOLATED_EXPOSURE_FIT");
+             log.put("brightComparison", solve(bright, raw, profiles, targetA, targetD65,
+-                    brightValue, color, config, table, true));
++                    brightValue, color, config, table, Mode.BRIGHT_COMPARISON));
++            bright.put("irRangeTrial", solve(rangeLog("EXTRAPOLATED_EXPOSURE_FIT"), raw, profiles, targetA, targetD65,
++                    brightValue, color, config, table, Mode.IR_RANGE));
+         }
+         return log;
+     }
+ 
++    private static JSONObject rangeLog(String brightnessSource) throws JSONException {
++        return new JSONObject().put("revision", "M10R_WB_IR_RANGE_V1").put("diagnosticOnly", true)
++                .put("applied", false).put("brightnessSource", brightnessSource);
++    }
++
+     private static JSONObject solve(JSONObject log, JSONObject raw, M10RWbShadow3Y.Profile[] profiles,
+             double[] targetA, double[] targetD65, int p36, M10RRenderedColor1A color,
+-            byte[] config, byte[] table, boolean brightComparison) throws JSONException {
++            byte[] config, byte[] table, Mode mode) throws JSONException {
++        boolean brightComparison = mode == Mode.BRIGHT_COMPARISON;
+         try {
+             if (color == null) throw new IllegalArgumentException("TARGET_MODEL_MISSING");
+             M10RWbSourceProfiles source = M10RWbSourceProfiles.from(profiles);
+@@ -51,7 +65,14 @@ final class M10RWbReferenceTrial {
+             ByteBuffer header = ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN);
+             header.putShort(0x36, (short) p36);
+             for (int i = 0; i < ANCHORS.length; i++) header.putShort(0x4c + i * 2, (short) ANCHORS[i]);
+-            log.put("p36Estimate", p36).put("p34Fixed", header.getShort(0x34));
++            log.put("p36Estimate", p36);
++            int[] effects = null;
++            if (mode == Mode.IR_RANGE) {
++                effects = M10RWbSelector3Y.irEffects(p36, config);
++                log.put("controlStates", effects.length);
++            } else {
++                log.put("p34Fixed", header.getShort(0x34));
++            }
+ 
+             Trial[] cache = new Trial[COOL_STEPS + STEPS + 1];
+             JSONArray paths = new JSONArray();
+@@ -72,7 +93,12 @@ final class M10RWbReferenceTrial {
+                         double f = temperatureFraction(index);
+                         double[] transform = M10RWbShadow3Y.multiply(M10RWbSourceProfiles.blend(targetD65, targetA, Math.max(0, f)),
+                                 M10RWbShadow3Y.inverse3(source.at(f)));
+-                        cache[slot] = new Trial(means, transform, packet, color, config, table, brightComparison);
++                        try {
++                            cache[slot] = new Trial(means, transform, packet, color, config, table, brightComparison, effects);
++                        } catch (UnsupportedIr failure) {
++                            return log.put("failedProfileIndex", index).put("measuredControlStates", failure.supported)
++                                    .put("status", "NO_CANDIDATE").put("reason", failure.getMessage());
++                        }
+                     }
+                     int next = cache[slot].next;
+                     if (next == index) break;
+@@ -92,6 +118,9 @@ final class M10RWbReferenceTrial {
+                     .put("measuredClassWeight", result.measuredWeight)
+                     .put("totalFinalWeight", result.totalWeight)
+                     .put("omittedCells", result.omitted);
++            if (mode == Mode.IR_RANGE)
++                log.put("chosenControlEffect", result.range.effect)
++                        .put("fixedProfileGainSpanStops", result.range.spanStops);
+             if (brightComparison) {
+                 JSONObject histogram = new JSONObject();
+                 for (int tag = 0; tag < result.tagCounts.length; tag++) {
+@@ -134,6 +163,14 @@ final class M10RWbReferenceTrial {
+         return (int) Math.round(kelvin > D65_K ? -COOL_STEPS * fraction / D75_FRACTION : STEPS * fraction);
+     }
+ 
++    private static final class UnsupportedIr extends IllegalArgumentException {
++        final int supported;
++        UnsupportedIr(int supported) {
++            super(supported == 0 ? "NO_MEASURED_WHITE_ACROSS_IR_RANGE" : "MEASURED_WHITE_DEPENDS_ON_IR");
++            this.supported = supported;
++        }
++    }
++
+     private static final class Trial {
+         final int[] gains;
+         final int measuredWeight, totalWeight;
+@@ -142,30 +179,34 @@ final class M10RWbReferenceTrial {
+         final double[] transform;
+         final int next, omitted;
+         final double kelvin;
++        final M10RWbSelector3Y.IrRange range;
+ 
+         Trial(double[][] means, double[] transform, byte[] packet, M10RRenderedColor1A color,
+-                byte[] config, byte[] table, boolean brightComparison) {
++                byte[] config, byte[] table, boolean brightComparison, int[] effects) {
+             this.transform = transform;
+             long[][] records = M10RWbShadow3Y.recordsFor(means, transform, 1, true);
+             int count = 0;
+             for (long[] record : records) if (record[0] == 0) count++;
+             omitted = count;
+             M10RWbSelector3Y.Result selected = M10RWbSelector3Y.evaluate(records, packet, config, table);
+-            gains = selected.selectedGainsRgb;
+-            measuredWeight = selected.measuredClassWeight;
+-            totalWeight = selected.totalFinalWeight;
++            range = effects == null ? null : M10RWbSelector3Y.selectAcrossIr(selected, packet, config, effects);
++            if (range != null && range.supported != range.effects)
++                throw new UnsupportedIr(range.supported);
++            gains = range == null ? selected.selectedGainsRgb : range.gains;
++            measuredWeight = range == null ? selected.measuredClassWeight : range.measuredWeight;
++            totalWeight = range == null ? selected.totalFinalWeight : range.totalWeight;
+             accepted = selected.gateAcceptedCells;
+             // The aggregation buckets collapse rejected tags. Preserve the original byte tags for comparison.
+             tagCounts = brightComparison ? new int[256] : null;
+             if (brightComparison) for (int[] cell : selected.cells) tagCounts[cell[6]]++;
+             weights = selected.finalClassWeights16;
+-            if (!"unsigned_weighted_mix".equals(selected.selectionRoute)) {
++            if (range == null && !"unsigned_weighted_mix".equals(selected.selectionRoute)) {
+                 throw new IllegalArgumentException(brightComparison
+                         ? "NO_WEIGHTED_COLOUR_RESULT" : "NO_MEASURED_COLOUR_WEIGHT");
+             }
+-            if (!brightComparison && selected.measuredClassWeight <= 0)
++            if (!brightComparison && measuredWeight <= 0)
+                 throw new IllegalArgumentException("NO_MEASURED_COLOUR_WEIGHT");
+-            M10RRenderedColor1A.Result target = color.select(true, selected.selectedGainsRgb, IDENTITY, IDENTITY);
++            M10RRenderedColor1A.Result target = color.select(true, gains, IDENTITY, IDENTITY);
+             if (!target.applied || !Double.isFinite(target.kelvin))
+                 throw new IllegalArgumentException("TARGET_WHITE_UNRESOLVED");
+             kelvin = target.kelvin;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java
+index c3792d6..57f1326 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbSelector3Y.java
+@@ -1,6 +1,7 @@
+ package com.particlesdevs.photoncamera.m10r;
+ 
+ import java.util.ArrayList;
++import java.util.TreeSet;
+ import java.util.LinkedHashMap;
+ import java.util.List;
+ 
+@@ -95,7 +96,7 @@ public final class M10RWbSelector3Y {
+                 int weight = h(work, 0x7A + 2 * (tag - 2));
+                 this.finalClassWeights16[tag - 1] = weight;
+                 total += weight;
+-                if (classCounts[tag - 1] > 9 && tag != 5 && tag != 6 && tag != 9)
++                if (usesMeasuredMean(tag, classCounts))
+                     measured += weight;
+             }
+             this.totalFinalWeight = total;
+@@ -344,6 +345,10 @@ public final class M10RWbSelector3Y {
+ 
+     private static void control(byte[] packet, byte[] config, byte[] work) {
+         int delta = (short) (u(packet, 0x36) - u(packet, 0x34));
++        applyControl(controlEffect(delta, h(packet, 0x36), config), work);
++    }
++
++    private static int controlEffect(int delta, int p36, byte[] config) {
+         int a = h(config, 0xE), b = h(config, 0x10), c = h(config, 0x12), d = h(config, 0x14);
+         int right = h(config, 0x16), left = h(config, 0x18);
+         if (!(a < b && b <= c && c < d)) {
+@@ -356,9 +361,12 @@ public final class M10RWbSelector3Y {
+         else if (delta >= d) value = right;
+         else value = ((delta - c) * right) / (d - c);
+         value = (short) value;
+-        int p36 = h(packet, 0x36);
+         if (p36 < -80) value = 0;
+         else if (p36 < 0) value = (short) (((p36 + 80) / 80) * (value & 0xFFFF));
++        return value;
++    }
++
++    private static void applyControl(int value, byte[] work) {
+         put16(work, 8, value);
+         for (int offset = 0x6E; offset < 0x7A; offset += 2) {
+             if (value < 0 && offset == 0x74) continue;
+@@ -370,6 +378,87 @@ public final class M10RWbSelector3Y {
+         put16(work, 0x5E, adjustment);
+     }
+ 
++    private static boolean usesMeasuredMean(int tag, int[] counts) {
++        return counts[tag - 1] > 9 && tag != 5 && tag != 6 && tag != 9;
++    }
++
++    /** Outside the outer breakpoints the control is constant. Signed delta spans all shorts. */
++    static int[] irEffects(int brightness, byte[] config) {
++        int low = h(config, 0x0e), high = h(config, 0x14);
++        controlEffect(low, brightness, config); // Validate the intervals even for a dark frame.
++        if (brightness < 0) return new int[]{0};
++        TreeSet<Integer> values = new TreeSet<>();
++        for (int delta = low; delta <= high; delta++)
++            values.add(controlEffect(delta, brightness, config));
++        int[] effects = new int[values.size()];
++        int index = 0;
++        for (int effect : values) effects[index++] = effect;
++        return effects;
++    }
++
++    static final class IrRange {
++        int[] gains;
++        int effect, measuredWeight, totalWeight, supported;
++        final int effects;
++        double spanStops;
++        IrRange(int effects) { this.effects = effects; }
++    }
++
++    /** Replay only the suffix that reads IR. All variants share the same classified RAW grid. */
++    static IrRange selectAcrossIr(Result baseline, byte[] packet, byte[] config, int[] effects) {
++        int[] anchors = new int[8], axes = new int[4];
++        for (int n = 0; n < anchors.length; n++) anchors[n] = u(packet, 0x4c + 2 * n);
++        for (int n = 0; n < axes.length; n++) axes[n] = h(config, 2 * n);
++        byte[] prefix = baseline.workStages.get("after_9540");
++        int[][] rgb = new int[effects.length][3];
++        int[] measured = new int[effects.length], total = new int[effects.length];
++        int[] low = {Integer.MAX_VALUE,Integer.MAX_VALUE,Integer.MAX_VALUE}, high = new int[3];
++        IrRange result = new IrRange(effects.length);
++        for (int i = 0; i < effects.length; i++) {
++            byte[] work = prefix.clone();
++            applyControl(effects[i], work);
++            penalties(work);
++            finalWeights(work);
++            if (!"unsigned_weighted_mix".equals(mix(config, work))) continue;
++            for (int tag : INCLUDED_CLASSES) {
++                int weight = h(work, 0x7a + 2 * (tag - 2));
++                total[i] += weight;
++                if (usesMeasuredMean(tag, baseline.classCounts16)) measured[i] += weight;
++            }
++            if (measured[i] <= 0) continue;
++            tail(packet, config, work);
++            gains(anchors, axes, work);
++            for (int ch = 0; ch < 3; ch++) rgb[i][ch] = i(work, 0x274 + 4 * ch);
++            if (rgb[i][0] <= 0 || rgb[i][1] <= 0 || rgb[i][2] <= 0) continue;
++            result.supported++;
++            for (int ch = 0; ch < 3; ch++) {
++                low[ch] = Math.min(low[ch], rgb[i][ch]);
++                high[ch] = Math.max(high[ch], rgb[i][ch]);
++            }
++        }
++        if (result.supported != effects.length) return result;
++
++        // Every candidate is attainable. Minimize its largest multiplicative distance from
++        // any output on any channel. Break an exact tie with the old diagnostic if possible.
++        int baselineEffect = h(baseline.workStages.get("after_93a8"), 8);
++        double best = Double.POSITIVE_INFINITY;
++        for (int ch = 0; ch < 3; ch++)
++            result.spanStops = Math.max(result.spanStops, Math.log((double) high[ch] / low[ch]) / Math.log(2));
++        for (int i = 0; i < effects.length; i++) {
++            double worst = 1;
++            for (int ch = 0; ch < 3; ch++)
++                worst = Math.max(worst, Math.max((double) high[ch] / rgb[i][ch], (double) rgb[i][ch] / low[ch]));
++            if (worst < best || (worst == best && effects[i] == baselineEffect)) {
++                best = worst;
++                result.gains = rgb[i];
++                result.effect = effects[i];
++                result.measuredWeight = measured[i];
++                result.totalWeight = total[i];
++            }
++        }
++        return result;
++    }
++
+     private static void penalties(byte[] work) {
+         int total = h(work, 0x230) + h(work, 0x232) + h(work, 0x234) + h(work, 0x236);
+         for (int offset = 0x3E; offset < 0x5C; offset += 2) put16(work, offset, 0);

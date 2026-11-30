@@ -1,0 +1,167 @@
+diff --git a/app/build.gradle b/app/build.gradle
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,9 @@
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29015
++        versionCode 29016
++        buildConfigField 'boolean', 'M10R_UNIT_GREEN_RENDER',
++                providers.gradleProperty('m10rUnitGreenRender').getOrElse('false')
+         buildConfigField 'boolean', 'M10R_PEER_PHOTO_WB',
+                 providers.gradleProperty('m10rPeerPhotoWb').getOrElse('false')
+         // Same-frame selector diagnostics only; source Auto/manual authority is unchanged.
+@@ -78,7 +80,7 @@
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.56-m10r-iso-wb-diagnostics-test'
++        versionName '1.57-m10r-target-neutral-scale-test'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -164,21 +164,33 @@
+         private final SourceModel source;
+         private final double[] targetAsn, sourceToTargetCamera, targetToWorking, workingToOutput;
+         private final int[] ca9;
++        private final double targetGreenAtUnitLuminance;
+ 
+         private PreparedColour(SourceModel source, double[] targetAsn, int[] ca9,
+-                double[] sourceToTargetCamera, double[] targetToWorking, double[] workingToOutput) {
++                double[] sourceToTargetCamera, double[] targetToWorking, double[] workingToOutput,
++                double targetGreenAtUnitLuminance) {
+             this.source = source;
+             this.targetAsn = targetAsn.clone();
+             this.ca9 = ca9.clone();
+             this.sourceToTargetCamera = sourceToTargetCamera.clone();
+             this.targetToWorking = targetToWorking.clone();
+             this.workingToOutput = workingToOutput.clone();
++            this.targetGreenAtUnitLuminance = targetGreenAtUnitLuminance;
+         }
+ 
+         M10RSourceWhite3N sourceWhite() { return source.sourceWhite; }
+         double[] copyTargetAsn() { return targetAsn.clone(); }
+         int[] copyCa9() { return ca9.clone(); }
+         double[] copySourceToTargetCamera() { return sourceToTargetCamera.clone(); }
++        double displayInputScale() {
++            return BuildConfig.M10R_UNIT_GREEN_RENDER ? 1.0 / targetGreenAtUnitLuminance : 1.0;
++        }
++        double[] copyDisplaySourceToTargetCamera() {
++            double[] matrix = copySourceToTargetCamera();
++            double scale = displayInputScale();
++            for (int i = 0; i < matrix.length; i++) matrix[i] *= scale;
++            return matrix;
++        }
+         double[] copyTargetToWorking() { return targetToWorking.clone(); }
+         double[] copyWorkingToOutput() { return workingToOutput.clone(); }
+     }
+@@ -289,7 +301,12 @@
+         SourceModel source = colour.source;
+         double[] targetAsn = colour.copyTargetAsn();
+         int[] ca9 = colour.copyCa9();
+-        double[] srcToTargetCamera = colour.copySourceToTargetCamera();
++        double[] srcToTargetCamera = colour.copyDisplaySourceToTargetCamera();
++        d.put("targetNeutralScale", new JSONObject()
++                .put("applied", BuildConfig.M10R_UNIT_GREEN_RENDER)
++                .put("targetGreenAtUnitLuminance", colour.targetGreenAtUnitLuminance)
++                .put("linearMultiplier", colour.displayInputScale())
++                .put("offsetEv", Math.log(colour.displayInputScale()) / Math.log(2.0)));
+         double[] targetToWorking = colour.copyTargetToWorking();
+         double[] workingToSrgb = colour.copyWorkingToOutput();
+ 
+@@ -1820,7 +1837,10 @@
+         double[] targetProfile = interpolateM10Profile(source.sceneKelvin);
+         double[] sceneWhiteXyz = xyToXyz(source.sceneXy);
+         double[] targetNeutralRaw = matVec(targetProfile, sceneWhiteXyz);
+-        if (!(targetNeutralRaw[1] > 0.0)) throw new IllegalStateException("M10-R synthetic neutral invalid");
++        if (!(targetNeutralRaw[1] > 0.0) || !Double.isFinite(targetNeutralRaw[1])
++                || !Double.isFinite(1.0 / targetNeutralRaw[1])) {
++            throw new IllegalStateException("M10-R synthetic neutral invalid");
++        }
+         double[] targetAsn = {
+                 targetNeutralRaw[0] / targetNeutralRaw[1],
+                 1.0,
+@@ -1840,7 +1860,7 @@
+         double[] workingToSrgb = DEFAULT_SRGB_CC1.clone();
+ 
+         return new PreparedColour(source, targetAsn, ca9, srcToTargetCamera,
+-                targetToWorking, workingToSrgb);
++                targetToWorking, workingToSrgb, targetNeutralRaw[1]);
+     }
+ 
+     private static BayerFrame normalizeBayer(ByteBuffer buffer, int width, int height,
+@@ -2324,7 +2344,7 @@
+ 
+     static M10RExposureNative1B.Context previewContext1A(CameraCharacteristics characteristics,
+             CaptureResult captureResult,String cameraKey,M10RContrast4B.Level contrast) throws Exception {
+-        return legacyExposureContext1B(characteristics,captureResult,cameraKey)
++        return frameColourContext(characteristics,captureResult,cameraKey,true)
+                 .withRenderedColor(RENDERED_COLOR,BuildConfig.M10R_RENDERED_COLOR1A,
+                         BuildConfig.M10R_COLOR_ORDER1A).withContrast(contrast);
+     }
+@@ -2374,11 +2394,18 @@
+ 
+     private static M10RExposureNative1B.Context legacyExposureContext1B(CameraCharacteristics characteristics,
+             CaptureResult captureResult,String cameraKey) throws Exception {
++        return frameColourContext(characteristics,captureResult,cameraKey,false);
++    }
++
++    private static M10RExposureNative1B.Context frameColourContext(CameraCharacteristics characteristics,
++            CaptureResult captureResult,String cameraKey,boolean forDisplay) throws Exception {
+         Long frameTimestamp = captureResult.get(CaptureResult.SENSOR_TIMESTAMP);
+         if(frameTimestamp==null||frameTimestamp<=0)throw new IllegalArgumentException("probe timestamp missing");
+         JSONObject d = new JSONObject();
+         PreparedColour colour = prepareColourForFrame(characteristics, captureResult, captureResult.getRequest(), d);
+-        return new M10RExposureNative1B.Context(colour.copySourceToTargetCamera(),colour.copyCa9(),
++        // Keep the RAW exposure probe on its calibrated scale. The preview uses the JPEG scale.
++        double[] matrix = forDisplay ? colour.copyDisplaySourceToTargetCamera() : colour.copySourceToTargetCamera();
++        return new M10RExposureNative1B.Context(matrix,colour.copyCa9(),
+                 colour.copyTargetToWorking(),colour.copyWorkingToOutput(),cameraKey,frameTimestamp,colour.sourceWhite());
+     }
+     static double[] exposureBlack1B(CameraCharacteristics c,CaptureResult r){return resolveBlack(c,r);}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RColourPreparation3NTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RColourPreparation3NTest.java
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RColourPreparation3NTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RColourPreparation3NTest.java
+@@ -157,6 +157,24 @@
+         }
+     }
+ 
++    @Test public void displayScaleMatchesNeutralProjectedFromEachTargetProfile() throws Exception {
++        // Independently evaluated with the recorded scene xy, factory endpoints and green matrix row.
++        double[] scale = {0.9357081857975906, 0.9245865206865975, 0.9289053430864733};
++        JSONArray cases = corpus().getJSONArray("cases");
++        for (int i=0; i<cases.length(); i++) {
++            JSONObject golden = cases.getJSONObject(i);
++            var f = fixture(golden);
++            var prepared = prepare(f, M10RSourceWhite3N.fromCaptureResult(f.r), new JSONObject());
++            double expected = com.particlesdevs.photoncamera.BuildConfig.M10R_UNIT_GREEN_RENDER
++                    ? scale[golden.getInt("fixtureIndex")] : 1.0;
++            assertEquals(expected, prepared.displayInputScale(), 1e-12);
++            double[] meter = doubles(golden.getJSONObject("legacy").getJSONArray("sourceToTarget"));
++            double[] display = prepared.copyDisplaySourceToTargetCamera();
++            for (int k=0; k<9; k++) assertEquals(meter[k]*expected, display[k], 1e-12);
++            assertArrayEquals(meter, prepared.copySourceToTargetCamera(), 5e-14);
++        }
++    }
++
+     @Test public void allCalibratedNativeProbePixelsAndRenderedVariantsMatch() throws Exception {
+         JSONArray cases=corpus().getJSONArray("cases");
+         Field p=M10RNativeRenderer.class.getDeclaredField("RENDERED_COLOR");p.setAccessible(true);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RManualColour3OTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RManualColour3OTest.java
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RManualColour3OTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RManualColour3OTest.java
+@@ -79,8 +79,9 @@
+         assertTrue(diagnostics.getJSONObject("whiteBalanceAuthority3L").getBoolean("newWhiteBalanceAdjustmentApplied"));
+         when(f.r.getRequest()).thenReturn(saved);
+         var preview=preview(f);var meter=meter(f);
++        assertArrayEquals(prepared.copyDisplaySourceToTargetCamera(),(double[])field(preview,"sourceToTarget"),0);
++        assertArrayEquals(prepared.copySourceToTargetCamera(),(double[])field(meter,"sourceToTarget"),0);
+         for(var context:new M10RExposureNative1B.Context[]{preview,meter}) {
+-            assertArrayEquals(prepared.copySourceToTargetCamera(),(double[])field(context,"sourceToTarget"),0);
+             assertArrayEquals(prepared.copyCa9(),(int[])field(context,"ca9"));
+             assertArrayEquals(prepared.sourceWhite().copySourceNeutral(),context.sourceWhite.copySourceNeutral(),0);
+             assertEquals(1234567890L,context.frameTimestampNs);
