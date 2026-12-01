@@ -1,6 +1,8 @@
 # M10rCamera
 
-The Android test build on this branch is **1.60-m10r-wb-tint-guard-test** (29019). It uses the registered RAW stream calibration to combine the M10-R selector's estimated temperature with the phone's tint for eligible Auto WB stills. The signed rebuild was tested on the Xiaomi 15 Ultra main camera in tungsten and daylight. [Reproduce the handset build](experiments/wb-guard-160/handset-build/README.md) · [White-balance implementation](experiments/wb-guard-160/README.md)
+The current Live View test build is **1.64-m10r-pan-meter-test** (29023). During a pan, the viewfinder uses measured changes in scene brightness to compensate for changes in the phone’s shutter speed and ISO. [Build, pan measurements and handset check](experiments/live-view-164/README.md) · [1.64 verification record](experiments/live-view-164/verification.json)
+
+The white-balance baseline is **1.60-m10r-wb-tint-guard-test** (29019). It uses the registered RAW stream calibration to combine the M10-R selector's estimated temperature with the phone's tint for eligible Auto WB stills. The signed rebuild was tested on the Xiaomi 15 Ultra main camera in tungsten and daylight. [Reproduce the handset build](experiments/wb-guard-160/handset-build/README.md) · [White-balance implementation](experiments/wb-guard-160/README.md)
 
 The 1.59 checkpoint adds independent Low, Standard and High saturation to preview and JPEG. [Build and verify 1.59](experiments/saturation-159/README.md)
 

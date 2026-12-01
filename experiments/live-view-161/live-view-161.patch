@@ -1,0 +1,1492 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 49c0113a65459601a42075b9ec51d903808e12aa..d8f916de8755c314985bd3858cb49474948285e7 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29019
++        versionCode 29020
+         // WBGUARD160: Leica Auto WB temperature (capped) with the phone white's tint.
+         buildConfigField 'boolean', 'M10R_WB_TINT_GUARD160',
+                 providers.gradleProperty('m10rWbTintGuard160').getOrElse('true')
+@@ -83,7 +83,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.60-m10r-wb-tint-guard-test'
++        versionName '1.61-m10r-live-view-test'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 77ab4fcf74613636b0ca3e541ca39b565d65f1b2..dd33516492f6b0750e54ee3f5f103cc0003f54f6 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -1,4 +1,7 @@
+ package com.particlesdevs.photoncamera.capture;
++
++import com.particlesdevs.photoncamera.m10r.M10RLiveView161;
++import com.particlesdevs.photoncamera.m10r.M10RPreviewPlan1A;
+ /*
+  * Copyright 2020 The Android Open Source Project
+  *
+@@ -553,7 +556,17 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     private static final class M10RShotContrast4B {
+         final long ticket; final M10RContrast4B.Level level;
+         final M10RSaturation saturation;
+-        M10RShotContrast4B(long ticket, M10RContrast4B.Level level, M10RSaturation saturation) {
++        final M10RLiveView161.Lock exposureLock;
++        final String manualControls;
++        final IsoExpoSelector.ExpoPair manualPair;
++        final org.json.JSONObject liveView;
++        final com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.Display displayed;
++        M10RShotContrast4B(long ticket, M10RContrast4B.Level level, M10RSaturation saturation,
++                org.json.JSONObject liveView, com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.Display displayed,
++                M10RLiveView161.Lock exposureLock, String manualControls, IsoExpoSelector.ExpoPair manualPair) {
++            this.exposureLock=exposureLock;this.manualControls=manualControls;this.manualPair=manualPair;
++            this.liveView=liveView;
++            this.displayed=displayed;
+             this.ticket=ticket;
+             this.level=level;
+             this.saturation=saturation;
+@@ -3718,11 +3731,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     /**
+      * Initiate a still image capture.
+      */
+-    public void takePicture() {
++    public void takePicture() { takePicture(null); }
++    public void takePicture(M10RLiveView161.Lock exposureLock) {
+         // Serialize shutter admission with background-meter completion. Otherwise a UI
+         // press can set the queued flag immediately after completion has drained it.
+         if(CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)&&mBackgroundHandler!=null&&Looper.myLooper()!=mBackgroundHandler.getLooper()){
+-            mBackgroundHandler.post(this::takePicture);return;
++            mBackgroundHandler.post(()->takePicture(exposureLock));return;
+         }
+         if (m10rShot1G.busy()) {
+             Log.d(TAG, "M10R shutter busy: " + m10rShot1G.status());
+@@ -3744,7 +3758,16 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             }
+             // Freeze before waiting for a background probe or autofocus. A later
+             // settings change applies to preview and the next admitted photograph.
+-            m10rShotContrast4B=new M10RShotContrast4B(admittedTicket4B, M10RContrast4B.current(), M10RSaturation.current());
++            M10RContrast4B.Level contrast=M10RContrast4B.current();
++            String controls=m10rControls1C(contrast);
++            IsoExpoSelector.ExpoPair manual=null;
++            if (paramController!=null && paramController.getCurrentExposureValue()>0 && mPreviewRequestBuilder!=null
++                    && mCameraCharacteristics!=null && mPreviewExposureTime>0 && mPreviewIso>0)
++                manual=IsoExpoSelector.manualViewfinderPair(this);
++            org.json.JSONObject view=M10RLiveView161.freeze(mCaptureSession,mImageReaderRaw==null || mCameraCharacteristics==null ? null : m10rCameraKey1A(),
++                    controls,System.nanoTime());
++            m10rShotContrast4B=new M10RShotContrast4B(admittedTicket4B,contrast,M10RSaturation.current(),
++                    view,com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.display(),exposureLock,controls,manual);
+         }
+         takePictureAdmitted1G();
+     }
+@@ -4270,7 +4293,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 ||mPendingRawMeteringCallback!=null||m10rQueuedShutter1A
+                 ||m10rMeasuredRaw3N.busy()||m10rMeasuredAdmission3P.pending()||mImageReaderRaw==m10rRejectedRawReader1C
+                 ||m10rPendingInput1C!=null||m10rExposure1C.busy()||mImageReaderRaw==null
+-                ||now-m10rLastPreviewProbe1A<1_500_000_000L)return;
++                ||now-m10rLastPreviewProbe1A<(M10RLiveView161.awaitingLock(now)?650_000_000L:1_500_000_000L))return;
+         Integer flash=mPreviewRequestBuilder.get(CaptureRequest.FLASH_MODE);
+         Integer ae=mPreviewRequestBuilder.get(CaptureRequest.CONTROL_AE_MODE);
+         if(mFlashed||(flash!=null&&flash!=CaptureRequest.FLASH_MODE_OFF)
+@@ -4278,6 +4301,30 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         m10rLastPreviewProbe1A=now;
+         m10rStartProbe1A(true);
+     }
++    public IsoExpoSelector.ExpoPair admittedManualExposure161() {
++        M10RShotContrast4B shot=m10rShotContrast4B;
++        return shot!=null && shot.manualPair!=null && m10rShot1G.owns(shot.ticket)
++                && shot.manualControls.equals(m10rControls1C(shot.level)) ? new IsoExpoSelector.ExpoPair(shot.manualPair) : null;
++    }
++    private boolean captureHeldExposure161() {
++        M10RShotContrast4B shot=m10rShotContrast4B;
++        if (shot==null || !m10rShot1G.owns(shot.ticket) || shot.exposureLock==null
++                || mImageReaderRaw==null || mPreviewRequestBuilder==null || mFlashed || isDualSession) return false;
++        M10RLiveView161.Lock held=shot.exposureLock;
++        Integer flash=mPreviewRequestBuilder.get(CaptureRequest.FLASH_MODE);
++        if ((flash!=null && flash!=CaptureRequest.FLASH_MODE_OFF) ||
++                !held.matches(mCaptureSession,m10rCameraKey1A(),m10rControls1C(shot.level))) return false;
++        try {
++            M10RPreviewPlan1A p=held.plan;
++            org.json.JSONObject d=new org.json.JSONObject(p.report.json);
++            d.put("previewPlanReused",true).put("sharedPreviewPlanId",p.id)
++                    .put("previewStatus","half_press_memory_lock").put("exposureDecision161","half_press_memory_lock")
++                    .put("halfPressLockAgeMs",(System.nanoTime()-held.acquiredNs)/1e6)
++                    .put("rawEvidenceAgeAtLockMs",(held.acquiredNs-p.observedNs)/1e6);
++            captureStillPicturePrepared1C(p.selection,new com.particlesdevs.photoncamera.m10r.M10RExposureReport1C(d,shot.level));
++            return true;
++        } catch (org.json.JSONException e) { return false; }
++    }
+     private boolean m10rCaptureShared1A(){
+         com.particlesdevs.photoncamera.m10r.M10RPreviewPlan1A plan=
+                 com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.plan();
+@@ -4288,6 +4335,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         Integer iso=p.result.get(CaptureResult.SENSOR_SENSITIVITY);
+         long now=System.nanoTime();
+         var displayed=com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.display();
++        M10RShotContrast4B frozen=m10rShotContrast4B;
++        if (frozen!=null && m10rShot1G.owns(frozen.ticket) && frozen.displayed.planId==plan.id
++                && (displayed.planId!=plan.id || displayed.atNs<frozen.displayed.atNs))
++            displayed=frozen.displayed;
+         if(ns==null||iso==null||now-p.observed>250_000_000L||!plan.captureEligible(mCaptureSession,
+                 m10rCameraKey1A(),m10rControls1C(m10rCaptureContrast4B()),now,ns,iso,
+                 displayed.planId,
+@@ -4295,9 +4346,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         try{
+             org.json.JSONObject d=new org.json.JSONObject(plan.report.json);
+             d.put("previewPlanReused",true);d.put("sharedPreviewPlanId",plan.id);
++            d.put("exposureDecision161","fresh_displayed_plan");
+             com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.appendDiagnostics(d);
+             d.put("probeAgeMs",(now-plan.observedNs)/1e6);
+-            d.put("previewStatus",com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.display().status);
++            d.put("previewStatus",displayed.status);
++            d.put("acknowledgedDisplayAgeMs",(now-displayed.atNs)/1e6);
+             captureStillPicturePrepared1C(plan.selection,
+                     new com.particlesdevs.photoncamera.m10r.M10RExposureReport1C(d,plan.report.contrast4B));return true;
+         }catch(org.json.JSONException e){return false;}
+@@ -4404,6 +4457,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     public boolean isM10RLiveViewAuto1U(){return m10rAuto1C();}
+     public com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.Selection m10rDisplayedExposure1U(){
+         if(!m10rAuto1C()||mImageReaderRaw==null||mPreviewRequestBuilder==null)return null;
++        M10RLiveView161.Lock held=M10RLiveView161.lock(System.nanoTime());
++        if (held!=null && held.matches(mCaptureSession,m10rCameraKey1A(),m10rControls1C())) return held.plan.selection;
+         var p=com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.plan();
+         var d=com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.display();
+         return p!=null&&d.planId==p.id&&p.matches(mCaptureSession,m10rCameraKey1A(),m10rControls1C(),System.nanoTime())?p.selection:null;
+@@ -4486,7 +4541,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             CaptureResult exact=com.particlesdevs.photoncamera.m10r.M10RExposureCamera1C.physical(
+                     result,physicalID,mCameraDevice.getId());
+             long now=System.nanoTime();
+-            if(m10rAuto1C()&&mImageReaderRaw!=null){
++            if(usesM10RLiveViewMetering() && paramController!=null && mImageReaderRaw!=null){
+                 if(!com.particlesdevs.photoncamera.m10r.M10RPreviewMetadata1E.requestMatchesCurrentControls(request,mPreviewRequestBuilder))
+                     throw new IllegalArgumentException("preview_request_controls_changed");
+                 // Only establish this identity after the physical source is proven.
+@@ -4501,14 +4556,23 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 Integer steps=mPreviewRequestBuilder.get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION);
+                 double user=PhotonCamera.getSettings().exposureCompensation
+                         +m10rCompensation1C(mCameraCharacteristics,steps==null?0:steps);
+-                var observation=com.particlesdevs.photoncamera.m10r.M10RPreviewMetadata1E.observe(session,
+-                        previewKey,previewControls,mCameraCharacteristics,exact,request,now,user,
+-                        com.particlesdevs.photoncamera.m10r.M10RPreviewMetadata1E.requestMatchesCurrentControls(
+-                                request,mPreviewRequestBuilder)).withPhotoSettings(previewContrast4B, previewSaturation);
++                com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.Observation observation;
++                if (m10rAuto1C()) {
++                    observation=com.particlesdevs.photoncamera.m10r.M10RPreviewMetadata1E.observe(session,
++                            previewKey,previewControls,mCameraCharacteristics,exact,request,now,user,true);
++                } else {
++                    if (!Integer.valueOf(CaptureRequest.CONTROL_AE_MODE_OFF).equals(request.get(CaptureRequest.CONTROL_AE_MODE)))
++                        throw new IllegalArgumentException("manual_preview_request_pending");
++                    IsoExpoSelector.ExpoPair target = IsoExpoSelector.manualViewfinderPair(this);
++                    observation=new com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.Observation(session,
++                            previewKey,previewControls,mCameraCharacteristics,exact,now,0,0,false,false)
++                            .forManual(target.exposure, target.iso);
++                }
++                observation=observation.withPhotoSettings(previewContrast4B, previewSaturation);
+                 if(observation.generation4B!=previewGeneration4B)return;
+                 com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.observe(observation);
+                 if(observation.meterEvidence)m10rBackgroundPreview1A();
+-                if(!observation.captureEvidence) {
++                if(!observation.captureEvidence && !observation.manual()) {
+                     // Display-only evidence neither replaces nor erases the last
+                     // complete metering reference. Its original age limit still applies.
+                     com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.countRequestEv();
+@@ -4590,7 +4654,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         if(m10rPendingInput1C!=null||m10rExposure1C.busy())return;
+         if(!m10rAuto1C()){captureStillPicturePrepared1C(null,null);return;}
+         if(burst)return;
+-        if(m10rCaptureShared1A())return;
++        if(captureHeldExposure161() || m10rCaptureShared1A())return;
+         m10rStartProbe1A(false);
+     }
+     private void m10rStartProbe1A(boolean background){
+@@ -4650,7 +4714,16 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     ++m10rProbeSequence1C,referenceEV,userEV,!p.captureEvidence,m10rMeteringConfig1U(),selectedContrast4B,
+                     (int)paramController.getCurrentISOValue());
+             m10rPendingInput1C=in;
+-            if(background)m10rBackgroundInput1A=in;
++            if(background) {
++                m10rBackgroundInput1A=in;
++                if (Integer.valueOf(CaptureRequest.CONTROL_AWB_MODE_AUTO).equals(
++                        meter.get(CaptureRequest.CONTROL_AWB_MODE))) {
++                    try {
++                        var context=m10rRawContext4A(p.characteristics);
++                        if (context!=null) in.viewfinderContext=context.withRequestBuilder(meter);
++                    } catch (RuntimeException | LinkageError | OutOfMemoryError ignored) { /* independent display path */ }
++                }
++            }
+             Integer flash=mPreviewRequestBuilder.get(CaptureRequest.FLASH_MODE);
+             Integer ae=mPreviewRequestBuilder.get(CaptureRequest.CONTROL_AE_MODE);
+             // No hidden flash-free measurement is allowed to approve a flash exposure.
+@@ -4786,6 +4859,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             d.put("previewTransformChanged",true);
+             d.put("previewRevision",com.particlesdevs.photoncamera.m10r.M10RPreviewPlan1A.REVISION);
+             d.put("previewPlanReused",false);d.put("backgroundProbe",background);
++            d.put("exposureDecision161",background?"background_meter":"shutter_recheck");
+             com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.appendDiagnostics(d);
+             d.put("previewStatus",com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.display().status);
+             d.put("previewSourceIsRaw",false);d.put("previewPixelParityEstablished",false);
+@@ -4845,7 +4919,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                                 .put("contrastSelectionSource4B","shutter_admission"),frozenContrast4B);
+                 else if(report.contrast4B!=frozenContrast4B)
+                     throw new IllegalStateException("contrast selection differs from admitted photograph");
+-                report=report.withSaturation(settings.saturation);
++                org.json.JSONObject payload = new org.json.JSONObject(report.json).put("liveView161", settings.liveView);
++                if (!payload.has("exposureDecision161")) payload.put("exposureDecision161","manual_shutter");
++                report=new com.particlesdevs.photoncamera.m10r.M10RExposureReport1C(payload,frozenContrast4B)
++                        .withSaturation(settings.saturation);
+             }
+             if (null == mCameraDevice) {
+                 throw new IllegalStateException("Camera closed before capture");
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureCamera1C.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureCamera1C.java
+index 4e7636ff9839619c3da87f8e7fe543094000f58c..1f701471e4b51036cb4ff6179e97aae8fedaee1b 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureCamera1C.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureCamera1C.java
+@@ -29,6 +29,9 @@ public final class M10RExposureCamera1C {
+         public final int fixedIso;
+         public final M10RContrast4B.Level contrast4B;
+         public final long previewGeneration4B;
++        final long previewIdentity161=M10RPreviewState1A.identityEpoch161();
++        public M10RRawBinding4A.CameraContext viewfinderContext;
++        private volatile TotalCaptureResult viewfinderResult;
+         public final M10RExposureTrace1D trace = new M10RExposureTrace1D();
+         public Input(CameraCaptureSession session,ImageReader reader,CameraCharacteristics c,
+                 CaptureRequest.Builder b,Handler handler,String key,String physical,String deviceId,
+@@ -106,10 +109,11 @@ public final class M10RExposureCamera1C {
+         M10RExposureGate1C.Ticket t=gate.begin(in.reader);if(t==null)return false;
+         active=in;ticket=t;cancelled=false;
+         try{
+-            in.builder.setTag(t);
++            Object tag=in.viewfinderContext==null ? t : in.viewfinderContext;
++            in.builder.setTag(tag);
+             CaptureRequest request=in.builder.build();
+             in.session.capture(request,new CameraCaptureSession.CaptureCallback(){
+-                private boolean ours(CameraCaptureSession s,CaptureRequest r){return s==in.session&&r.getTag()==t;}
++                private boolean ours(CameraCaptureSession s,CaptureRequest r){return s==in.session&&r.getTag()==tag;}
+                 @Override public void onCaptureStarted(CameraCaptureSession s,CaptureRequest r,long ts,long fn){
+                     if(ours(s,r))gate.started(t,ts);
+                 }
+@@ -119,6 +123,7 @@ public final class M10RExposureCamera1C {
+                         CaptureResult result=physical(total,in.physicalId,in.deviceId);
+                         Long ts=result.get(CaptureResult.SENSOR_TIMESTAMP);
+                         if(ts==null)throw new IllegalArgumentException("missing_sensor_timestamp");
++                        if (in.viewfinderContext!=null) in.viewfinderResult=total;
+                         gate.result(t,ts,result);
+                     }catch(Exception e){diagnose(in,"raw_association",e);gate.cancel(t,"probe_metadata_rejected",false);}
+                 }
+@@ -163,6 +168,11 @@ public final class M10RExposureCamera1C {
+                 output=testWork.run(in,ts,observed,frame,result);
+                 in.trace.complete();finish(in,output,"ready");return;
+             }
++            M10RRawBinding4A.ImageEvidence imageEvidence=null;
++            if (in.viewfinderContext!=null) {
++                try { imageEvidence=M10RRawBinding4A.ImageEvidence.captureOriginal(frame); }
++                catch (RuntimeException | LinkageError | OutOfMemoryError ignored) { /* optional preview colour */ }
++            }
+             M10RExposureAndroid1C.Owned copy=M10RExposureAndroid1C.copyAndClose(frame,ts);
+             if(active!=in||cancelled)throw new IllegalStateException("probe_cancelled");
+             in.trace.step("exposure_metadata");
+@@ -172,6 +182,10 @@ public final class M10RExposureCamera1C {
+                     ns,iso,in.referenceUserEv,0,in.userEv,in.metering,in.contrast4B);
+             output=M10RExposureAndroid1C.build(copy,in.characteristics,result,b,System::nanoTime,
+                     ()->active!=in||cancelled,in.trace);
++            if (active==in && !cancelled && output!=null && imageEvidence!=null) {
++                try { M10RLiveWhite161.offer(in,copy,imageEvidence,in.viewfinderResult,result,observed); }
++                catch (RuntimeException | LinkageError | OutOfMemoryError ignored) { /* keep completed meter output */ }
++            }
+         }catch(Exception|LinkageError|OutOfMemoryError e){
+             reason="probe_unavailable_"+e.getClass().getSimpleName();diagnose(in,null,e);
+         }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..499ab941095a6908711c7d44d33a2a5285ba5528
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
+@@ -0,0 +1,155 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.content.Context;
++import androidx.preference.PreferenceManager;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/** User presentation controls and the latest measured viewfinder patch. Neither feeds AE. */
++public final class M10RLiveView161 {
++    public static final String KEY = "pref_m10r_exposure_simulation";
++    private static final int TOUCH = 1, HARDWARE = 2;
++    private static volatile boolean halfPressOnly;
++    private static volatile int buttons;
++    static final long TOUCH_LOCK_NS=180_000_000L;
++    private static long pressedNs;
++    private static boolean retired;
++    private static Lock candidate;
++    private static volatile long presentationGeneration;
++    static final long MAX_SAMPLE_AGE_NS = 300_000_000L;
++    private static Sample lastSample;
++    private static volatile Histogram histogram;
++    public static final class Histogram {
++        public final int[][] bins;
++        public final int peak;
++        final M10RPreviewState1A.Observation observation;
++        final long generation, drawnNs;
++        public Histogram(int[][] bins, int peak, M10RPreviewState1A.Observation observation,
++                         long generation, long now) {
++            this.bins=bins;this.peak=peak;this.observation=observation;
++            this.generation=generation;drawnNs=now;
++        }
++    }
++    public static void setHistogram(Histogram value) { histogram=value; }
++    public static Histogram histogram(long now) {
++        Histogram h=histogram;
++        return h!=null && h.generation==presentationGeneration() && simulating()
++                && now>=h.drawnNs && now-h.drawnNs<=500_000_000L
++                && M10RPreviewState1A.current(h.observation) ? h : null;
++    }
++    private M10RLiveView161() {}
++
++    public static void load(Context context) {
++        selectHalfPress("half_press".equals(PreferenceManager.getDefaultSharedPreferences(context)
++                .getString(KEY, "permanent")));
++    }
++    static synchronized void selectHalfPress(boolean enabled) {
++        if (halfPressOnly != enabled) {
++            halfPressOnly = enabled;
++            presentationGeneration++;
++            lastSample = null;
++        }
++    }
++    private static void button(int mask, boolean down) {
++        button(mask,down,System.nanoTime());
++    }
++    static synchronized void button(int mask, boolean down, long now) {
++        boolean before = simulating();
++        boolean start=buttons==0 && down;
++        buttons = down ? buttons | mask : buttons & ~mask;
++        if (start) {
++            pressedNs=now;retired=false;
++            candidate=M10RPreviewState1A.freshLock(now);
++        }
++        if (buttons==0) { candidate=null;retired=false; }
++        if (before != simulating()) presentationGeneration++;
++    }
++    public static void touch(boolean down) { button(TOUCH, down); }
++    public static void focusKey(boolean down) { button(HARDWARE, down); }
++    public static synchronized void releaseButtons() {
++        if (halfPressOnly && buttons != 0) presentationGeneration++;
++        buttons = 0;candidate=null;retired=false;
++    }
++    /** A fresh RAW-backed Auto decision may be locked by an explicit first pressure.
++     * It can then survive recomposition while the camera and exposure controls still match. */
++    public static final class Lock {
++        public final M10RPreviewPlan1A plan;
++        final M10RPreviewState1A.Observation source;
++        public final long acquiredNs;
++        final long identityEpoch=M10RPreviewState1A.identityEpoch161();
++        Lock(M10RPreviewPlan1A plan, M10RPreviewState1A.Observation source, long now) {
++            this.plan=plan;this.source=source;acquiredNs=now;
++        }
++        public boolean matches(Object session,String key,String controls) {
++            return source.owner==session && source.key.equals(key) && source.controls.equals(controls)
++                    && identityEpoch==M10RPreviewState1A.identityEpoch161() && M10RPreviewState1A.current(source);
++        }
++    }
++    public static synchronized Lock lock(long now) {
++        if (buttons==0 || retired || now<pressedNs) return null;
++        if (candidate!=null && !candidate.matches(candidate.source.owner,candidate.source.key,candidate.source.controls)) {
++            candidate=null;retired=true;return null;
++        }
++        if (candidate==null) candidate=M10RPreviewState1A.freshLock(now);
++        if ((buttons&HARDWARE)==0 && now-pressedNs<TOUCH_LOCK_NS) return null;
++        return candidate;
++    }
++    public static synchronized boolean awaitingLock(long now) {
++        return buttons!=0 && !retired && now>=pressedNs && now-pressedNs>=TOUCH_LOCK_NS && lock(now)==null;
++    }
++    public static boolean simulating() { return !halfPressOnly || buttons != 0; }
++    public static long presentationGeneration() { return presentationGeneration; }
++    static String mode() { return halfPressOnly ? "half_press" : "permanent"; }
++
++    static double manualScale(long targetTime, int targetIso, long deliveredTime, int deliveredIso) {
++        if (targetTime <= 0 || targetIso <= 0 || deliveredTime <= 0 || deliveredIso <= 0)
++            throw new IllegalArgumentException("positive physical exposures required");
++        return ((double) targetTime * targetIso) / ((double) deliveredTime * deliveredIso);
++    }
++
++    // The camera drives idle Auto. With manual exposure, use only a recent unmodified
++    // meter grid from the current controls to lift or lower the framing image.
++    static double framingScale(M10RPreviewState1A.Observation o, long now, long firstNs) {
++        if (!o.manual()) return Math.pow(2, -o.referenceEv);
++        M10RLiveMeterState.Snapshot grid = M10RLiveMeterState.snapshot();
++        if (!grid.valid || grid.timestampNs < firstNs || now < grid.timestampNs
++                || now - grid.timestampNs > 500_000_000L) return 1;
++        return framingGain(grid.linearIntegralMean);
++    }
++    static double framingGain(double mean) {
++        if (!Double.isFinite(mean) || mean < 0) return 1;
++        return Math.max(1.0/16, Math.min(16, .18 / Math.max(mean, .001)));
++    }
++
++    static final class Sample {
++        final M10RPreviewState1A.Observation observation;
++        final long drawnNs, identityEpoch=M10RPreviewState1A.identityEpoch161();
++        final JSONObject values;
++        Sample(M10RPreviewState1A.Observation observation, long drawnNs, JSONObject values) {
++            this.observation = observation;
++            this.drawnNs = drawnNs;
++            this.values = values;
++        }
++    }
++    static synchronized void publish(Sample sample) { lastSample = sample; }
++    static synchronized void clearSample() { lastSample = null; }
++
++    /** Freeze at admission, before autofocus, the background probe or still processing. */
++    public static synchronized JSONObject freeze(Object session, String key, String controls, long now) {
++        JSONObject out = new JSONObject();
++        try {
++            out.put("modeAtShutter", mode()).put("simulationRequestedAtAdmission", simulating());
++            Sample s = lastSample;
++            if (s == null || s.identityEpoch!=M10RPreviewState1A.identityEpoch161() || s.observation.owner != session || !s.observation.key.equals(key)
++                    || !s.observation.controls.equals(controls) || !M10RPreviewState1A.current(s.observation)) {
++                return out.put("status", "no_matching_display_sample");
++            }
++            long age = now - s.drawnNs;
++            out.put("ageMs", age / 1e6);
++            if (age < 0 || age > MAX_SAMPLE_AGE_NS) return out.put("status", "display_sample_expired");
++            return out.put("status", "measured").put("frame", s.values);
++        } catch (JSONException e) {
++            throw new IllegalStateException(e);
++        }
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveViewPixels161.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveViewPixels161.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..acf9fed422bd01d3f8edfe63ba21136a997c7712
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveViewPixels161.java
+@@ -0,0 +1,32 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import java.nio.ByteBuffer;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/** Normalized sRGB decoding for matching the same centred patch of a saved JPEG. */
++final class M10RLiveViewPixels161 {
++    private static final double[] LINEAR = new double[256];
++    static {
++        for (int i = 0; i < LINEAR.length; i++) {
++            double v = i / 255.0;
++            LINEAR[i] = v <= .04045 ? v / 12.92 : Math.pow((v + .055) / 1.055, 2.4);
++        }
++    }
++    private M10RLiveViewPixels161() {}
++    static JSONObject measure(ByteBuffer rgba, int pixels) throws JSONException {
++        double luma = 0;
++        int rSum=0, gSum=0, bSum=0, black=0, clipped=0;
++        for (int i=0; i<pixels; i++) {
++            int r=rgba.get(4*i)&255, g=rgba.get(4*i+1)&255, b=rgba.get(4*i+2)&255;
++            rSum+=r; gSum+=g; bSum+=b;
++            luma+=.2126*LINEAR[r]+.7152*LINEAR[g]+.0722*LINEAR[b];
++            if (Math.max(r,Math.max(g,b))>=254) clipped++;
++            if (Math.max(r,Math.max(g,b))<=1) black++;
++        }
++        return new JSONObject().put("meanLinearY",luma/pixels)
++                .put("meanRgb8",new org.json.JSONArray(new double[]{(double)rSum/pixels,
++                        (double)gSum/pixels,(double)bSum/pixels}))
++                .put("blackFraction",(double)black/pixels).put("anyClippedFraction",(double)clipped/pixels);
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveWhite161.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveWhite161.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b40b45521549910d01215ca94d326a4558259b54
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveWhite161.java
+@@ -0,0 +1,79 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.graphics.Rect;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import android.hardware.camera2.TotalCaptureResult;
++import android.util.Rational;
++import com.particlesdevs.photoncamera.processing.ImageFrame;
++import java.util.concurrent.RejectedExecutionException;
++import java.util.concurrent.SynchronousQueue;
++import java.util.concurrent.ThreadPoolExecutor;
++import java.util.concurrent.TimeUnit;
++
++/** Best-effort display colour from one separately identified recent RAW meter frame. */
++final class M10RLiveWhite161 {
++    static final long MAX_AGE_NS=2_500_000_000L;
++    private static final ThreadPoolExecutor WORKER = new ThreadPoolExecutor(0,1,30,TimeUnit.SECONDS,
++            new SynchronousQueue<>(),r->{Thread t=new Thread(r,"M10RLiveWhite");t.setDaemon(true);return t;});
++    private static volatile White latest;
++    private M10RLiveWhite161() {}
++    static final class White {
++        final Object session;
++        final String key,controls;
++        final long generation,identityEpoch,observedNs,timestamp;
++        final double red,blue,energy;
++        final M10RExposureNative1B.Context colour;
++        White(M10RExposureCamera1C.Input in,long observedNs,CaptureResult result,
++              M10RExposureNative1B.Context colour) {
++            this.session=in.session;key=in.cameraKey;controls=in.controlsKey;generation=in.previewGeneration4B;
++            identityEpoch=in.previewIdentity161;this.observedNs=observedNs;this.colour=colour;timestamp=colour.frameTimestampNs;
++            Rational[] neutral=result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
++            red=ratio(neutral,0);blue=ratio(neutral,2);
++            energy=(double)result.get(CaptureResult.SENSOR_EXPOSURE_TIME)*result.get(CaptureResult.SENSOR_SENSITIVITY);
++        }
++        boolean matches(M10RPreviewState1A.Observation o) {
++            if (session!=o.owner || !key.equals(o.key) || !controls.equals(o.controls)
++                    || generation!=o.generation4B || identityEpoch!=M10RPreviewState1A.identityEpoch161() || o.manual() || o.result==null
++                    || o.timestamp<timestamp || o.timestamp-timestamp>MAX_AGE_NS
++                    || o.observedNs<observedNs || o.observedNs-observedNs>MAX_AGE_NS
++                    || !Integer.valueOf(CaptureRequest.CONTROL_AWB_MODE_AUTO).equals(o.result.get(CaptureResult.CONTROL_AWB_MODE)))
++                return false;
++            Rational[] neutral=o.result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
++            return close(red,ratio(neutral,0),1.0/8) && close(blue,ratio(neutral,2),1.0/8)
++                    && close(energy,(double)o.exposureNs*o.iso,1.0/3);
++        }
++    }
++    static boolean close(double a,double b,double stops) {
++        return Double.isFinite(a) && Double.isFinite(b) && a>0 && b>0
++                && Math.abs(Math.log(a/b)/Math.log(2))<=stops;
++    }
++    private static double ratio(Rational[] neutral,int channel) {
++        if (neutral==null || neutral.length!=3 || neutral[channel]==null || neutral[1]==null) return Double.NaN;
++        return neutral[channel].doubleValue()/neutral[1].doubleValue();
++    }
++    static White forFrame(M10RPreviewState1A.Observation o) {
++        White measured=latest;
++        return measured!=null && measured.matches(o) ? measured : null;
++    }
++    static void offer(M10RExposureCamera1C.Input in,M10RExposureAndroid1C.Owned raw,
++            M10RRawBinding4A.ImageEvidence evidence,TotalCaptureResult total,CaptureResult physical,long observed) {
++        if (total==null || in.viewfinderContext==null) return;
++        try {
++            WORKER.execute(()->{
++                try {
++                    if (System.nanoTime()-observed>MAX_AGE_NS ||
++                            in.previewGeneration4B!=M10RPreviewState1A.currentGeneration4B()) return;
++                    ImageFrame frame=ImageFrame.borrowedRaw16(raw.bytes,raw.width,raw.height,raw.timestamp);
++                    frame.rawBinding4A=evidence.withConversion(frame,false,"tight_RAW16_meter_copy",
++                            new Rect(0,0,raw.width,raw.height));
++                    M10RExposureNative1B.Context colour=M10RNativeRenderer.measuredPreviewContext161(frame,
++                            in.characteristics,physical,total,total.getRequest(),in.viewfinderContext,in.cameraKey,in.contrast4B);
++                    if (colour!=null && System.nanoTime()-observed<=MAX_AGE_NS
++                            && in.previewGeneration4B==M10RPreviewState1A.currentGeneration4B())
++                        latest=new White(in,observed,physical,colour);
++                } catch (Exception | LinkageError | OutOfMemoryError ignored) { /* live Camera2 white remains available */ }
++            });
++        } catch (RejectedExecutionException ignored) { /* keep at most one RAW buffer, with no queue */ }
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index bcd8eb42d310505ea58a377d72949e476254859d..88cf3d0d334bd7de1b2b2fa7329182f0866ed68f 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -2440,6 +2440,24 @@ public final class M10RNativeRenderer {
+                         BuildConfig.M10R_COLOR_ORDER1A).withContrast(contrast);
+     }
+ 
++    static M10RExposureNative1B.Context measuredPreviewContext161(ImageFrame frame, CameraCharacteristics c,
++            CaptureResult physical, android.hardware.camera2.TotalCaptureResult total, CaptureRequest request,
++            M10RRawBinding4A.CameraContext binding, String cameraKey, M10RContrast4B.Level contrast) throws Exception {
++        JSONObject d=new JSONObject();
++        M10RRawBinding4A.append(d,frame,c,total,request,binding);
++        JSONObject source=d.optJSONObject("rawBinding4A");
++        if (source==null || !source.optBoolean("streamIdentityComplete")
++                || !"IMAGE_AND_SOURCE_RESULT_BOUND".equals(source.optString("status"))) return null;
++        M10RRawResponse2S.append(d,frame,c,physical,request);
++        M10RWbShadow3Y.append(d,frame,c,physical,request,M10_CM_A,M10_CM_D65,RENDERED_COLOR,true);
++        PreparedColour colour=preparePhotoColour(BuildConfig.M10R_PEER_PHOTO_WB,c,physical,request,d);
++        if (!colour.sourceWhite().isPeer()) return null;
++        return new M10RExposureNative1B.Context(colour.copyDisplaySourceToTargetCamera(),colour.copyCa9(),
++                colour.copyTargetToWorking(),colour.copyWorkingToOutput(),cameraKey,frame.timestamp,colour.sourceWhite())
++                .withRenderedColor(RENDERED_COLOR,BuildConfig.M10R_RENDERED_COLOR1A,BuildConfig.M10R_COLOR_ORDER1A)
++                .withContrast(contrast);
++    }
++
+     private static void appendRenderedColor(JSONObject d,M10RRenderedColor1A.Result r) throws Exception {
+         JSONObject record=new JSONObject()
+                 .put("revision",M10RRenderedColor1A.REVISION)
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColour1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColour1A.java
+index bad090c3fd3afd6fddb688f1e45be86406845ba8..b63b709d353dfa217bab18524dba1b1abcc5f33e 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColour1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewColour1A.java
+@@ -49,7 +49,7 @@ public final class M10RPreviewColour1A {
+         // reported colour metadata. Fresh physical measurements with matching
+         // submitted controls may refresh the display; build() still validates
+         // the reported curve, matrix, gains and boost. This grants no capture authority.
+-        if(o.meterEvidence&&M10RPreviewState1A.current(o)&&now>=o.observedNs
++        if((o.meterEvidence || o.manual())&&M10RPreviewState1A.current(o)&&now>=o.observedNs
+                 &&now-o.observedNs<=250_000_000L
+                 &&(!same||now-attemptedAt>=250_000_000L)&&busy.compareAndSet(false,true)) {
+             attemptedAt=now;
+@@ -74,10 +74,16 @@ public final class M10RPreviewColour1A {
+         return failed!=null&&failed.matches(o)?failed:null;
+     }
+     static Frame build(M10RPreviewState1A.Observation o)throws Exception {
+-        return build(o,x->M10RNativeRenderer.previewContext1A(x.characteristics,x.result,x.key,x.contrast4B));
++        M10RLiveWhite161.White measured=M10RLiveWhite161.forFrame(o);
++        return build(o,x->measured!=null ? measured.colour :
++                M10RNativeRenderer.previewContext1A(x.characteristics,x.result,x.key,x.contrast4B),measured);
+     }
+     interface NativeContext { M10RExposureNative1B.Context create(M10RPreviewState1A.Observation o) throws Exception; }
+     static Frame build(M10RPreviewState1A.Observation o,NativeContext factory)throws Exception {
++        return build(o,factory,null);
++    }
++    private static Frame build(M10RPreviewState1A.Observation o,NativeContext factory,
++                               M10RLiveWhite161.White measured)throws Exception {
+         CaptureResult r=o.result;
+         Integer mode=r.get(CaptureResult.TONEMAP_MODE),max=o.characteristics.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS);
+         TonemapCurve curve=r.get(CaptureResult.TONEMAP_CURVE);
+@@ -111,8 +117,8 @@ public final class M10RPreviewColour1A {
+             pixels[4*i]=(byte)(argb[i]>>>16);pixels[4*i+1]=(byte)(argb[i]>>>8);
+             pixels[4*i+2]=(byte)argb[i];pixels[4*i+3]=(byte)255;
+         }
+-        return new Frame(o,true,"native_M10R_LUT_approximate_ISP_source",pixels,
+-                M10RPreviewMath1A.inverseTexture(curves),M10RPreviewMath1A.columnMajor(undo));
++        return new Frame(o,true,measured==null ? "live_Camera2_white" : "recent_bound_RAW_photo_white_160",pixels,
++                M10RPreviewMath1A.inverseTexture(curves),M10RPreviewMath1A.columnMajor(undo),measured);
+     }
+     public static double unshape(double value){return (Math.pow(61,value)-1)/15;}
+     public static short[] cube() {
+@@ -132,8 +138,14 @@ public final class M10RPreviewColour1A {
+         final M10RSaturation saturation;
+         final long generation4B;
+         public final long observedNs;public final boolean ready;
++        final M10RLiveWhite161.White measured;
+         final byte[] pixels,inverse;final float[] undo;
+         Frame(M10RPreviewState1A.Observation o,boolean ready,String reason,byte[] pixels,byte[] inverse,float[] undo) {
++            this(o,ready,reason,pixels,inverse,undo,null);
++        }
++        Frame(M10RPreviewState1A.Observation o,boolean ready,String reason,byte[] pixels,byte[] inverse,float[] undo,
++                M10RLiveWhite161.White measured) {
++            this.measured=measured;
+             owner=o.owner;key=o.key;controls=o.controls;observedNs=o.observedNs;this.ready=ready;
+             whiteBalanceKey=o.whiteBalanceKey;
+             contrast4B=o.contrast4B;
+@@ -145,7 +157,7 @@ public final class M10RPreviewColour1A {
+         boolean matches(M10RPreviewState1A.Observation o) {
+             return o!=null&&owner==o.owner&&key.equals(o.key)&&controls.equals(o.controls)
+                     &&whiteBalanceKey.equals(o.whiteBalanceKey)&&contrast4B==o.contrast4B&&saturation==o.saturation
+-                    &&generation4B==o.generation4B;
++                    &&generation4B==o.generation4B && (measured==null || measured.matches(o));
+         }
+     }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java
+index 6a97ece8dabe62a82b458959db8c59fa1f653722..6e0c981722dd0261562b71d485c20bd356f3ef62 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java
+@@ -15,12 +15,25 @@ public final class M10RPreviewGl1A {
+     private String pendingStatus;
+     private M10RPreviewColour1A.Frame pendingColour;
+     private double pendingScale;
+-    private boolean pendingExact;
++    private boolean pendingExact, pendingSimulated, pendingSettled;
++    private long textureNs, firstIdentityNs, lastSampleNs, lastSampleRevision = -1;
++    private long boundPresentation = -1;
++    private M10RPreviewState1A.Observation identity;
++    private final ByteBuffer centre = ByteBuffer.allocateDirect(48 * 48 * 4);
+     private final M10RPreviewExposure1D exposure=new M10RPreviewExposure1D();
+     private final M10RPreviewContinuity1C continuity=new M10RPreviewContinuity1C();
+-    public void contextCreated(){textures[0]=textures[1]=0;uploaded=null;continuity.clear();exposure.clear();}
++    public void contextCreated(){
++        textures[0]=textures[1]=0;uploaded=null;continuity.clear();exposure.clear();
++        identity=null;lastSampleNs=0;M10RLiveView161.clearSample();
++    }
+     public void bind(int program,long textureTimestamp) {
+         pendingObservation=null;pendingPlan=null;pendingColour=null;pendingExact=false;
++        pendingSettled=false;textureNs=textureTimestamp;
++        long presentation=M10RLiveView161.presentationGeneration();
++        if (presentation!=boundPresentation) {
++            continuity.clear();exposure.clear();boundPresentation=presentation;
++        }
++        pendingSimulated=M10RLiveView161.simulating();
+         try {bindChecked(program,textureTimestamp);}
+         catch(RuntimeException|LinkageError|OutOfMemoryError e){
+             uploaded=null;pendingObservation=null;pendingPlan=null;continuity.clear();exposure.clear();
+@@ -35,38 +48,97 @@ public final class M10RPreviewGl1A {
+             M10RPreviewState1A.displayed(pendingObservation,pendingPlan,now,pendingStatus);
+             // An approximate display must not renew the old exact-frame grace.
+             if(pendingExact)continuity.drawn(pendingObservation,pendingColour,pendingScale,now);
++        } else {
++            if (pendingObservation!=null) M10RPreviewState1A.unavailable("sharp_draw_failed");
++            pendingObservation=null;
++            M10RLiveView161.clearSample();
+         }
+     }
++    public long drawnPresentation() { return boundPresentation; }
++    public boolean hasSimulation() { return pendingObservation!=null && pendingColour!=null && pendingSimulated; }
++    public M10RPreviewState1A.Observation drawnObservation() { return pendingObservation; }
++
++    /** Sample the sharp window framebuffer after draw and before overlays or the independent meter. */
++    public void measureCentre(int x, int y, int width, int height, boolean peaking) {
++        if (pendingObservation==null) return;
++        long now=clock.getAsLong();
++        if (lastSampleRevision==boundPresentation && now-lastSampleNs<120_000_000L) return;
++        lastSampleNs=now;lastSampleRevision=boundPresentation;
++        int side=Math.min(48, Math.max(1, Math.min(width,height)/32));
++        int left=(width-side)/2, bottom=(height-side)/2;
++        centre.clear();
++        GLES20.glReadPixels(x+left,y+bottom,side,side,GLES20.GL_RGBA,GLES20.GL_UNSIGNED_BYTE,centre);
++        if (GLES20.glGetError()!=GLES20.GL_NO_ERROR) { M10RLiveView161.clearSample(); return; }
++        M10RPreviewState1A.Observation o=pendingObservation;
++        try {
++            org.json.JSONObject sample=M10RLiveViewPixels161.measure(centre,side*side);
++            sample.put("sharpWidth",width).put("sharpHeight",height).put("sampleSide",side)
++                    .put("sampleLeft",left).put("sampleTop",height-bottom-side)
++                    .put("textureTimestampNs",textureNs).put("metadataTimestampNs",o.timestamp)
++                    .put("physicalKey",o.key).put("previewShutterNs",o.exposureNs).put("previewIso",o.iso)
++                    .put("modeDrawn",pendingColour==null ? "camera_preview" : pendingSimulated?"exposure_simulation":"framing")
++                    .put("settled",pendingSettled).put("status",pendingStatus)
++                    .put("exactTimestamp",textureNs==o.timestamp).put("scale",pendingScale)
++                    .put("focusPeaking",peaking)
++                    .put("colourSource",pendingColour==null?"camera_preview":pendingColour.reason)
++                    .put("displayedPlanId",pendingPlan==null?0:pendingPlan.id);
++            if (pendingColour!=null && pendingColour.measured!=null)
++                sample.put("colourProbeTimestampNs",pendingColour.measured.timestamp);
++            if (o.manual()) sample.put("targetShutterNs",o.manualTargetNs).put("targetIso",o.manualTargetIso);
++            else if (pendingPlan!=null) sample.put("targetShutterNs",pendingPlan.selection.exposureNs)
++                    .put("targetIso",pendingPlan.selection.iso);
++            M10RLiveView161.publish(new M10RLiveView161.Sample(o,now,sample));
++        } catch (org.json.JSONException e) { M10RLiveView161.clearSample(); }
++    }
+     private void bindChecked(int program,long textureTimestamp) {
+         int enabled=GLES20.glGetUniformLocation(program,"m10rEnabled");
+         GLES20.glUniform1i(enabled,0);
+         // Active samplers of different types must never alias unit zero, even on fallback.
+         GLES20.glUniform1i(GLES20.glGetUniformLocation(program,"m10rLut"),1);
+         GLES20.glUniform1i(GLES20.glGetUniformLocation(program,"m10rInverse"),2);
+-        M10RPreviewState1A.unavailable("preview_transform_pending");
++
+         long now=clock.getAsLong();
+         M10RPreviewState1A.Observation o=M10RPreviewState1A.forTexture(textureTimestamp,now);
+         boolean timestampMatched=o!=null;
+         if(o==null)o=M10RPreviewState1A.recentForDisplay(textureTimestamp,now);
+         if(o==null){hold(program,textureTimestamp,now,"texture_metadata_unmatched");return;}
+-        boolean exact=timestampMatched&&o.captureEvidence;
++        boolean exact=timestampMatched&&(o.captureEvidence || o.manual());
++        if (identity==null || identity.owner!=o.owner || !identity.key.equals(o.key)
++                || !identity.controls.equals(o.controls) || identity.generation4B!=o.generation4B) {
++            firstIdentityNs=now;identity=o;
++        }
+         M10RPreviewColour1A.Frame f=M10RPreviewColour1A.request(o,now);
+-        if(f==null||!f.ready){hold(program,textureTimestamp,now,f==null?"colour_pending":f.reason);return;}
++        if(f==null||!f.ready){pendingObservation=o;hold(program,textureTimestamp,now,f==null?"colour_pending":f.reason);return;}
+         applyColour(program,f);
+         M10RPreviewPlan1A p=M10RPreviewState1A.plan();
+         double scale=Math.pow(2,o.userEv-o.referenceEv);
+-        if(p!=null&&p.matches(o.owner,o.key,o.controls,now)&&p.stableReference(o.exposureNs,o.iso)) {
++        M10RLiveView161.Lock held=M10RLiveView161.lock(now);
++        boolean locked=held!=null && held.matches(o.owner,o.key,o.controls);
++        if (locked) p=held.plan;
++        if (!pendingSimulated) {
++            scale=M10RLiveView161.framingScale(o,now,firstIdentityNs);
++            pendingStatus="framing_only";
++        } else if (locked) {
++            scale=p.previewScale(o.exposureNs,o.iso);
++            pendingStatus="half_press_memory_lock";
++            if (exact) pendingPlan=p;
++        } else if (o.manual()) {
++            scale=M10RLiveView161.manualScale(o.manualTargetNs,o.manualTargetIso,o.exposureNs,o.iso);
++            pendingStatus="manual_exposure_displayed";
++        } else if(p!=null&&p.matches(o.owner,o.key,o.controls,now)&&p.stableReference(o.exposureNs,o.iso)) {
+             scale=p.previewScale(o.exposureNs,o.iso);
+             if(exact)pendingPlan=p;
+             pendingStatus=now-p.observedNs<=M10RExposure1A.MAX_AGE_NS
+                     ?"E1H_plan_displayed":"recent_plan_display_only_capture_will_recheck";
+         } else pendingStatus="M10R_colour_user_EV_waiting_for_guarded_plan";
+         double target=scale;
++        if (locked) exposure.clear();
+         scale=exposure.update(o,target,now);
+         boolean settled=M10RPreviewExposure1D.settled(scale,target);
+         if(!settled){pendingPlan=null;pendingStatus="display_only_exposure_transition";}
+         if(!exact){pendingPlan=null;pendingStatus="display_only_recent_metadata";}
+-        if(!o.captureEvidence)pendingStatus="display_only_request_EV";
++        if(!o.captureEvidence && !o.manual() && pendingSimulated)pendingStatus="display_only_request_EV";
++        pendingSettled=settled;
+         pendingObservation=o;pendingColour=f;pendingScale=scale;pendingExact=exact;
+         GLES20.glUniform1f(GLES20.glGetUniformLocation(program,"m10rExposureScale"),(float)scale);
+         GLES20.glUniform1i(enabled,1);
+@@ -76,7 +148,12 @@ public final class M10RPreviewGl1A {
+     }
+     private void hold(int program,long timestamp,long now,String reason) {
+         M10RPreviewContinuity1C.Held held=continuity.held(timestamp,now);
+-        if(held==null){M10RPreviewState1A.countFallback(reason);return;}
++        if(held==null){
++            pendingColour=null;pendingPlan=null;pendingStatus="camera_preview:"+reason;pendingScale=1;
++            M10RPreviewState1A.countFallback(reason);return;
++        }
++        pendingObservation=held.observation;pendingColour=held.colour;pendingScale=held.scale;
++        pendingStatus="display_only_metadata_grace:"+reason;
+         applyColour(program,held.colour);
+         GLES20.glUniform1f(GLES20.glGetUniformLocation(program,"m10rExposureScale"),(float)held.scale);
+         GLES20.glUniform1i(GLES20.glGetUniformLocation(program,"m10rEnabled"),1);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewMetadata1E.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewMetadata1E.java
+index 7835fc9830ff5705958abe808e93accb7b62629a..2dd7512b2dae003880eeb5dc6c368ad34576f7d3 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewMetadata1E.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewMetadata1E.java
+@@ -50,6 +50,7 @@ public final class M10RPreviewMetadata1E {
+         if(!java.util.Arrays.equals(request.get(CaptureRequest.CONTROL_AE_REGIONS),
+                 current.get(CaptureRequest.CONTROL_AE_REGIONS)))return false;
+         CaptureRequest.Key<?>[] keys={CaptureRequest.CONTROL_AE_MODE,
++                CaptureRequest.SENSOR_EXPOSURE_TIME, CaptureRequest.SENSOR_SENSITIVITY,
+                 CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,CaptureRequest.FLASH_MODE,
+                 CaptureRequest.SCALER_CROP_REGION,CaptureRequest.CONTROL_AWB_MODE,
+                 CaptureRequest.COLOR_CORRECTION_GAINS,CaptureRequest.COLOR_CORRECTION_TRANSFORM,
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
+index 14876ac47196b44763a4f0fc482fa22bbc57425d..c832f7d786010dd7ac4420391db04a054b7c8878 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
+@@ -18,7 +18,8 @@ public final class M10RPreviewState1A {
+     private static String currentControls,currentKey,currentWhiteBalanceKey;
+     private static M10RContrast4B.Level currentContrast4B;
+     private static M10RSaturation currentSaturation;
+-    private static long generation4B;
++    private static long generation4B,identityEpoch161;
++    public static synchronized long identityEpoch161() { return identityEpoch161; }
+     private static volatile M10RPreviewPlan1A plan;
+     // Display-only pairing tolerates a result arriving just after its texture. It is
+     // never used by forTexture() or by captureEligible(). Both clocks are bounded.
+@@ -90,6 +91,9 @@ public final class M10RPreviewState1A {
+         public final long timestamp,observedNs,exposureNs;
+         public final int iso;
+         public final double userEv,referenceEv;
++        public final long manualTargetNs;
++        public final int manualTargetIso;
++        public boolean manual() { return manualTargetNs > 0; }
+         public final boolean captureEvidence;
+         public final boolean meterEvidence;
+         public final String referenceEvSource;
+@@ -128,11 +132,19 @@ public final class M10RPreviewState1A {
+             whiteBalanceKey=M10RSourceWhite3N.requestKey(r==null?null:r.getRequest());
+             timestamp=ts;exposureNs=ns;iso=sensitivity;observedNs=now;
+             this.userEv=userEv;this.referenceEv=referenceEv;
++            manualTargetNs=0;manualTargetIso=0;
+             this.captureEvidence=captureEvidence;
+             meterEvidence=captureEvidence||requestMeterSeed;
+             referenceEvSource=captureEvidence?"reported_preview_EV":requestMeterSeed?"matched_request_EV":"display_only_request_EV";
+         }
+-        private Observation(Observation source,M10RContrast4B.Level contrast, M10RSaturation saturation){
++        public Observation forManual(long shutterNs, int iso) {
++            if (shutterNs <= 0 || iso <= 0 || captureEvidence || meterEvidence)
++                throw new IllegalArgumentException("manual preview ownership");
++            return new Observation(this, contrast4B, saturation, shutterNs, iso);
++        }
++        private Observation(Observation source,M10RContrast4B.Level contrast, M10RSaturation saturation,
++                            long targetNs, int targetIso){
++            manualTargetNs=targetNs;manualTargetIso=targetIso;
+             this.saturation=saturation;
+             owner=source.owner;key=source.key;controls=source.controls;whiteBalanceKey=source.whiteBalanceKey;
+             characteristics=source.characteristics;result=source.result;timestamp=source.timestamp;
+@@ -146,13 +158,14 @@ public final class M10RPreviewState1A {
+         }
+         public Observation withPhotoSettings(M10RContrast4B.Level contrast, M10RSaturation level) {
+             M10RContrast4B.Level selected=M10RContrast4B.normalized(contrast);
+-            return selected==contrast4B && level==saturation ? this : new Observation(this,selected,level);
++            return selected==contrast4B && level==saturation ? this : new Observation(this,selected,level,manualTargetNs,manualTargetIso);
+         }
+     }
+     public static synchronized void observe(Observation o) {
+         if(o.generation4B!=generation4B)return;
+         if(currentOwner!=o.owner||!o.controls.equals(currentControls)||!o.key.equals(currentKey)
+                 ||!o.whiteBalanceKey.equals(currentWhiteBalanceKey)||o.contrast4B!=currentContrast4B) {
++            identityEpoch161++;
+             frames.clear();captureReference=null;meterReference=null;plan=null;resetDiagnostics();
+             unavailable("camera_or_controls_changed");
+         }
+@@ -225,10 +238,19 @@ public final class M10RPreviewState1A {
+                 &&p.cameraKey.equals(currentKey)
+                 &&M10RContrast4B.normalized(p.report==null?null:p.report.contrast4B)==currentContrast4B)plan=p;
+     }
++    static synchronized M10RLiveView161.Lock freshLock(long now) {
++        Observation o=captureReference;
++        M10RPreviewPlan1A p=plan;
++        if (p==null || p.report==null || !current(o) || !p.matches(o.owner,o.key,o.controls,now)
++                || now<o.observedNs || now-o.observedNs>250_000_000L
++                || now<p.observedNs || now-p.observedNs>M10RExposure1A.MAX_AGE_NS
++                || !p.stableReference(o.exposureNs,o.iso)) return null;
++        return new M10RLiveView161.Lock(p,o,now);
++    }
+     public static M10RPreviewPlan1A plan(){return plan;}
+     public static synchronized void clear(Object owner) {
+         if(owner!=null&&owner!=currentOwner)return;
+-        generation4B++;
++        generation4B++;identityEpoch161++;
+         frames.clear();captureReference=null;meterReference=null;plan=null;currentOwner=null;currentControls=null;currentKey=null;currentWhiteBalanceKey=null;
+         currentContrast4B=null;
+         currentSaturation=null;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageFrame.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageFrame.java
+index 7e262ea1317f3864702edd14cd3fabaa7a8c75cf..9a9abee9e52072ec78a8cd3c625103a1cee243e6 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageFrame.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageFrame.java
+@@ -184,6 +184,15 @@ public class ImageFrame {
+         return frame;
+     }
+ 
++    /** Read-only view of a privately owned, tightly packed RAW16 meter buffer. */
++    public static ImageFrame borrowedRaw16(ByteBuffer bytes,int width,int height,long timestamp) {
++        if (width<=0 || height<=0 || timestamp<=0 || bytes.capacity()!=2L*width*height)
++            throw new IllegalArgumentException("full RAW16 buffer required");
++        ImageFrame frame=new ImageFrame();
++        frame.buffer=bytes.asReadOnlyBuffer().order(java.nio.ByteOrder.LITTLE_ENDIAN);
++        frame.width=width;frame.height=height;frame.timestamp=timestamp;
++        return frame;
++    }
+     private ImageFrame() {
+     }
+ 
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/parameters/IsoExpoSelector.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/parameters/IsoExpoSelector.java
+index 87638efdf50f34bbcc54525a1281c038f6bed05a..854deb1e15c5b22fe8c307e981922cb535bdb093 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/parameters/IsoExpoSelector.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/parameters/IsoExpoSelector.java
+@@ -76,7 +76,8 @@ public class IsoExpoSelector {
+             frozen = m10rAe1BPendingSelection;
+             m10rAe1BPendingSelection = null;
+         }
+-        ExpoPair pair = frozen != null ? frozen.pair : GenerateExpoPair(step,captureController);
++        ExpoPair pair = frozen==null && step==0 ? captureController.admittedManualExposure161() : null;
++        if (pair==null) pair=frozen!=null ? frozen.pair : GenerateExpoPair(step,captureController);
+         fullpairs.add(pair);
+         if (frozen != null) {
+             M10RAe1BState.record(frozen.decision, frozen.focalLengthMm,
+@@ -250,7 +251,15 @@ public class IsoExpoSelector {
+     }
+ 
+     private static double mpy1 = 1.0;
++    public static ExpoPair manualViewfinderPair(CaptureController controller) {
++        if (controller.getParamController().getCurrentExposureValue() <= 0)
++            throw new IllegalArgumentException("manual shutter required");
++        return generatePair(0, controller, true);
++    }
+     public static ExpoPair GenerateExpoPair(int step, CaptureController captureController) {
++        return generatePair(step, captureController, false);
++    }
++    private static ExpoPair generatePair(int step, CaptureController captureController, boolean previewOnly) {
+         if (step == -1 && CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)
+                 && m10rAe1BPendingSelection != null) {
+             return new ExpoPair(m10rAe1BPendingSelection.pair);
+@@ -445,7 +454,7 @@ public class IsoExpoSelector {
+             //HDR = true;
+         }
+ 
+-        if(step != -1) {
++        if(step != -1 && !previewOnly) {
+             if (step == 0) pairs.clear();
+             if (pairs.size() < patternSize) {
+                 Log.d(TAG, "Added pair:" + pairs.size());
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraActivity.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraActivity.java
+index 809fdc6a097603bd7d78208c4605b36675da0538..33324a98586d59388aeb98e77c879d733eb77cc0 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraActivity.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraActivity.java
+@@ -1,5 +1,7 @@
+ package com.particlesdevs.photoncamera.ui.camera;
+ 
++import com.particlesdevs.photoncamera.m10r.M10RLiveView161;
++
+ import android.Manifest;
+ import android.content.BroadcastReceiver;
+ import android.content.Context;
+@@ -381,6 +383,19 @@ public class CameraActivity extends BaseActivity {
+         int action = event.getAction();
+         int keyCode = event.getKeyCode();
+         switch (keyCode) {
++            case KeyEvent.KEYCODE_FOCUS:
++            case KeyEvent.KEYCODE_CAMERA:
++                View shutter = findViewById(R.id.shutter_button);
++                if (shutter == null || !shutter.isShown() || !shutter.isEnabled()
++                        || !com.particlesdevs.photoncamera.api.CameraMode.usesM10RStillPipeline(
++                                com.particlesdevs.photoncamera.app.PhotonCamera.getSettings().selectedMode))
++                    return super.dispatchKeyEvent(event);
++                if (keyCode == KeyEvent.KEYCODE_FOCUS) {
++                    M10RLiveView161.focusKey(action == KeyEvent.ACTION_DOWN && !event.isCanceled());
++                } else if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0 && !event.isCanceled()) {
++                    shutter.performClick();
++                }
++                return true;
+             case KeyEvent.KEYCODE_VOLUME_UP:
+             case KeyEvent.KEYCODE_VOLUME_DOWN:
+                 if (action == KeyEvent.ACTION_DOWN) {
+@@ -398,6 +413,7 @@ public class CameraActivity extends BaseActivity {
+     @Override
+     public void onWindowFocusChanged(boolean hasFocus) {
+         super.onWindowFocusChanged(hasFocus);
++        if (!hasFocus) M10RLiveView161.releaseButtons();
+         if (hasFocus) {
+             hideSystemUI();
+         }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+index 1327554288fd2297b406c09013d23d49b7bd35b4..139bc37a3629e078bc17073bfefc3c4465fe4bc4 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+@@ -19,6 +19,8 @@
+  */
+ 
+ package com.particlesdevs.photoncamera.ui.camera;
++
++import com.particlesdevs.photoncamera.m10r.M10RLiveView161;
+ import android.graphics.Bitmap;
+ import android.annotation.SuppressLint;
+ import android.app.Activity;
+@@ -490,6 +492,7 @@ public class CameraFragment extends Fragment {
+     @Override
+     public void onResume() {
+         super.onResume();
++        M10RLiveView161.load(requireContext());
+         updateSettingsBar();
+         lensZoomBarController.applyPosition(PreferenceKeys.getLensBarPosition(), true);
+         edgeBlurController.setEnabled(PreferenceKeys.isBlurViewfinderEdgesOn());
+@@ -542,6 +545,7 @@ public class CameraFragment extends Fragment {
+ 
+     @Override
+     public void onPause() {
++        M10RLiveView161.releaseButtons();
+         PhotonCamera.getGravity().unregister();
+         PhotonCamera.getGyro().unregister();
+         PhotonCamera.getSettings().saveID();
+@@ -1138,6 +1142,7 @@ public class CameraFragment extends Fragment {
+         if (iso == null) iso = captureController.mPreviewIso;
+         String shutter = live == null && fixedIso > 0 ? "—" : ExposureIndex.sec2string(ExposureIndex.time2sec(time)) + "s";
+         if (metered) {
++            if (M10RLiveView161.lock(System.nanoTime())!=null) shutter += " · AE-L";
+             int mode = PreferenceKeys.getAeMeteringStd();
+             shutter += " · " + getString(mode == 2 ? R.string.ae_metering_spot :
+                     mode == 0 ? R.string.ae_metering_center : R.string.ae_metering_average);
+@@ -1303,7 +1308,11 @@ public class CameraFragment extends Fragment {
+ 
+         // Trigger live histogram sampling if mode 2 (HUD + Histogram) is active
+         if (afDataMode == 2) {
+-            requestLiveHistogram();
++            if (captureController!=null && captureController.usesM10RLiveViewMetering()) {
++                M10RLiveView161.Histogram histogram=M10RLiveView161.histogram(System.nanoTime());
++                if (mViewfinderHudView!=null) mViewfinderHudView.setHistogramData(
++                        histogram==null?null:histogram.bins,histogram==null?1:histogram.peak,64);
++            } else requestLiveHistogram();
+         }
+     }
+ 
+@@ -1412,7 +1421,8 @@ public class CameraFragment extends Fragment {
+         final int calculatedMaxY = maxY;
+         if (mViewfinderHudView != null) {
+             mViewfinderHudView.post(() -> {
+-                mViewfinderHudView.setHistogramData(mHistData, calculatedMaxY, size);
++                if (captureController==null || !captureController.usesM10RLiveViewMetering())
++                    mViewfinderHudView.setHistogramData(mHistData, calculatedMaxY, size);
+             });
+         }
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraUIController.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraUIController.java
+index 864e5cf5f5e8d5eecabc471993ad98445b577ab0..b86e62c346bb5b2fbebdc0b049cb0f9de417bd96 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraUIController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraUIController.java
+@@ -1,5 +1,8 @@
+ package com.particlesdevs.photoncamera.ui.camera;
+ 
++import com.particlesdevs.photoncamera.m10r.M10RLiveView161;
++import com.particlesdevs.photoncamera.ui.camera.views.ExposureShutterButton;
++
+ import android.annotation.SuppressLint;
+ import android.content.Context;
+ import android.os.CountDownTimer;
+@@ -156,11 +159,13 @@ final class CameraUIController implements CameraUIEventsListener,
+ 
+     private void startTimer() {
+         if (this.shutterButton != null) {
++            M10RLiveView161.Lock exposureLock=shutterButton instanceof ExposureShutterButton
++                    ? ((ExposureShutterButton)shutterButton).clickLock() : null;
+             this.shutterButton.setHovered(true);
+             this.countdownTimer = new CountdownTimer(
+                     cameraFragment.findViewById(R.id.frameTimer),
+                     getTimerValue(this.shutterButton.getContext()) * 1000L, 1000,
+-                    this::onTimerFinished).start();
++                    exposureLock==null ? this::onTimerFinished : ()->onTimerFinished(exposureLock)).start();
+         }
+     }
+ 
+@@ -228,7 +233,9 @@ final class CameraUIController implements CameraUIEventsListener,
+         }
+     }
+ 
+-    private void onTimerFinished() {
++    private void onTimerFinished() { onTimerFinished(null); }
++
++    private void onTimerFinished(M10RLiveView161.Lock exposureLock) {
+         this.shutterButton.setHovered(false);
+         // M10-R Photo/Motion admission belongs to CaptureController. A busy meter or a
+         // rejected request must not permanently latch the shutter off.
+@@ -236,7 +243,8 @@ final class CameraUIController implements CameraUIEventsListener,
+             this.shutterButton.setActivated(false);
+             this.shutterButton.setClickable(false);
+         }
+-        cameraFragment.captureController.takePicture();
++        if (exposureLock==null) cameraFragment.captureController.takePicture();
++        else cameraFragment.captureController.takePicture(exposureLock);
+     }
+ 
+     @Override
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/ExposureShutterButton.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/ExposureShutterButton.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a7428acaee49783194e63a05126831f355357d3
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/ExposureShutterButton.java
+@@ -0,0 +1,35 @@
++package com.particlesdevs.photoncamera.ui.camera.views;
++
++import android.content.Context;
++import android.util.AttributeSet;
++import androidx.appcompat.widget.AppCompatImageButton;
++import com.particlesdevs.photoncamera.m10r.M10RLiveView161;
++
++/** Retain normal click, drag-out, cancellation and accessibility semantics. */
++public final class ExposureShutterButton extends AppCompatImageButton {
++    public ExposureShutterButton(Context context, AttributeSet attrs) { super(context, attrs); }
++
++    private M10RLiveView161.Lock releasedLock;
++    public M10RLiveView161.Lock clickLock() {
++        return releasedLock!=null ? releasedLock : M10RLiveView161.lock(System.nanoTime());
++    }
++    @Override public boolean onTouchEvent(android.view.MotionEvent event) {
++        int action=event.getActionMasked();
++        if (action==android.view.MotionEvent.ACTION_UP && isPressed() && isEnabled())
++            releasedLock=M10RLiveView161.lock(System.nanoTime());
++        else if (action==android.view.MotionEvent.ACTION_DOWN || action==android.view.MotionEvent.ACTION_CANCEL)
++            releasedLock=null;
++        boolean consumed=super.onTouchEvent(event);
++        // View may post performClick on UP. Discard the token after that callback.
++        if (action==android.view.MotionEvent.ACTION_UP) post(()->releasedLock=null);
++        return consumed;
++    }
++    @Override public void setPressed(boolean pressed) {
++        super.setPressed(pressed);
++        M10RLiveView161.touch(pressed && isEnabled());
++    }
++    @Override protected void onDetachedFromWindow() {
++        releasedLock=null;M10RLiveView161.touch(false);
++        super.onDetachedFromWindow();
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/GLPreview.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/GLPreview.java
+index f8f5f22796cb09345b6ab7c5b4bbb7b6c99c74f2..2687d6966051e7852b200de960ec9267da6bd596 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/GLPreview.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/GLPreview.java
+@@ -53,7 +53,7 @@ public class GLPreview extends GLSurfaceView {
+         handler = new Handler(Looper.getMainLooper());
+         mRenderer = new MainRenderer(this);
+ 
+-        setEGLContextClientVersion(2);
++        setEGLContextClientVersion(3); // All viewfinder shaders declare GLSL ES 3.00.
+         setRenderer(mRenderer);
+         setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MainRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MainRenderer.java
+index 51c3135dc14e98655b744471f04dde7c19d21e74..7b64f630323d232678eff6caa151d2a3dc3800b6 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MainRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MainRenderer.java
+@@ -1,5 +1,7 @@
+ package com.particlesdevs.photoncamera.ui.camera.views.viewfinder;
+ 
++import com.particlesdevs.photoncamera.m10r.M10RLiveView161;
++
+ import android.graphics.Color;
+ import android.graphics.Rect;
+ import android.graphics.RectF;
+@@ -41,6 +43,10 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
+     private int[] meterTex;
+     private ByteBuffer meterPixels;
+     private int meterFrameCounter = 0;
++    private final int[] histogramTex = new int[1], histogramFbo = new int[1];
++    private final ByteBuffer histogramPixels = ByteBuffer.allocateDirect(64*48*4);
++    private long lastHistogramNs;
++    private boolean histogramReady;
+     private static final int METER_COLS = 22;
+     private static final int METER_ROWS = 16;
+     // The existing preview vertex shader swaps texture axes. For sensor-oriented
+@@ -338,6 +344,9 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
+         m10rPreviewGl1A.bind(mSharpProgram,mSTexture.getTimestamp());
+         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+         m10rPreviewGl1A.drawn();
++        m10rPreviewGl1A.measureCentre(sharpLeft,sharpBottom,sharpWidth,sharpHeight,getPeakEnabled()!=0);
++        if (m10rPreviewGl1A.hasSimulation() && com.particlesdevs.photoncamera.settings.PreferenceKeys.getAfDataValue()==2)
++            sampleExposureHistogram(sharpLeft,sharpBottom,sharpWidth,sharpHeight);
+         if ((++meterFrameCounter % METER_EVERY_N_FRAMES) == 0) {
+             sampleM10rMeterGrid();
+         }
+@@ -552,6 +561,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
+         mProgramRetryCountdown = PROGRAM_RETRY_FRAMES;
+         ensureGlPrograms();
+         initM10rMeterFbo();
++        initExposureHistogram();
+         meterAreaSampler.reset();
+         meterFrameCounter = 0;
+ 
+@@ -704,6 +714,55 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
+         mBlurH = 0;
+     }
+ 
++    private void initExposureHistogram() {
++        GLES20.glGenTextures(1,histogramTex,0);
++        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D,histogramTex[0]);
++        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,GLES20.GL_TEXTURE_MIN_FILTER,GLES20.GL_NEAREST);
++        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,GLES20.GL_TEXTURE_MAG_FILTER,GLES20.GL_NEAREST);
++        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,GLES20.GL_TEXTURE_WRAP_S,GLES20.GL_CLAMP_TO_EDGE);
++        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,GLES20.GL_TEXTURE_WRAP_T,GLES20.GL_CLAMP_TO_EDGE);
++        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D,0,GLES20.GL_RGBA,64,48,0,
++                GLES20.GL_RGBA,GLES20.GL_UNSIGNED_BYTE,null);
++        GLES20.glGenFramebuffers(1,histogramFbo,0);
++        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER,histogramFbo[0]);
++        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER,GLES20.GL_COLOR_ATTACHMENT0,
++                GLES20.GL_TEXTURE_2D,histogramTex[0],0);
++        histogramReady=GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)==GLES20.GL_FRAMEBUFFER_COMPLETE;
++        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER,0);
++    }
++    /** Same texture, LUT and EV as the sharp draw. Exclude peaking, panels and corners. */
++    private void sampleExposureHistogram(int x,int y,int width,int height) {
++        long now=System.nanoTime();
++        if (!histogramReady || now-lastHistogramNs<120_000_000L) return;
++        lastHistogramNs=now;
++        long generation=m10rPreviewGl1A.drawnPresentation();
++        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER,histogramFbo[0]);
++        try {
++            GLES20.glViewport(0,0,64,48);
++            GLES20.glUniform1i(enablePeak,0);
++            GLES20.glUniform1f(uCornerRadius,0);
++            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP,0,4);
++            histogramPixels.clear();
++            GLES20.glReadPixels(0,0,64,48,GLES20.GL_RGBA,GLES20.GL_UNSIGNED_BYTE,histogramPixels);
++            if (GLES20.glGetError()!=GLES20.GL_NO_ERROR) return;
++            int[][] bins=new int[3][64];
++            for (int i=0; i<64*48; i++) {
++                for (int c=0;c<3;c++) bins[c][(histogramPixels.get(i*4+c)&255)/4]++;
++            }
++            int peak=1;
++            for (int[] channel : bins) for (int i=0;i<channel.length;i++) {
++                channel[i]=(int)Math.sqrt(channel[i]);peak=Math.max(peak,channel[i]);
++            }
++            M10RLiveView161.setHistogram(new M10RLiveView161.Histogram(bins,peak,
++                    m10rPreviewGl1A.drawnObservation(),generation,now));
++        } finally {
++            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER,0);
++            GLES20.glViewport(x,y,width,height);
++            GLES20.glUniform1i(enablePeak,getPeakEnabled());
++            GLES20.glUniform1f(uCornerRadius,mRoundCorners?mRoundCornerRadiusPx:0);
++        }
++    }
++
+     private void initM10rMeterFbo() {
+         meterFbo = new int[1];
+         meterTex = new int[1];
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/ViewfinderHudView.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/ViewfinderHudView.java
+index db05c557cef743bc07b7fe4047208cc91d17a71e..6eace1f9e80733a2b4d775ec426af573e245c94b 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/ViewfinderHudView.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/ViewfinderHudView.java
+@@ -1,5 +1,7 @@
+ package com.particlesdevs.photoncamera.ui.camera.views.viewfinder;
+ 
++import com.particlesdevs.photoncamera.m10r.M10RLiveView161;
++
+ import android.animation.ValueAnimator;
+ import android.content.Context;
+ import android.graphics.Canvas;
+@@ -173,7 +175,9 @@ public class ViewfinderHudView extends View {
+             drawHUD(canvas);
+         } else if (mHudMode == 2) {
+             drawHUD(canvas);
+-            drawHistogram(canvas);
++            boolean photo = com.particlesdevs.photoncamera.api.CameraMode.usesM10RStillPipeline(
++                    com.particlesdevs.photoncamera.app.PhotonCamera.getSettings().selectedMode);
++            if (!photo || M10RLiveView161.simulating()) drawHistogram(canvas);
+         }
+     }
+ 
+diff --git a/app/src/main/res/layout/layout_bottombuttons.xml b/app/src/main/res/layout/layout_bottombuttons.xml
+index d68df12cc01b0c7aab5925db2b05fee9be7a60c4..176316dd3bfc92832cc8a9671cde7934173f93f9 100644
+--- a/app/src/main/res/layout/layout_bottombuttons.xml
++++ b/app/src/main/res/layout/layout_bottombuttons.xml
+@@ -67,7 +67,7 @@
+             <!-- Background is the morphing MorphShapeDrawable in photo modes
+                  (RecordButtonDrawable in video/unlimited/raw-video modes),
+                  set in CameraUIViewImpl. -->
+-            <ImageButton
++            <com.particlesdevs.photoncamera.ui.camera.views.ExposureShutterButton
+                     android:id="@+id/shutter_button"
+                     android:layout_width="match_parent"
+                     android:layout_height="match_parent"
+diff --git a/app/src/main/res/values/m10r_live_view.xml b/app/src/main/res/values/m10r_live_view.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..650b907f11727c39fede8a2b5e703ddb62b4f3bf
+--- /dev/null
++++ b/app/src/main/res/values/m10r_live_view.xml
+@@ -0,0 +1,11 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="m10r_exposure_simulation_title">Exposure simulation</string>
++    <string-array name="m10r_simulation_labels">
++        <item>Permanent</item>
++        <item>Release button half pressed</item>
++    </string-array>
++    <string-array name="m10r_simulation_values" translatable="false">
++        <item>permanent</item><item>half_press</item>
++    </string-array>
++</resources>
+diff --git a/app/src/main/res/xml/preferences.xml b/app/src/main/res/xml/preferences.xml
+index 74d1c9664a1742de212ec37d81752a746bed5b7f..41233b533eaf59729704bb56277f1a923d03657b 100644
+--- a/app/src/main/res/xml/preferences.xml
++++ b/app/src/main/res/xml/preferences.xml
+@@ -9,6 +9,13 @@
+             android:layout="@layout/preference_category_layout"
+             android:key="@string/pref_category_general_key"
+             android:title="@string/general">
++        <androidx.preference.ListPreference
++                android:key="pref_m10r_exposure_simulation"
++                android:title="@string/m10r_exposure_simulation_title"
++                android:entries="@array/m10r_simulation_labels"
++                android:entryValues="@array/m10r_simulation_values"
++                android:defaultValue="permanent"
++                app:useSimpleSummaryProvider="true" />
+         <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference
+                 android:key="@string/pref_wide169_key"
+                 android:defaultValue="@bool/pref_wide169_default"
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161Test.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..22b78a5afb60acfb21817731569801f7ed413b50
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161Test.java
+@@ -0,0 +1,131 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.opengl.GLES20;
++import java.nio.ByteBuffer;
++import java.util.concurrent.atomic.AtomicLong;
++import org.json.JSONObject;
++import org.junit.After;
++import org.junit.Test;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++public class M10RLiveView161Test {
++    private static final long NOW=1_100_000_000L, TS=9_000_000_000L, MS=1_000_000L;
++    private final M10RPreviewPlan1ATest fixture=new M10RPreviewPlan1ATest();
++    private M10RPreviewState1A.Observation observation(String controls,long at,long time,int iso) {
++        return new M10RPreviewState1A.Observation(fixture.owner,"cam",controls,null,null,at,0,0,TS+at-NOW,time,iso);
++    }
++    private M10RPreviewPlan1A publish() {
++        M10RPreviewState1A.observe(observation("controls",NOW,10*MS,200));
++        M10RPreviewPlan1A base=fixture.plan(0,false);
++        M10RPreviewPlan1A p=new M10RPreviewPlan1A(base.id,fixture.owner,"cam","controls",base.observedNs,
++                base.completedNs,base.referenceNs,base.referenceIso,base.selection,new M10RExposureReport1C(new JSONObject()));
++        M10RPreviewState1A.publish(p);
++        return p;
++    }
++    @After public void reset() {
++        M10RLiveView161.releaseButtons();M10RLiveView161.selectHalfPress(false);
++        M10RLiveView161.setHistogram(null);M10RLiveView161.clearSample();M10RPreviewState1A.clear(null);
++    }
++
++    @Test public void deliberateHoldKeepsOriginalMeteredPairAfterReframingAndOrdinaryExpiry() {
++        M10RPreviewPlan1A p=publish();
++        M10RLiveView161.button(1,true,NOW);
++        assertNull(M10RLiveView161.lock(NOW+50*MS));
++        M10RLiveView161.Lock held=M10RLiveView161.lock(NOW+200*MS);
++        assertSame(p,held.plan);
++        long later=NOW+3_000*MS;
++        M10RPreviewState1A.observe(observation("controls",later,40*MS,200));
++        assertFalse(p.captureEligible(fixture.owner,"cam","controls",later,40*MS,200,p.id,later));
++        assertSame(held,M10RLiveView161.lock(later));
++        assertEquals(p.previewScale(10*MS,200)/4,held.plan.previewScale(40*MS,200),1e-12);
++        M10RLiveView161.button(1,false,later);
++        assertNull(M10RLiveView161.lock(later));
++    }
++    @Test public void staleOrUnstableMeterCannotStartLock() {
++        publish();
++        long later=NOW+2_000*MS;
++        M10RLiveView161.button(2,true,later);
++        assertNull(M10RLiveView161.lock(later));
++        assertTrue(M10RLiveView161.awaitingLock(later+200*MS));
++        M10RLiveView161.releaseButtons();
++        publish();
++        M10RPreviewState1A.observe(observation("controls",NOW+MS,40*MS,200));
++        M10RLiveView161.button(2,true,NOW+MS);
++        assertNull(M10RLiveView161.lock(NOW+MS));
++    }
++    @Test public void controlsRoundTripRetiresLockEvenIfUiDidNotPollBetweenChanges() {
++        publish();M10RLiveView161.button(2,true,NOW);
++        M10RLiveView161.Lock lock=M10RLiveView161.lock(NOW);
++        assertNotNull(lock);
++        M10RPreviewState1A.observe(observation("changed EV",NOW+MS,10*MS,200));
++        M10RPreviewState1A.observe(observation("controls",NOW+2*MS,10*MS,200));
++        assertFalse(lock.matches(fixture.owner,"cam","controls"));
++        assertNull(M10RLiveView161.lock(NOW+2*MS));
++    }
++    @Test public void halfPressFramingHidesHistogramAndHardwareAndTouchReleaseIndependently() {
++        var o=observation("controls",NOW,10*MS,200);M10RPreviewState1A.observe(o);
++        M10RLiveView161.selectHalfPress(true);
++        assertFalse(M10RLiveView161.simulating());
++        M10RLiveView161.button(1,true,NOW);
++        M10RLiveView161.button(2,true,NOW+MS);
++        M10RLiveView161.button(1,false,NOW+2*MS);
++        assertTrue(M10RLiveView161.simulating());
++        var h=new M10RLiveView161.Histogram(new int[3][64],1,o,M10RLiveView161.presentationGeneration(),NOW);
++        M10RLiveView161.setHistogram(h);
++        assertSame(h,M10RLiveView161.histogram(NOW+3*MS));
++        M10RLiveView161.button(2,false,NOW+4*MS);
++        assertNull(M10RLiveView161.histogram(NOW+4*MS));
++        M10RLiveView161.button(1,true,NOW+5*MS);
++        assertNull(M10RLiveView161.histogram(NOW+5*MS));
++    }
++    @Test public void manualShutterUsesStillProductAndNeverBecomesAnAutomaticMeterReference() {
++        var o=new M10RPreviewState1A.Observation(fixture.owner,"cam","manual",null,null,NOW,
++                0,0,TS,200*MS,100,false,false).forManual(1_000*MS,200);
++        M10RPreviewState1A.observe(o);
++        assertEquals(10,M10RLiveView161.manualScale(o.manualTargetNs,o.manualTargetIso,o.exposureNs,o.iso),0);
++        assertNull(M10RPreviewState1A.meterReference(fixture.owner,"cam","manual",NOW));
++        assertNull(M10RPreviewState1A.captureReference(fixture.owner,"cam","manual",NOW));
++        assertEquals(1,M10RLiveView161.framingGain(.18),1e-12);
++        assertEquals(16,M10RLiveView161.framingGain(0),0);
++    }
++    @Test public void binderUsesManualTargetOnlyWhileHalfPressedWithoutReapplyingEv() {
++        var o=new M10RPreviewState1A.Observation(fixture.owner,"cam","manual",null,null,NOW,
++                1,1,TS,200*MS,100,false,false).forManual(1_000*MS,200);
++        M10RPreviewState1A.observe(o);
++        M10RLiveView161.selectHalfPress(true);
++        var clock=new AtomicLong(NOW);
++        var colour=new M10RPreviewColour1A.Frame(o,true,"ready",new byte[4],new byte[4],new float[9]);
++        try(var gl=mockStatic(GLES20.class);var lut=mockStatic(M10RPreviewColour1A.class)) {
++            gl.when(()->GLES20.glGetUniformLocation(1,"m10rExposureScale")).thenReturn(63);
++            lut.when(()->M10RPreviewColour1A.request(eq(o),anyLong())).thenReturn(colour);
++            var renderer=new M10RPreviewGl1A(clock::get);
++            renderer.bind(1,TS);renderer.drawn();
++            assertEquals("framing_only",M10RPreviewState1A.display().status);
++            gl.verify(()->GLES20.glUniform1f(63,1f));
++            M10RLiveView161.button(2,true,NOW+MS);clock.addAndGet(MS);
++            renderer.bind(1,TS);renderer.drawn();
++            gl.verify(()->GLES20.glUniform1f(63,10f));
++            assertEquals("manual_exposure_displayed",M10RPreviewState1A.display().status);
++            assertEquals(0,M10RPreviewState1A.display().planId);
++        }
++    }
++    @Test public void actualFramebufferPatchHasLinearBrightnessAndBoundedShutterAssociation() throws Exception {
++        byte[] two={(byte)255,0,0,(byte)255,0,0,0,(byte)255};
++        JSONObject pixels=M10RLiveViewPixels161.measure(ByteBuffer.wrap(two),2);
++        assertEquals(.2126/2,pixels.getDouble("meanLinearY"),1e-12);
++        assertEquals(.5,pixels.getDouble("anyClippedFraction"),0);
++        var o=observation("controls",NOW,10*MS,200);M10RPreviewState1A.observe(o);
++        M10RLiveView161.publish(new M10RLiveView161.Sample(o,NOW,pixels));
++        assertEquals("measured",M10RLiveView161.freeze(fixture.owner,"cam","controls",NOW+80*MS).getString("status"));
++        assertEquals("no_matching_display_sample",M10RLiveView161.freeze(new Object(),"cam","controls",NOW).getString("status"));
++        assertEquals("display_sample_expired",M10RLiveView161.freeze(fixture.owner,"cam","controls",NOW+301*MS).getString("status"));
++    }
++    @Test public void sceneWhiteGateRejectsChangedTintBrightnessAndMissingInputs() {
++        assertTrue(M10RLiveWhite161.close(.50,.52,1./8));
++        assertFalse(M10RLiveWhite161.close(.50,.57,1./8));
++        assertFalse(M10RLiveWhite161.close(100,150,1./3));
++        assertFalse(M10RLiveWhite161.close(0,1,1./3));
++        assertFalse(M10RLiveWhite161.close(Double.NaN,1,1./3));
++    }
++}
