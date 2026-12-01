@@ -1,10 +1,10 @@
 # M10rCamera
 
-The current Android test build is **1.58-m10r-live-view-fixed-iso-test** (29017).
-In Photo and Motion, the Live View meter chooses the shutter speed at either Auto
-ISO or the photographer's selected ISO. The checkpoint includes the complete
-patch sequence, build instructions, exposure replay and first handset test.
-[Build and verify 1.58](experiments/live-view-158/README.md)
+The Android test build on this branch is **1.60-m10r-wb-tint-guard-test** (29019). It uses the registered RAW stream calibration to combine the M10-R selector's estimated temperature with the phone's tint for eligible Auto WB stills. The signed rebuild was tested on the Xiaomi 15 Ultra main camera in tungsten and daylight. [Reproduce the handset build](experiments/wb-guard-160/handset-build/README.md) · [White-balance implementation](experiments/wb-guard-160/README.md)
+
+The 1.59 checkpoint adds independent Low, Standard and High saturation to preview and JPEG. [Build and verify 1.59](experiments/saturation-159/README.md)
+
+The 1.58 checkpoint covers Live View metering at Auto or fixed ISO. [Build and verify 1.58](experiments/live-view-158/README.md)
 
 The [COLOURCACHE3H checkpoint](checkpoints/colourcache3h/README.md) documents
 the earlier 1.39 renderer. Earlier investigations and tools are under

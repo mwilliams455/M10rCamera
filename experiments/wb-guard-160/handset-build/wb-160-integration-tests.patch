@@ -1,0 +1,101 @@
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalanceTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhotoWhiteBalanceTest.java
+@@ -38,6 +38,17 @@
+         matrix(c, CameraCharacteristics.SENSOR_FORWARD_MATRIX1, camera, "forwardMatrix1");
+         matrix(c, CameraCharacteristics.SENSOR_FORWARD_MATRIX2, camera, "forwardMatrix2");
+         return c;
++    }
++
++    private static void assertMissingNeutralRoute(CaptureResult result, JSONObject diagnostics) throws Exception {
++        if (com.particlesdevs.photoncamera.BuildConfig.M10R_WB_TINT_GUARD160) {
++            verify(result, atLeastOnce()).get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
++            JSONObject guard = diagnostics.getJSONObject("m10rPhotoWhiteBalance").getJSONObject("tintGuard160");
++            assertFalse(guard.getBoolean("applied"));
++            assertEquals("NO_CAPTURE_RESULT_WHITE", guard.getString("reason"));
++        } else {
++            verify(result, never()).get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
++        }
+     }
+ 
+     @Test public void unregisteredPhysicalCameraSuppliesRealWhiteToJpegAndDng() throws Exception {
+@@ -80,7 +91,7 @@
+         try (var log = mockStatic(com.particlesdevs.photoncamera.util.Log.class)) {
+             var colour = M10RNativeRenderer.preparePhotoColour(true,c,result,request,diag);
+             assertEquals("APPLIED",diag.getJSONObject("m10rPhotoWhiteBalance").getString("status"));
+-            verify(result,never()).get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
++            assertMissingNeutralRoute(result, diag);
+             Object source = M10RSourceCalibration3CTest.field(colour,"source");
+             var profile = (M10RPhotoDngProfile) M10RSourceCalibration3CTest.field(source,"dngProfile");
+             assertTrue(profile.matches(timestamp,timestamp,frame));
+@@ -124,7 +135,7 @@
+                 assertEquals(diagnostics.toString(), "APPLIED", diagnostics.getJSONObject("m10rPhotoWhiteBalance").getString("status"));
+                 assertArrayEquals(expected[i], colour.copyCa9());
+                 assertTrue(colour.sourceWhite().isPeer());
+-                verify(result,never()).get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
++                assertMissingNeutralRoute(result, diagnostics);
+                 Object source = M10RSourceCalibration3CTest.field(colour,"source");
+                 M10RPhotoDngProfile profile = (M10RPhotoDngProfile) M10RSourceCalibration3CTest.field(source,"dngProfile");
+                 assertTrue(profile.matches(timestamp,timestamp,frame));
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRegisteredStreamTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRegisteredStreamTest.java
+@@ -107,6 +107,16 @@
+             assertEquals(expected.getString("solver"), trial.getString("status"));
+             assertEquals(expected.getString("status"), decision.getString("status"));
+             assertEquals(expected.getString("profileId"), decision.getString("profileId"));
++            if (com.particlesdevs.photoncamera.BuildConfig.M10R_WB_TINT_GUARD160
++                    && "APPLIED".equals(expected.getString("status"))) {
++                assertGuardedDngAndJpeg(characteristics, result, expected, trial, decision, prepared, timestamp, frameNumber);
++                // Rerun without a Camera2 neutral to exercise the original per-capture goldens below.
++                when(result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)).thenReturn(null);
++                prepared = M10RNativeRenderer.preparePhotoColour(true, characteristics, result, request, diag);
++                decision = diag.getJSONObject("m10rPhotoWhiteBalance");
++                assertEquals("APPLIED", decision.getString("status"));
++                assertFalse(decision.getJSONObject("tintGuard160").getBoolean("applied"));
++            }
+             assertArrayEquals(M10RRenderedColor1ATest.ints(expected.getJSONArray("gains")), prepared.copyCa9());
+             if (decision.getString("status").equals("BASELINE")) {
+                 assertEquals("VENDOR_CAPTURE_RESULT", decision.getString("authority"));
+@@ -137,4 +147,43 @@
+             }
+         }
+     }
++
++    private static double[] sceneUv(M10RNativeRenderer.PreparedColour colour) throws Exception {
++        Object source = M10RSourceCalibration3CTest.field(colour, "source");
++        double[] xy = (double[]) M10RSourceCalibration3CTest.field(source, "sceneXy");
++        return M10RWbTintGuard.uv(xy);
++    }
++
++    private static void assertGuardedDngAndJpeg(CameraCharacteristics characteristics, CaptureResult result,
++            JSONObject reference, JSONObject trial, JSONObject decision, M10RNativeRenderer.PreparedColour prepared,
++            long timestamp, long frameNumber) throws Exception {
++        JSONObject guard = decision.getJSONObject("tintGuard160");
++        assertTrue(guard.getBoolean("applied"));
++        double[] scale = M10RWbShadow3Y.doubles(trial.getJSONArray("sourceScaleRGB"), 3);
++        float[] originalNeutral = new float[3];
++        for (int i = 0; i < 3; i++) originalNeutral[i] = (float) reference.getJSONArray("neutral").getDouble(i);
++        var port = M10RSourceWhite3N.fromMeasuredRaw(originalNeutral, scale, timestamp, frameNumber);
++        var phone = M10RSourceWhite3N.fromCaptureResult(result).withCameraCalibration(scale);
++        var portColour = M10RNativeRenderer.prepareColour(characteristics, port, new JSONObject());
++        assertArrayEquals(M10RRenderedColor1ATest.ints(reference.getJSONArray("gains")), portColour.copyCa9());
++        var phoneColour = M10RNativeRenderer.prepareColour(characteristics, phone, new JSONObject());
++        double[][] locus = M10RWbTintGuardTest.LOCUS;
++        double[] phoneUv = sceneUv(phoneColour), actualUv = sceneUv(prepared);
++        double portMired = M10RWbTintGuard.mired(sceneUv(portColour), locus);
++        double phoneMired = M10RWbTintGuard.mired(phoneUv, locus);
++        double targetMired = Math.max(phoneMired - 12, Math.min(phoneMired + 12, portMired));
++        double actualMired = M10RWbTintGuard.mired(actualUv, locus);
++        assertEquals(targetMired, actualMired, 0.2);
++        assertEquals(M10RWbTintGuard.tint(phoneUv, phoneMired, locus),
++                M10RWbTintGuard.tint(actualUv, actualMired, locus), 0.00002);
++        assertArrayEquals(M10RRenderedColor1ATest.ints(guard.getJSONArray("guardedGainsRGB")), prepared.copyCa9());
++        Object source = M10RSourceCalibration3CTest.field(prepared, "source");
++        var profile = (M10RPhotoDngProfile) M10RSourceCalibration3CTest.field(source, "dngProfile");
++        assertTrue(profile.matches(timestamp, timestamp, frameNumber));
++        Parameters dng = mock(Parameters.class);
++        profile.apply(dng);
++        assertArrayEquals(prepared.sourceWhite().copySourceNeutral(), dng.whitePoint, 0f);
++        for (int i = 0; i < 3; i++)
++            assertEquals(decision.getJSONArray("physicalAsShotNeutral").getDouble(i), dng.whitePoint[i], 1e-7);
++    }
+ }
