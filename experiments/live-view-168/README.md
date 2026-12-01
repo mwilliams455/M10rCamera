@@ -1,6 +1,6 @@
 # M10RCam 1.68 · The level stays within a stop of the RAW
 
-**1.68-m10r-level-bound-test (29027)** follows the Xiaomi 15 Ultra recording of 1.67 on 1 December 2026. The handset check for 1.68 is pending. [Verification record](verification.json)
+**1.68-m10r-level-bound-test (29027)** follows the Xiaomi 15 Ultra recording of 1.67 on 1 December 2026. Recorded on the handset; one photo checked. [Verification record](verification.json)
 
 ## What the 1.67 recording shows
 
@@ -44,7 +44,18 @@ The user recorded 1.68 on the Xiaomi 15 Ultra 1× camera at 15:46 on 1 December 
 - **Shot and viewfinder:** the viewfinder and the HUD pair the shot takes agreed within about 0.1 stop outside transitions.
 - **Appearance:** the frames show no flare or dark hold in any of the scenes.
 - **Phone preview:** the viewfinder still differs from the phone's own preview by up to 2 stops either way. In dim light the M10-R plan uses 1/25–1/30 s while the phone's preview stays at 1/100–1/60 s.
-- **Not yet checked:** no photo with JSON was taken, so the saved exposure has not been measured against the viewfinder on 1.68.
+- **Photos:** no photo with JSON was taken during this recording. The next section covers the first one.
+
+## First handset photo
+
+The user took a photo on the 1× camera at 15:52:41 on 1 December 2026, just after panning from a hold onto the sofa, and sent its JSON and a screen recording. [Record](handset-photo-20261201-1552.json)
+
+- **The shot matched the viewfinder exactly:** 1/30 s at ISO 400.
+- **The fresh measurement at the shutter wanted a stop more:** 1/29 s at ISO 800. That is about the level of the phone's own preview, 1/100 s at ISO 2676. The viewfinder was drawn at half the phone's preview.
+- **The press came mid-transition.** During the 2-second pan the phone's ISO rose from 370 to 2676, 2.85 stops. The viewfinder rose 1.94 stops. The live reading had followed 2.05 stops of darkening since the last alignment.
+- **The bound had nothing to act on.** No RAW plan was paired during the pan. The last alignment was a settled RAW from the hold before it, which agreed with the level to 0.08 stop.
+
+So 1.68 keeps the shot and the viewfinder together, as designed. Shortly after a large scene change, both can still be a stop off the fresh measurement.
 
 ## Build
 
