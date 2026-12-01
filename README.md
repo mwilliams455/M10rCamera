@@ -1,6 +1,6 @@
 # M10rCamera
 
-The Live View test build on this branch is **1.62-m10r-live-meter-test** (29021). It takes photos with a single touchscreen tap and adapts the M9 app’s continuous meter timing to the M10-R viewfinder. The M10-R RAW meter sets the photographic exposure. [Build, exposure behavior and handset comparison](experiments/live-view-162/README.md)
+The Live View test build on this branch is **1.63-m10r-preview-settle-test** (29022). It addresses the brightness rebound seen during a window pan on 1.62, keeps the photographic meter readout steady and keeps the viewfinder active during background RAW measurements. [Build, recording measurements and handset check](experiments/live-view-163/README.md)
 
 The merged Android baseline is **1.60-m10r-wb-tint-guard-test** (29019). It uses the registered RAW stream calibration to combine the M10-R selector's estimated temperature with the phone's tint for eligible Auto WB stills. The signed rebuild was tested on the Xiaomi 15 Ultra main camera in tungsten and daylight. [Reproduce the handset build](experiments/wb-guard-160/handset-build/README.md) · [White-balance implementation](experiments/wb-guard-160/README.md)
 
