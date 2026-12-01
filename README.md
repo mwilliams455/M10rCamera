@@ -1,6 +1,8 @@
 # M10rCamera
 
-The Android test build on this branch is **1.59-m10r-saturation-test** (29018). It adds independent Low, Standard and High saturation to preview and JPEG. Standard uses the shipped 1.58 renderer. [Build and verify 1.59](experiments/saturation-159/README.md)
+The Android test build on this branch is **1.60-m10r-wb-tint-guard-test** (29019). It uses the registered RAW stream calibration to combine the M10-R selector's estimated temperature with the phone's tint for eligible Auto WB stills. The signed rebuild was tested on the Xiaomi 15 Ultra main camera in tungsten and daylight. [Reproduce the handset build](experiments/wb-guard-160/handset-build/README.md) · [White-balance implementation](experiments/wb-guard-160/README.md)
+
+The 1.59 checkpoint adds independent Low, Standard and High saturation to preview and JPEG. [Build and verify 1.59](experiments/saturation-159/README.md)
 
 The 1.58 checkpoint covers Live View metering at Auto or fixed ISO. [Build and verify 1.58](experiments/live-view-158/README.md)
 

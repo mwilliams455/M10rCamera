@@ -1,0 +1,72 @@
+{
+ "reference": {
+  "source": "darktable src/common/colorchecker.h spyder_48 (CIELab D50), commit 53c1be4; measured chart values (2016 table), batch variation not accounted for"
+ },
+ "method": "Grey patches D1-D6,E1-E6 calibrate the Camera Raw tone response (log-log interpolation); patches untoned with the DNG SDK hue-preserving RGB tone inverse in ProPhoto; reference white-balanced on its greys (Bradford) like the Leica render.",
+ "leica_vs_truth_all48": {
+  "mean_dE2000": 2.13,
+  "median_dE2000": 2.09,
+  "max_dE2000": 5.58,
+  "max_patch": "B4"
+ },
+ "global3x3": {
+  "heldout_mean_dE2000_identity": 2.57,
+  "heldout_mean_dE2000_fit": 2.62,
+  "matrix_prophoto": [
+   [
+    1.0055944506811152,
+    -0.018726222295323468,
+    0.013131771614208275
+   ],
+   [
+    0.01937427621061957,
+    0.9618535912050615,
+    0.018772132584318868
+   ],
+   [
+    -0.02297147515699671,
+    0.07162021306078967,
+    0.951351262096207
+   ]
+  ],
+  "verdict": "no improvement; not used"
+ },
+ "hue_saturation_model": {
+  "patches": 30,
+  "identity_mean_dE76": 4.51,
+  "heldout_mean_dE76_K1": 3.67,
+  "heldout_mean_dE76_K2": 4.16,
+  "trend": "greens/cyans/yellow-greens ~15-20% lower chroma, yellows ~10% lower, hue shifts within a few degrees",
+  "verdict": "modest signal; confirm with a matched phone chart before shipping"
+ },
+ "tone_calibration": {
+  "ref_Y": [
+   0.022836521879989986,
+   0.046288558460171374,
+   0.07794047360148439,
+   0.12224573194322823,
+   0.1810276740351196,
+   0.2507819755689983,
+   0.3470815768427412,
+   0.45807847418212116,
+   0.5746516493745767,
+   0.7384653963666098,
+   0.8232666868675371,
+   0.901012942159146
+  ],
+  "display_linear": [
+   0.020703333333333334,
+   0.06653666666666667,
+   0.09082,
+   0.19638666666666668,
+   0.2648433333333333,
+   0.41534333333333334,
+   0.49382,
+   0.64576,
+   0.69428,
+   0.7971066666666666,
+   0.82791,
+   0.8357133333333332
+  ]
+ }
+}

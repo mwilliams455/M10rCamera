@@ -1,0 +1,349 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 84bd2fc..49c0113 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,10 @@ android {
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29018
++        versionCode 29019
++        // WBGUARD160: Leica Auto WB temperature (capped) with the phone white's tint.
++        buildConfigField 'boolean', 'M10R_WB_TINT_GUARD160',
++                providers.gradleProperty('m10rWbTintGuard160').getOrElse('true')
+         buildConfigField 'boolean', 'M10R_UNIT_GREEN_RENDER',
+                 providers.gradleProperty('m10rUnitGreenRender').getOrElse('false')
+         buildConfigField 'boolean', 'M10R_PEER_PHOTO_WB',
+@@ -80,7 +83,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.59-m10r-saturation-test'
++        versionName '1.60-m10r-wb-tint-guard-test'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index 52334ee..bcd8eb4 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -1772,6 +1772,47 @@ public final class M10RNativeRenderer {
+                 JSONObject candidateDiagnostics = new JSONObject();
+                 PreparedColour candidate = prepareColour(characteristics, white, candidateDiagnostics);
+                 M10RPhotoWhiteBalance.verifyGains(trial.getJSONArray("targetGainsRGB"), candidate.ca9);
++                if (BuildConfig.M10R_WB_TINT_GUARD160) {
++                    // WBGUARD160: keep the selector's temperature within a cap of the
++                    // frame's phone white and take the tint from the phone white.
++                    JSONObject guard = new JSONObject().put("revision", M10RWbTintGuard.REVISION)
++                            .put("capMired", M10RWbTintGuard.DEFAULT_CAP_MIRED);
++                    decision.put("tintGuard160", guard);
++                    M10RSourceWhite3N camera = M10RSourceWhite3N.fromCaptureResult(result);
++                    if (camera == null) {
++                        guard.put("applied", false).put("reason", "NO_CAPTURE_RESULT_WHITE");
++                    } else {
++                        double[] scale = M10RWbShadow3Y.doubles(trial.getJSONArray("sourceScaleRGB"), 3);
++                        M10RSourceWhite3N phone = camera.withCameraCalibration(scale);
++                        double[] phoneXy = buildSourceModel(characteristics, phone, new JSONObject()).sceneXy;
++                        M10RWbTintGuard.Result g = M10RWbTintGuard.combine(candidate.source.sceneXy, phoneXy,
++                                M10RWbTintGuard.DEFAULT_CAP_MIRED, LOCUS);
++                        float[] guardedNeutral = calibratedNeutralForXy(characteristics, white, g.xy);
++                        M10RSourceWhite3N guarded = M10RSourceWhite3N.fromMeasuredRaw(guardedNeutral, scale,
++                                timestamp, result.getFrameNumber());
++                        JSONObject guardedDiagnostics = new JSONObject();
++                        PreparedColour guardedColour = prepareColour(characteristics, guarded, guardedDiagnostics);
++                        guard.put("applied", true)
++                                .put("leicaNeutral", json(white.copySourceNeutral()))
++                                .put("phoneNeutral", json(camera.copySourceNeutral()))
++                                .put("guardedNeutral", json(guardedNeutral))
++                                .put("leicaXy", json(candidate.source.sceneXy)).put("phoneXy", json(phoneXy))
++                                .put("guardedXy", json(g.xy))
++                                .put("leicaMired", g.leicaMired).put("phoneMired", g.phoneMired)
++                                .put("finalMired", g.finalMired).put("temperatureCapped", g.temperatureCapped)
++                                .put("leicaTintUv", g.leicaTint).put("phoneTintUv", g.phoneTint)
++                                .put("leicaGainsRGB", json(candidate.ca9)).put("guardedGainsRGB", json(guardedColour.ca9));
++                        decision.put("status", "APPLIED").put("profileId", trial.getString("profileId"))
++                                .put("sourceCalibration", trial.opt("source"))
++                                .put("sourceScaleRGB", trial.getJSONArray("sourceScaleRGB"))
++                                .put("targetKelvin", trial.getDouble("targetKelvin"))
++                                .put("targetGainsRGB", trial.getJSONArray("targetGainsRGB"))
++                                .put("renderedGainsRGB", json(guardedColour.ca9))
++                                .put("physicalAsShotNeutral", json(guardedNeutral));
++                        copyColourDiagnostics(guardedDiagnostics, diagnostics);
++                        return guardedColour;
++                    }
++                }
+                 decision.put("status", "APPLIED").put("profileId", trial.getString("profileId"))
+                         .put("sourceCalibration", trial.opt("source"))
+                         .put("sourceScaleRGB", trial.getJSONArray("sourceScaleRGB"))
+@@ -1815,6 +1856,42 @@ public final class M10RNativeRenderer {
+         return existing;
+     }
+ 
++    /**
++     * WBGUARD160: physical sensor neutral whose scene white is xy under the same
++     * calibrated source model as buildSourceModel (adapted CameraCalibration,
++     * ColorMatrix and DNG interpolation factor), solved by fixed-point iteration.
++     */
++    static float[] calibratedNeutralForXy(CameraCharacteristics c, M10RSourceWhite3N template,
++                                          double[] xy) throws Exception {
++        Integer ref1Obj = c.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1);
++        Byte ref2Obj = c.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2);
++        if (ref1Obj == null) throw new IllegalStateException("source illuminant1 missing");
++        int ref1 = ref1Obj;
++        int ref2 = ref2Obj != null ? (ref2Obj & 0xff) : ref1;
++        float[] cal1 = template.adaptCalibration(transform(c.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1)));
++        float[] cal2 = template.adaptCalibration(transform(c.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM2)));
++        float[] cm1 = transform(c.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1));
++        float[] cm2 = transform(c.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2));
++        boolean single = ref2Obj == null;
++        if (single) { cal2 = cal1; cm2 = cm1; }
++        if (!valid9(cal1) || !valid9(cal2) || !valid9(cm1) || !valid9(cm2))
++            throw new IllegalStateException("native Camera2 source calibration metadata incomplete");
++        double[] xyz = xyToXyz(xy);
++        float[] neutral = template.copySourceNeutral();
++        for (int i = 0; i < 12; i++) {
++            double factor = single ? 0.0 : Converter.findDngInterpolationFactor(ref1, ref2, cal1, cal2, cm1, cm2, neutral);
++            double[] m = lerp9(matMul(toDouble(cal1), toDouble(cm1)), matMul(toDouble(cal2), toDouble(cm2)), factor);
++            double[] n = matVec(m, xyz);
++            if (!(n[1] > 0.0) || !Double.isFinite(n[0] + n[1] + n[2]) || !(n[0] > 0.0) || !(n[2] > 0.0))
++                throw new IllegalStateException("guarded neutral invalid");
++            float[] next = {(float) (n[0] / n[1]), 1f, (float) (n[2] / n[1])};
++            boolean done = Math.abs(next[0] - neutral[0]) < 1e-6f && Math.abs(next[2] - neutral[2]) < 1e-6f;
++            neutral = next;
++            if (done) break;
++        }
++        return neutral;
++    }
++
+     private static void copyColourDiagnostics(JSONObject prepared, JSONObject destination) throws Exception {
+         for (java.util.Iterator<String> keys = prepared.keys(); keys.hasNext();) {
+             String key = keys.next();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbTintGuard.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbTintGuard.java
+new file mode 100644
+index 0000000..1845d6f
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbTintGuard.java
+@@ -0,0 +1,110 @@
++package com.particlesdevs.photoncamera.m10r;
++
++/**
++ * WBGUARD160: combine the Leica Auto WB selector's temperature with the phone's
++ * measured tint.
++ *
++ * Both whites are scene-white chromaticities from the same calibrated physical
++ * camera model. Each is split on the Leica locus table (Robertson form: mired,
++ * u, v, isotemperature slope) into a temperature and a signed distance along
++ * its isotemperature line (tint). The result keeps the selector's temperature,
++ * limited to +/- capMired around the phone white, and the phone white's tint.
++ *
++ * On three recorded 15 Ultra captures under tungsten light the selector's whites
++ * sat 0.003-0.004 uv greener than the phone white from the same frame, giving
++ * magenta neutrals; in one it was also 18 mired warmer, giving a blue cast.
++ * Empirical guard, not recovered Leica firmware behaviour.
++ */
++final class M10RWbTintGuard {
++    static final String REVISION = "M10R_WBGUARD160_LEICA_TEMPERATURE_PHONE_TINT";
++    static final double DEFAULT_CAP_MIRED = 12.0;
++
++    private M10RWbTintGuard() {}
++
++    static final class Result {
++        final double[] xy;
++        final double leicaMired, phoneMired, finalMired;
++        final double leicaTint, phoneTint;
++        final boolean temperatureCapped;
++
++        Result(double[] xy, double leicaMired, double phoneMired, double finalMired,
++               double leicaTint, double phoneTint, boolean temperatureCapped) {
++            this.xy = xy.clone();
++            this.leicaMired = leicaMired;
++            this.phoneMired = phoneMired;
++            this.finalMired = finalMired;
++            this.leicaTint = leicaTint;
++            this.phoneTint = phoneTint;
++            this.temperatureCapped = temperatureCapped;
++        }
++    }
++
++    static Result combine(double[] leicaXy, double[] phoneXy, double capMired, double[][] locus) {
++        if (!(capMired >= 0) || !Double.isFinite(capMired)) throw new IllegalArgumentException("cap");
++        double[] lu = uv(leicaXy), pu = uv(phoneXy);
++        double lm = mired(lu, locus), pm = mired(pu, locus);
++        double lt = tint(lu, lm, locus), pt = tint(pu, pm, locus);
++        double m = Math.max(pm - capMired, Math.min(pm + capMired, lm));
++        double[] xy = xy(compose(m, pt, locus));
++        return new Result(xy, lm, pm, m, lt, pt, m != lm);
++    }
++
++    /** CIE 1960 uv, the convention of the renderer's locus table. */
++    static double[] uv(double[] xy) {
++        double x = xy[0], y = xy[1], den = 1.5 - x + 6.0 * y;
++        if (!(den > 0) || !Double.isFinite(x + y)) throw new IllegalArgumentException("white_coordinate");
++        return new double[]{2.0 * x / den, 3.0 * y / den};
++    }
++
++    static double[] xy(double[] uv) {
++        double u = uv[0], v = uv[1], den = 2.0 * u - 8.0 * v + 4.0;
++        if (!(den > 0)) throw new IllegalArgumentException("white_coordinate");
++        return new double[]{3.0 * u / den, 2.0 * v / den};
++    }
++
++    /** Robertson interpolation, identical to M10RNativeRenderer.xyToTemperatureLeica. */
++    static double mired(double[] uv, double[][] locus) {
++        double u = uv[0], v = uv[1], previous = Double.NaN;
++        for (int i = 1; i < locus.length; i++) {
++            double[] r = locus[i];
++            double distance = ((v - r[2]) - (u - r[1]) * r[3]) / r[4];
++            if (distance <= 0.0) {
++                double current = -distance;
++                double f = i == 1 ? 0.0 : (previous + current > 0.0 ? current / (previous + current) : 0.5);
++                return locus[i - 1][0] * f + r[0] * (1.0 - f);
++            }
++            previous = distance;
++        }
++        return locus[locus.length - 1][0];
++    }
++
++    /** Locus point and isotemperature slope at a mired value, linearly interpolated. */
++    static double[] at(double mired, double[][] locus) {
++        if (mired <= locus[0][0]) return new double[]{locus[0][1], locus[0][2], locus[0][3]};
++        for (int i = 1; i < locus.length; i++) {
++            if (mired <= locus[i][0]) {
++                double f = (mired - locus[i - 1][0]) / (locus[i][0] - locus[i - 1][0]);
++                double[] a = locus[i - 1], b = locus[i];
++                return new double[]{a[1] + f * (b[1] - a[1]), a[2] + f * (b[2] - a[2]), a[3] + f * (b[3] - a[3])};
++            }
++        }
++        double[] e = locus[locus.length - 1];
++        return new double[]{e[1], e[2], e[3]};
++    }
++
++    /**
++     * Signed distance from the locus along the isotemperature line at that
++     * temperature, in CIE 1960 uv. Positive is the magenta side (equal to -Duv).
++     */
++    static double tint(double[] uv, double mired, double[][] locus) {
++        double[] p = at(mired, locus);
++        double n = Math.sqrt(1.0 + p[2] * p[2]);
++        return ((uv[0] - p[0]) + p[2] * (uv[1] - p[1])) / n;
++    }
++
++    static double[] compose(double mired, double tint, double[][] locus) {
++        double[] p = at(mired, locus);
++        double n = Math.sqrt(1.0 + p[2] * p[2]);
++        return new double[]{p[0] + tint / n, p[1] + tint * p[2] / n};
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbTintGuardTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbTintGuardTest.java
+new file mode 100644
+index 0000000..8425e15
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbTintGuardTest.java
+@@ -0,0 +1,107 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public class M10RWbTintGuardTest {
++    // The renderer's Leica locus table: mired, u, v, isotemperature slope, sqrt(1+slope^2).
++    static final double[][] LOCUS = {
++        {0,.18006,.26352,-.24341,1.029197954},{10,.18066,.26589,-.25479,1.031948615},{20,.18133,.26846,-.26876,1.035486329},
++        {30,.18208,.27119,-.28539,1.039926657},{40,.18293,.27407,-.30470,1.045390879},{50,.18388,.27709,-.32675,1.052029259},
++        {60,.18494,.28021,-.35156,1.059997374},{70,.18611,.28342,-.37915,1.069464690},{80,.18740,.28668,-.40955,1.080616122},
++        {90,.18880,.28997,-.44278,1.093642596},{100,.19032,.29326,-.47888,1.108749771},{125,.19462,.30141,-.58204,1.157052532},
++        {150,.19962,.30921,-.70471,1.223362654},{175,.20525,.31647,-.84901,1.311799520},{200,.21142,.32312,-1.01820,1.427140932},
++        {225,.21807,.32909,-1.21680,1.574992775},{250,.22511,.33439,-1.45120,1.762379482},{275,.23247,.33904,-1.72980,1.998051060},
++        {300,.24010,.34308,-2.06370,2.293219939},{325,.24792,.34655,-2.46810,2.662990350},{350,.25591,.34951,-2.96410,3.128240529},
++        {375,.26400,.35200,-3.58140,3.718390238},{400,.27218,.35407,-4.36330,4.476425682},{425,.28039,.35577,-5.37620,5.468411693},
++        {450,.28863,.35714,-6.72620,6.800129884},{475,.29685,.35823,-8.59550,8.653474461},{500,.30505,.35907,-11.3240,11.368068260},
++        {525,.31320,.35968,-15.6280,15.659961170},{550,.32129,.36011,-23.3250,23.346426390},{575,.32931,.36038,-40.7700,40.782262080},
++        {600,.33724,.36051,-116.450,116.454293600}};
++
++    @Test public void uvXyRoundTrip() {
++        double[] xy = {0.4476, 0.4074};
++        double[] back = M10RWbTintGuard.xy(M10RWbTintGuard.uv(xy));
++        assertEquals(xy[0], back[0], 1e-12);
++        assertEquals(xy[1], back[1], 1e-12);
++    }
++
++    @Test public void composeAndDecomposeAreInverse() {
++        for (double m : new double[]{150, 222.2, 333.3, 350, 456.7, 520}) {
++            for (double t : new double[]{-0.004, 0.0, 0.0025}) {
++                double[] uv = M10RWbTintGuard.compose(m, t, LOCUS);
++                double mm = M10RWbTintGuard.mired(uv, LOCUS);
++                assertEquals("mired at " + m + "/" + t, m, mm, 0.2);
++                assertEquals("tint at " + m + "/" + t, t, M10RWbTintGuard.tint(uv, mm, LOCUS), 2e-5);
++            }
++        }
++    }
++
++    @Test public void miredMatchesRendererTemperature() {
++        // On-locus points read back their own temperature.
++        double[] uv = M10RWbTintGuard.compose(350.0, 0.0, LOCUS);
++        assertEquals(350.0, M10RWbTintGuard.mired(uv, LOCUS), 1e-6);
++    }
++
++    @Test public void identicalWhitesAreUnchanged() {
++        double[] xy = {0.45, 0.41};
++        M10RWbTintGuard.Result r = M10RWbTintGuard.combine(xy, xy, 12, LOCUS);
++        assertFalse(r.temperatureCapped);
++        // Recomposition through the interpolated table is exact to about 1e-6 in xy.
++        assertEquals(xy[0], r.xy[0], 1e-5);
++        assertEquals(xy[1], r.xy[1], 1e-5);
++    }
++
++    @Test public void keepsLeicaTemperatureWithinCapAndPhoneTint() {
++        double[] phone = M10RWbTintGuard.xy(M10RWbTintGuard.compose(330, 0.001, LOCUS));
++        double[] leica = M10RWbTintGuard.xy(M10RWbTintGuard.compose(338, 0.004, LOCUS));
++        M10RWbTintGuard.Result r = M10RWbTintGuard.combine(leica, phone, 12, LOCUS);
++        assertFalse(r.temperatureCapped);
++        assertEquals(338, r.finalMired, 0.2);
++        double[] uv = M10RWbTintGuard.uv(r.xy);
++        assertEquals(0.001, M10RWbTintGuard.tint(uv, M10RWbTintGuard.mired(uv, LOCUS), LOCUS), 2e-5);
++    }
++
++    @Test public void capsLargeTemperatureDepartures() {
++        double[] phone = M10RWbTintGuard.xy(M10RWbTintGuard.compose(330, 0.0, LOCUS));
++        double[] warm = M10RWbTintGuard.xy(M10RWbTintGuard.compose(370, 0.0, LOCUS));
++        double[] cool = M10RWbTintGuard.xy(M10RWbTintGuard.compose(290, 0.0, LOCUS));
++        assertEquals(342, M10RWbTintGuard.combine(warm, phone, 12, LOCUS).finalMired, 1e-3);
++        assertEquals(318, M10RWbTintGuard.combine(cool, phone, 12, LOCUS).finalMired, 1e-3);
++        assertTrue(M10RWbTintGuard.combine(warm, phone, 12, LOCUS).temperatureCapped);
++    }
++
++    @Test public void recordedCapturesRegression() {
++        // Scene whites of three Xiaomi 15 Ultra main-camera captures under tungsten light, from the
++        // app's own source model (Camera2 matrices with the stream's source scale applied once).
++        // Positive tint is the magenta side; the Leica whites assumed greener light in all three.
++        // 1.52 19:20: temperatures agree, so only the tint moves to the phone's.
++        M10RWbTintGuard.Result indoor = M10RWbTintGuard.combine(
++                new double[]{0.44330264824002286, 0.4092952908927857},
++                new double[]{0.43706250259810825, 0.39960897499236075}, 12, LOCUS);
++        assertFalse(indoor.temperatureCapped);
++        assertEquals(2.7, indoor.leicaMired - indoor.phoneMired, 0.5);
++        assertTrue("Leica white assumed greener light", indoor.leicaTint < indoor.phoneTint);
++        assertEquals(0.00114, -indoor.leicaTint, 2e-4);   // independent CIE 1960 Duv
++        assertEquals(-0.00189, -indoor.phoneTint, 2e-4);
++        // 1.52 19:31: same temperature to within a mired.
++        M10RWbTintGuard.Result normal = M10RWbTintGuard.combine(
++                new double[]{0.44711235411174555, 0.41084988563472213},
++                new double[]{0.4414493763316744, 0.39932406458221903}, 12, LOCUS);
++        assertFalse(normal.temperatureCapped);
++        assertEquals(0.0, normal.leicaMired - normal.phoneMired, 1.0);
++        assertTrue(normal.leicaTint < normal.phoneTint);
++        // 1.58 18:14, tungsten-lit room: an 18-mired warmer Leica temperature is capped at 12.
++        M10RWbTintGuard.Result room = M10RWbTintGuard.combine(
++                new double[]{0.44097862401446986, 0.41008714959692405},
++                new double[]{0.42378389291447494, 0.39377398911662914}, 12, LOCUS);
++        assertTrue(room.temperatureCapped);
++        assertEquals(17.8, room.leicaMired - room.phoneMired, 0.5);
++        assertEquals(room.phoneMired + 12, room.finalMired, 1e-9);
++        assertTrue(room.leicaTint < room.phoneTint);
++    }
++
++    @Test(expected = IllegalArgumentException.class)
++    public void rejectsInvalidCap() {
++        M10RWbTintGuard.combine(new double[]{0.45, 0.41}, new double[]{0.45, 0.41}, Double.NaN, LOCUS);
++    }
++}

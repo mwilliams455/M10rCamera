@@ -1,0 +1,8 @@
+allprojects {
+    plugins.withId('com.android.application') {
+        androidComponents.finalizeDsl { app ->
+            app.packaging.jniLibs.pickFirsts.add('**/*.so')
+            app.packaging.jniLibs.keepDebugSymbols.add('**/*.so')
+        }
+    }
+}
