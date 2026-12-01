@@ -1,6 +1,6 @@
 # M10rCamera
 
-The current Live View test build is **1.66-m10r-highlight-follow-test** (29025). As in the M9 app, one steady meter level sets both the viewfinder and the shot. It is recalibrated from M10-R RAW measurements only while the phone's exposure is settled, and follows the RAW plan while a bright source entering the view clips the phone preview. [1.66 build and handset check](experiments/live-view-166/README.md) · [1.65 meter level](experiments/live-view-165/README.md)
+The current Live View test build is **1.67-m10r-settle-align-test** (29026). As in the M9 app, one steady meter level sets both the viewfinder and the shot. It is recalibrated from M10-R RAW measurements taken while the phone's exposure is settled, and follows the RAW plan while a bright source entering the view clips the phone preview. [1.67 build and handset check](experiments/live-view-167/README.md) · [1.66 highlights](experiments/live-view-166/README.md) · [1.65 meter level](experiments/live-view-165/README.md)
 
 The previous Live View build is **1.64-m10r-pan-meter-test** (29023). [1.64 pan measurements](experiments/live-view-164/README.md)
 
