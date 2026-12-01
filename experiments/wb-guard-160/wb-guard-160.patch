@@ -1,5 +1,5 @@
 diff --git a/app/build.gradle b/app/build.gradle
-index 84bd2fc..e9bb7e3 100644
+index 84bd2fc..49c0113 100644
 --- a/app/build.gradle
 +++ b/app/build.gradle
 @@ -43,7 +43,10 @@ android {
@@ -14,7 +14,7 @@ index 84bd2fc..e9bb7e3 100644
          buildConfigField 'boolean', 'M10R_UNIT_GREEN_RENDER',
                  providers.gradleProperty('m10rUnitGreenRender').getOrElse('false')
          buildConfigField 'boolean', 'M10R_PEER_PHOTO_WB',
-@@ -80,12 +83,12 @@ android {
+@@ -80,7 +83,7 @@ android {
              //noinspection ChromeOsAbiSupport
              abiFilters "arm64-v8a", "armeabi-v7a"
          }
@@ -23,11 +23,6 @@ index 84bd2fc..e9bb7e3 100644
          versionProps['VERSION_NAME'] = versionName
          proguardFiles
      }
- 
- 
-     buildTypes {
-         release {
-             minifyEnabled true
 diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
 index 52334ee..bcd8eb4 100644
 --- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
@@ -125,7 +120,7 @@ index 52334ee..bcd8eb4 100644
              String key = keys.next();
 diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbTintGuard.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbTintGuard.java
 new file mode 100644
-index 0000000..fe36106
+index 0000000..1845d6f
 --- /dev/null
 +++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RWbTintGuard.java
 @@ -0,0 +1,110 @@
@@ -141,10 +136,10 @@ index 0000000..fe36106
 + * its isotemperature line (tint). The result keeps the selector's temperature,
 + * limited to +/- capMired around the phone white, and the phone white's tint.
 + *
-+ * On recorded 15 Ultra captures the selector's whites assumed light about 0.1
-+ * stop greener than the phone white measured from the same frame, giving
-+ * magenta neutrals, and in strongly coloured scenes it moved the temperature
-+ * by up to 35 mired. Empirical guard, not recovered Leica firmware behaviour.
++ * On three recorded 15 Ultra captures under tungsten light the selector's whites
++ * sat 0.003-0.004 uv greener than the phone white from the same frame, giving
++ * magenta neutrals; in one it was also 18 mired warmer, giving a blue cast.
++ * Empirical guard, not recovered Leica firmware behaviour.
 + */
 +final class M10RWbTintGuard {
 +    static final String REVISION = "M10R_WBGUARD160_LEICA_TEMPERATURE_PHONE_TINT";
@@ -241,10 +236,10 @@ index 0000000..fe36106
 +}
 diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbTintGuardTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbTintGuardTest.java
 new file mode 100644
-index 0000000..44536ab
+index 0000000..8425e15
 --- /dev/null
 +++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWbTintGuardTest.java
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,107 @@
 +package com.particlesdevs.photoncamera.m10r;
 +
 +import org.junit.Test;
@@ -318,23 +313,33 @@ index 0000000..44536ab
 +    }
 +
 +    @Test public void recordedCapturesRegression() {
-+        // 1.52 indoor (Leica white applied): temperatures agree, the tint moves to the phone's.
++        // Scene whites of three Xiaomi 15 Ultra main-camera captures under tungsten light, from the
++        // app's own source model (Camera2 matrices with the stream's source scale applied once).
++        // Positive tint is the magenta side; the Leica whites assumed greener light in all three.
++        // 1.52 19:20: temperatures agree, so only the tint moves to the phone's.
 +        M10RWbTintGuard.Result indoor = M10RWbTintGuard.combine(
-+                new double[]{0.47618517866952725, 0.37199166328576505},
-+                new double[]{0.46942480343018766, 0.3635092591651776}, 12, LOCUS);
++                new double[]{0.44330264824002286, 0.4092952908927857},
++                new double[]{0.43706250259810825, 0.39960897499236075}, 12, LOCUS);
 +        assertFalse(indoor.temperatureCapped);
-+        assertEquals(3.0, indoor.leicaMired - indoor.phoneMired, 1.0);
-+        // Positive tint is the magenta side; the Leica white assumed greener light.
++        assertEquals(2.7, indoor.leicaMired - indoor.phoneMired, 0.5);
 +        assertTrue("Leica white assumed greener light", indoor.leicaTint < indoor.phoneTint);
-+        assertEquals(-0.0148, -indoor.leicaTint, 2e-4);   // matches an independent CIE 1960 Duv
-+        assertEquals(-0.0179, -indoor.phoneTint, 2e-4);
-+        // 1.58 yellow room: a 21-mired temperature departure is capped at 12.
-+        M10RWbTintGuard.Result yellow = M10RWbTintGuard.combine(
-+                new double[]{0.4733123057252102, 0.37242384854670385},
-+                new double[]{0.45433621342445263, 0.3578367874076146}, 12, LOCUS);
-+        assertTrue(yellow.temperatureCapped);
-+        assertEquals(21.0, yellow.leicaMired - yellow.phoneMired, 1.0);
-+        assertEquals(yellow.phoneMired + 12, yellow.finalMired, 1e-9);
++        assertEquals(0.00114, -indoor.leicaTint, 2e-4);   // independent CIE 1960 Duv
++        assertEquals(-0.00189, -indoor.phoneTint, 2e-4);
++        // 1.52 19:31: same temperature to within a mired.
++        M10RWbTintGuard.Result normal = M10RWbTintGuard.combine(
++                new double[]{0.44711235411174555, 0.41084988563472213},
++                new double[]{0.4414493763316744, 0.39932406458221903}, 12, LOCUS);
++        assertFalse(normal.temperatureCapped);
++        assertEquals(0.0, normal.leicaMired - normal.phoneMired, 1.0);
++        assertTrue(normal.leicaTint < normal.phoneTint);
++        // 1.58 18:14, tungsten-lit room: an 18-mired warmer Leica temperature is capped at 12.
++        M10RWbTintGuard.Result room = M10RWbTintGuard.combine(
++                new double[]{0.44097862401446986, 0.41008714959692405},
++                new double[]{0.42378389291447494, 0.39377398911662914}, 12, LOCUS);
++        assertTrue(room.temperatureCapped);
++        assertEquals(17.8, room.leicaMired - room.phoneMired, 0.5);
++        assertEquals(room.phoneMired + 12, room.finalMired, 1e-9);
++        assertTrue(room.leicaTint < room.phoneTint);
 +    }
 +
 +    @Test(expected = IllegalArgumentException.class)
