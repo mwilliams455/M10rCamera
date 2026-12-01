@@ -1,4 +1,4 @@
-"""Compare a 1.61 shutter-bound centre sample with its own JPEG. Requires Pillow."""
+"""Compare a shutter-bound M10-R Live View centre sample with its own JPEG. Requires Pillow."""
 import argparse
 import json
 import math
@@ -29,6 +29,18 @@ def compare(sidecar, jpeg):
     frame = view["frame"]
     result.update(sampleAgeMs=view["ageMs"], displayStatus=frame["status"],
                   displayedPlanId=frame["displayedPlanId"], colourSource=frame["colourSource"])
+    if "displayStatusAtShutter" in view:
+        result["displayStatusAtShutter"] = view["displayStatusAtShutter"]
+        result["displayedPlanAtShutter"] = view.get("displayedPlanAtShutter")
+        if "meterTiming162" in frame:
+            result["meterTiming162"] = frame["meterTiming162"]
+        if (view["displayStatusAtShutter"] != frame["status"]
+                or result["displayedPlanAtShutter"] != frame["displayedPlanId"]):
+            return dict(result, comparison="viewfinder exposure changed between the centre sample and the shutter tap")
+    target_time, target_iso = frame.get("targetShutterNs"), frame.get("targetIso")
+    delivered_time, delivered_iso = delivery.get("exposureTimeNs"), delivery.get("iso")
+    if all(isinstance(v, (int, float)) and v > 0 for v in (target_time, target_iso, delivered_time, delivered_iso)):
+        result["deliveredMinusPreviewTargetEv"] = math.log2((delivered_time * delivered_iso) / (target_time * target_iso))
     if frame["modeDrawn"] != "exposure_simulation" or not frame["settled"] or frame["focusPeaking"]:
         return dict(result, comparison="framing, transition, fallback, or focus peaking")
     if frame["status"] not in {"E1H_plan_displayed", "half_press_memory_lock", "manual_exposure_displayed"}:
