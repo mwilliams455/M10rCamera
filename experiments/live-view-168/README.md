@@ -35,6 +35,17 @@ Repeat the pan with the debug overlay on, holding for a few seconds on the monit
 - **Counters:** **A** should increase during holds. If **H** keeps climbing while **A** stays still, the phone is not being seen as settled.
 - **Photos:** one photo during a hold and one just after a pan, each with its JSON, would show the saved exposure against the viewfinder.
 
+## First handset recording
+
+The user recorded 1.68 on the Xiaomi 15 Ultra 1× camera at 15:46 on 1 December 2026: desk and monitor, doorway, room with the window, sofa, the ceiling lamp and the TV. [Trace](handset-recording-20261201-1546.json)
+
+- **RAW gap:** stayed within ±1 stop throughout, with a median of 0. In 1.67 the median was +0.9 and the peak +2.4. It touched the ±1 bound in 22% of readable samples.
+- **Counters:** by 15 s the overlay read **A4 H5 B2**: four settled alignments, five RAWs held while the phone moved, and two bounds.
+- **Shot and viewfinder:** the viewfinder and the HUD pair the shot takes agreed within about 0.1 stop outside transitions.
+- **Appearance:** the frames show no flare or dark hold in any of the scenes.
+- **Phone preview:** the viewfinder still differs from the phone's own preview by up to 2 stops either way. In dim light the M10-R plan uses 1/25–1/30 s while the phone's preview stays at 1/100–1/60 s.
+- **Not yet checked:** no photo with JSON was taken, so the saved exposure has not been measured against the viewfinder on 1.68.
+
 ## Build
 
 ```sh
