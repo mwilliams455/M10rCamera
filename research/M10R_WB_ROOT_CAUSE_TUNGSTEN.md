@@ -53,6 +53,18 @@ Three photographs were taken outdoors under an overcast sky on 1 December 2026 w
 
 The 1.60 neutrals are within about 3 ΔE of grey and lean slightly cool, as expected under overcast skylight. The last column applies the selector's own white to a surface that 1.60 renders grey, through the frame's recorded forward matrix. It shows the same magenta-blue signature as indoors, at a smaller size. The JPEG measurements use full-resolution 12 MP files.
 
+## Tungsten check with 1.60
+
+Two indoor photographs were taken with the 29019 handset build on 1 December 2026. In both, the Leica selector was applied and `tintGuard160.applied` is true. Neither temperature was capped.
+
+| Capture | Light | EV100 | Leica white | Phone white | 1.60 whites in the JPEG (a\*, b\*) | Leica white alone, estimated |
+|---|---|---:|---|---|---|---|
+| 09:56, cat and white duvet | Tungsten | 4.3 | 2,917 K, tint −0.0005 | 2,910 K, tint +0.0047 | Duvet −0.6 to +0.8, +12 to +16 | a\* +4.5, b\* −9.8 |
+| 11:39, sunflowers | Window daylight with room light | 7.0 | 4,068 K, tint +0.0001 | 4,034 K, tint +0.0020 | Vase and frame in shade +1.9 to +2.8, +12; window-lit sill +0.7, +2.6 | a\* +1.4, b\* −1.9 |
+
+- **The magenta is gone.** At 09:56 the selector's temperature matched the phone's to within 1 mired. Its white was 0.005 uv greener, the largest offset recorded. The guard replaced only the tint, and the duvet has no magenta: a\* −0.6 to +0.8. Without it the duvet would have had a strong magenta-blue cast.
+- **Warmth is now the open question.** The duvet renders warm, at b\* +12 to +16, because the selector and the phone both put the light at about 2,915 K. The user's earlier manual white balance on a white duvet gave b\* +4. How much warmth to keep under tungsten is a temperature question, separate from the tint fault. The selector's search also ends at illuminant A (2,856 K): this frame sat at index 123 of 128, so it cannot assume a lamp much warmer than that.
+
 ## Fix
 
 Build 1.60 keeps the selector's temperature within 12 mired of the phone's white and takes the phone's tint. It leaves the colour conversion unchanged. Host replay predicts:
@@ -66,6 +78,7 @@ If the photographed result still looks cool, the next step is to use the phone's
 
 - **Tested device:** the Xiaomi 15 Ultra 1× main camera only.
 - **Handset result:** the signed 1.60 rebuild on main (29019, SHA-256 `57c0223e…ff19`) has the same white-balance patch, built with the 1.59 native libraries and assets. [Build record](../experiments/wb-guard-160/handset-build/README.md) The user reviewed two tungsten and eleven outdoor captures with it and reported that the colour issue appears to be resolved. Three of the outdoor captures were measured above.
-- **Still to measure:** a 1.60 photograph of the tungsten-lit room, to check whether the 12-mired cap leaves the predicted slight blue.
+- **Measured with 1.60:** three overcast daylight photographs, one tungsten photograph and one with mixed window and room light, all above.
+- **Still to measure:** a 1.60 photograph of the 18:14 tungsten-lit room, to check whether the 12-mired cap leaves the predicted slight blue.
 - **Separate test APK:** the independently compiled 1.60 APK (`9814cf92…0036`) has not been run on a phone.
 - **Not yet tested:** the phone's other cameras; other phone models.
