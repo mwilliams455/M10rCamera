@@ -1,0 +1,828 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index db8d370..b4718df 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29023
++        versionCode 29024
+         // WBGUARD160: Leica Auto WB temperature (capped) with the phone white's tint.
+         buildConfigField 'boolean', 'M10R_WB_TINT_GUARD160',
+                 providers.gradleProperty('m10rWbTintGuard160').getOrElse('true')
+@@ -83,7 +83,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.64-m10r-pan-meter-test'
++        versionName '1.65-m10r-meter-level-test'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 98cf128..03774f0 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -4461,8 +4461,27 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         if(!m10rAuto1C()||mImageReaderRaw==null||mPreviewRequestBuilder==null)return null;
+         M10RLiveView161.Lock held=M10RLiveView161.lock(System.nanoTime());
+         if (held!=null && held.matches(mCaptureSession,m10rCameraKey1A(),m10rControls1C())) return held.plan.selection;
+-        var lastMetered=M10RPreviewState1A.hudPlan(mCaptureSession,m10rCameraKey1A(),m10rControls1C(),System.nanoTime());
+-        return lastMetered==null ? null : lastMetered.selection;
++        long now=System.nanoTime();
++        var lastMetered=M10RPreviewState1A.hudPlan(mCaptureSession,m10rCameraKey1A(),m10rControls1C(),now);
++        if(lastMetered==null)return null;
++        // METERLEVEL165: the readout names the pair the shot will take, the displayed level.
++        double shown=M10RLiveView161.displayedProduct165(M10RLiveView161.freeze(mCaptureSession,
++                m10rCameraKey1A(),m10rControls1C(),now));
++        var limits=m10rLevelLimits165();
++        if(shown<=0||limits==null)return lastMetered.selection;
++        try{return com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.retarget(lastMetered.selection,shown,limits);}
++        catch(RuntimeException e){return lastMetered.selection;}
++    }
++    private com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.Limits m10rLevelLimits165(){
++        if(mCameraCharacteristics==null||paramController==null)return null;
++        android.util.Range<Long> ns=mCameraCharacteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
++        android.util.Range<Integer> isos=mCameraCharacteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
++        if(ns==null||isos==null)return null;
++        try{
++            return new com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.Limits(ns.getLower(),ns.getUpper(),
++                    isos.getLower(),isos.getUpper(),mCameraCharacteristics.get(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY),
++                    (int)paramController.getCurrentISOValue());
++        }catch(IllegalArgumentException e){return null;}
+     }
+     public void resetM10RSpotMeteringPoint(){
+         m10rSpot1U=new double[]{.5,.5};
+@@ -4918,6 +4937,32 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         }
+     }
+ 
++    /** METERLEVEL165: the photograph takes the exposure the viewfinder showed at admission,
++     * as the M9 meter timing captures its displayed energy. Locks, manual exposure, the timing
++     * switch off and frames drawn before the meter had a level keep their own selection. */
++    private com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.Selection m10rViewfinderLevel165(
++            com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.Selection e1c,M10RShotContrast4B settings,
++            org.json.JSONObject payload) {
++        double shown=com.particlesdevs.photoncamera.m10r.M10RLiveView161.displayedProduct165(settings.liveView);
++        if(shown<=0||e1c==null||!e1c.apply||e1c.manualBypass)return e1c;
++        var limits=m10rLevelLimits165();
++        if(limits==null)return e1c;
++        try{
++            var shot=com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.retarget(e1c,shown,limits);
++            payload.put("meterLevel165",new org.json.JSONObject()
++                    .put("revision",com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.LEVEL_REVISION)
++                    .put("applied",shot!=e1c).put("displayedExposureProductNsIso",shown)
++                    .put("selectionBeforeExposureNs",e1c.exposureNs).put("selectionBeforeIso",e1c.iso)
++                    .put("selectedExposureNs",shot.exposureNs).put("selectedIso",shot.iso)
++                    .put("shotMinusSelectionEv",Math.log((double)shot.exposureNs*shot.iso/((double)e1c.exposureNs*e1c.iso))/Math.log(2))
++                    .put("shotMinusDisplayedEv",Math.log((double)shot.exposureNs*shot.iso/shown)/Math.log(2)));
++            return shot;
++        }catch(RuntimeException|org.json.JSONException e){
++            try{payload.put("meterLevel165",new org.json.JSONObject().put("applied",false).put("reason",String.valueOf(e.getMessage())));}
++            catch(org.json.JSONException ignored){}
++            return e1c;
++        }
++    }
+     private void captureStillPicturePrepared1C(
+             com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.Selection e1c,
+             com.particlesdevs.photoncamera.m10r.M10RExposureReport1C report) {
+@@ -4942,6 +4987,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 if (!payload.has("exposureDecision161")) payload.put("exposureDecision161","manual_shutter");
+                 report=new com.particlesdevs.photoncamera.m10r.M10RExposureReport1C(payload,frozenContrast4B)
+                         .withSaturation(settings.saturation);
++                e1c=m10rViewfinderLevel165(e1c,settings,payload);
++                if(payload.has("meterLevel165"))
++                    report=new com.particlesdevs.photoncamera.m10r.M10RExposureReport1C(payload,frozenContrast4B)
++                            .withSaturation(settings.saturation);
+             }
+             if (null == mCameraDevice) {
+                 throw new IllegalStateException("Camera closed before capture");
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureCapture1B.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureCapture1B.java
+index 7415607..845201f 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureCapture1B.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureCapture1B.java
+@@ -63,6 +63,32 @@ public final class M10RExposureCapture1B {
+      * reference permits user-EV-only fallback. Missing reference -> no new allocation;
+      * the caller must retain its physical preview request, NOT fall through to old +MFM.
+      */
++    public static final String LEVEL_REVISION="M10R_METERLEVEL165_CAPTURE";
++    /**
++     * METERLEVEL165: give the photograph the photographic exposure the viewfinder showed at
++     * the shutter, as the M9 meter timing captures its displayed energy. The same A-mode
++     * oracle, reference, ISO ceiling and physical limits as s allocate the new product, so
++     * only the exposure product moves. Returns s unchanged when it has no automatic
++     * allocation or the difference is below 1/24 EV.
++     */
++    public static Selection retarget(Selection s,double targetProduct,Limits lim){
++        if(s==null||!s.apply||s.manualBypass||s.allocation==null||!s.allocation.valid||lim==null
++                ||!(targetProduct>0)||!Double.isFinite(targetProduct))return s;
++        double basis=s.targetExposureProduct>0?s.targetExposureProduct:(double)s.exposureNs*s.iso;
++        double delta=Math.log(targetProduct/basis)/Math.log(2);
++        if(!Double.isFinite(delta)||Math.abs(delta)<1.0/24)return s;
++        M10RAe1BPolicy.Decision a=s.allocation;
++        M10RAe1BPolicy.Decision d=M10RAe1BPolicy.solve(a.previewExposureNs,a.previewIso,a.aperture,
++                a.focalLength35mm,a.exposureCorrectionEv+delta,100,50000);
++        if(d==null||!d.valid||d.oracle==null)return s;
++        double brightCorrection=d.oracle.tvQ8==M10RAeOracle.TV_MAX_Q8
++                && !d.oracle.autoIsoActivated && d.oracle.dEvQ8>0 ? -d.oracle.dEv() : 0;
++        int ceiling=s.autoIsoCeiling>0?s.autoIsoCeiling:lim.maxIso;
++        M10RPhoneExposure2U.Result phone=M10RPhoneExposure2U.allocate(d,lim.minNs,lim.maxNs,lim.minIso,
++                lim.fixedIso==0?ceiling:lim.maxIso,lim.fixedIso);
++        return new Selection(s.plan,d,true,false,s.fallback,phone.physicalClamped,phone.exposureNs,phone.iso,
++                s.appliedAutoEv,phone.residualEv,ceiling,s.verifiedRawIso,brightCorrection,phone.targetProduct,phone);
++    }
+     public static Selection select(M10RExposure1A.Probe probe,M10RExposure1A.Request r,Reference fallback,Limits lim){
+         if(lim==null)throw new IllegalArgumentException("physical ranges required");
+         M10RExposure1A.Plan p=M10RExposure1A.prepare(probe,r);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java
+index a280740..6b91da3 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java
+@@ -5,13 +5,24 @@ import java.util.Arrays;
+ import org.json.JSONException;
+ import org.json.JSONObject;
+ 
+-/** GL-thread relative scene meter and exposure glide. Absolute exposure comes from the M10-R. */
++/** GL-thread live meter and exposure glide (METERLEVEL165).
++ * Each reading is the photographic exposure the M10-R meter would ask for, up to one
++ * constant: log2(shutter x ISO / green) in the selected mode's weighting, plus the
++ * Multi-Field correction computed from the same grid. It does not move when the phone's
++ * own AE changes, because the frame's exposure cancels. The constant is learned from M10-R
++ * RAW measurements taken while the phone's exposure was settled, as the M9 meter timing
++ * aligns its offset (3.56, 3.57). Absolute exposure still comes from the M10-R. */
+ final class M10RLiveMeterTiming162 {
+     static final long PERIOD_NS=250_000_000L;
+     static final long MAX_ANCHOR_DISTANCE_NS=350_000_000L, GAP_NS=1_000_000_000L;
+     static final double DEADBAND_EV=25.0/256.0, BIG_CHANGE_EV=2.0;
+-    // Display prediction tolerance between RAW measurements, distinct from the meter's deadband.
+-    static final double TRACKING_BAND_EV=1.0/3;
++    // A RAW measurement calibrates the live level only when the phone's physical exposure
++    // around it moved by less than this, matching the plan's own stable-reference test.
++    static final double SETTLED_EV=1.0/6;
++    static final long SETTLED_WINDOW_NS=4*PERIOD_NS;
++    // Per settled RAW (about one or two a second): about a 3 s time constant, or half the gap.
++    static final double SLOW_ALIGN=.25, FAST_ALIGN=.5, FAST_ALIGN_EV=1.0;
++    static final String REVISION="M10R_METERLEVEL165";
+     private static final double LOG2=Math.log(2);
+     private final double[] history=new double[4];
+     private final ArrayDeque<Reading> readings=new ArrayDeque<>(16);
+@@ -24,28 +35,39 @@ final class M10RLiveMeterTiming162 {
+     private long anchorDistanceNs=-1;
+     private double sceneDelta=Double.NaN, meterReferenceEv=Double.NaN, latestGreen=Double.NaN;
+     private long placementPlanId;
+-    private double anchorSceneEv, anchorCameraEv, anchorPhotoEv;
+-    private double supportedPhotoEv=Double.NaN;
+-    private boolean anchorDrawnExposure, lastDrawClamped;
+-    private double lastDrawnEv;
++    private double lastDrawnEv=Double.NaN;
+     private int agreeingReadings;
+     private double agreementReferenceEv;
+     private long lastMovementSensorNs;
+     private String followSource="waiting";
+     private int placementUpdates;
++    private double offsetEv=Double.NaN;
++    private long alignedPlanId, seenPlanId, heldPlanId;
++    private int alignments, heldUnsettled, heldAmbiguous;
++    private String lastAlignment="none";
++    private double lastCandidateEv=Double.NaN;
+ 
+     private static final class Reading {
+         final long sensorNs;
+-        final double rawEv;
+-        Reading(long sensorNs,double rawEv) { this.sensorNs=sensorNs;this.rawEv=rawEv; }
++        final double rawEv, cameraEv;
++        final int aeState;
++        Reading(long sensorNs,double rawEv,double cameraEv,int aeState) {
++            this.sensorNs=sensorNs;this.rawEv=rawEv;this.cameraEv=cameraEv;this.aeState=aeState;
++        }
+     }
+ 
++    /** Identity, lens or presentation change: forget the learned level as well. */
+     void clear() {
++        clearReadings();
++        offsetEv=Double.NaN;alignedPlanId=seenPlanId=heldPlanId=0;alignments=heldUnsettled=heldAmbiguous=0;
++        lastAlignment="none";lastCandidateEv=Double.NaN;
++    }
++    /** A gap in readings: keep the learned level, as M9 3.57 keeps its offset across fallbacks. */
++    private void clearReadings() {
+         readings.clear();lastVoteNs=lastSensorNs=fallbackAtNs=0;
+         votes=holds=jumps=0;startEv=Double.NaN;source="waiting";
+         anchorDistanceNs=-1;sceneDelta=meterReferenceEv=latestGreen=Double.NaN;
+         placementPlanId=0;placementUpdates=0;followSource="waiting";
+-        supportedPhotoEv=Double.NaN;anchorDrawnExposure=false;lastDrawClamped=false;
+         agreeingReadings=0;lastMovementSensorNs=0;
+     }
+     static double log2(double value) { return Math.log(value)/LOG2; }
+@@ -69,26 +91,31 @@ final class M10RLiveMeterTiming162 {
+         return weights>0 ? sum/weights : Double.NaN;
+     }
+ 
+-    // Only the provisional multi-field movement estimate uses the middle half of the
+-    // grid. A small bright screen or a strip of window can enter without moving the
+-    // majority of the room. The RAW photographic meter still sees the complete field.
++    // The base the M10-R photo plan scales from: the full field for Multi-Field (the phone
++    // reference it corrects), the Integral mask for centre-weighted and the selected spot.
++    // 1.64 trimmed Multi-Field to the middle half, so a monitor or window leaving the frame
++    // moved the photo meter and the phone but not the live reading.
+     static double relativeGreen(double[] cells,M10RMetering1U.Config meter) {
+-        if (meter==null || meter.mode!=M10RMetering1U.Mode.MULTI_FIELD)
+-            return selectedMean(cells,meter);
+-        if (cells==null || cells.length!=22*16) return Double.NaN;
+-        double[] ranked=cells.clone();
+-        Arrays.sort(ranked);
+-        if (!(ranked[0]>=0 && ranked[ranked.length-1]<=1)) return Double.NaN;
+-        int trim=ranked.length/4;
+-        double sum=0;
+-        for (int i=trim;i<ranked.length-trim;i++) sum+=ranked[i];
+-        return sum/(ranked.length-2*trim);
++        return selectedMean(cells,meter);
++    }
++
++    /** The Multi-Field correction the photo plan applies, evaluated on the live grid. */
++    static double multiFieldEv(double[] cells,M10RMetering1U.Config meter) {
++        if (meter==null || meter.mode!=M10RMetering1U.Mode.MULTI_FIELD) return 0;
++        M10RMfm1B.Decision d=M10RMfm1B.evaluate(cells);
++        return d.valid && Double.isFinite(d.recommendedEv) ? d.recommendedEv : 0;
+     }
+ 
+     /** Reconstruct a relative sensor-green signal before display WB, boost and tone.
+      * Only the exact frame's metadata may decode these sensor-oriented OES samples. */
+     static double sensorGreen(int[] rgb,M10RPreviewState1A.Observation o) {
+-        if (rgb==null || rgb.length!=22*16 || o.timingMeter==null) return Double.NaN;
++        double[] reading=sensorReading(rgb,o);
++        return reading==null ? Double.NaN : reading[0];
++    }
++
++    /** {selected green, Multi-Field correction EV}, or null without a usable linear response. */
++    static double[] sensorReading(int[] rgb,M10RPreviewState1A.Observation o) {
++        if (rgb==null || rgb.length!=22*16 || o.timingMeter==null) return null;
+         try {
+             M10RPreviewColour1A.InputTransform input=M10RPreviewColour1A.InputTransform.read(o);
+             double[][] green=new double[3][256];
+@@ -101,19 +128,26 @@ final class M10RLiveMeterTiming162 {
+                 signal[i]=Math.max(0,Math.min(1,green[0][red]+green[1][g]+green[2][blue]));
+             }
+             // A largely clipped meter area lacks a usable linear response.
+-            return selectedMean(clipped,o.timingMeter)>=.5 ? Double.NaN : relativeGreen(signal,o.timingMeter);
++            if (selectedMean(clipped,o.timingMeter)>=.5) return null;
++            double selected=relativeGreen(signal,o.timingMeter);
++            return Double.isFinite(selected) ? new double[]{selected,multiFieldEv(signal,o.timingMeter)} : null;
+         } catch (RuntimeException incompleteMetadata) {
+-            return Double.NaN;
++            return null;
+         }
+     }
+ 
+     // In a stationary scene, a HAL doubling of physical exposure also doubles the reconstructed green signal.
+     boolean observe(long sensorNs,long now,long shutterNs,int iso,double green) {
++        return observe(sensorNs,now,shutterNs,iso,green,0,-1);
++    }
++    /** meterEv: the mode's own correction (Multi-Field); aeState: CONTROL_AE_STATE or -1. */
++    boolean observe(long sensorNs,long now,long shutterNs,int iso,double green,double meterEv,int aeState) {
+         if (sensorNs<=0 || now<=0 || shutterNs<=0 || iso<=0
+-                || !(green>.003 && green<.97) || sensorNs<=lastSensorNs
++                || !(green>.003 && green<.97) || !Double.isFinite(meterEv) || sensorNs<=lastSensorNs
+                 || (lastVoteNs!=0 && (now<lastVoteNs || now-lastVoteNs<PERIOD_NS))) return false;
+-        if (lastVoteNs!=0 && now-lastVoteNs>GAP_NS) clear();
+-        double raw=log2((double)shutterNs*iso/green);
++        if (lastVoteNs!=0 && now-lastVoteNs>GAP_NS) clearReadings();
++        double camera=log2((double)shutterNs*iso);
++        double raw=camera-log2(green)+meterEv;
+         if (readings.isEmpty() || Math.abs(raw-agreementReferenceEv)>=DEADBAND_EV) {
+             if (!readings.isEmpty()) lastMovementSensorNs=sensorNs;
+             agreementReferenceEv=raw;
+@@ -132,7 +166,7 @@ final class M10RLiveMeterTiming162 {
+             else holds++;
+         }
+         if (readings.size()==16) readings.removeFirst();
+-        readings.addLast(new Reading(sensorNs,raw));
++        readings.addLast(new Reading(sensorNs,raw,camera,aeState));
+         lastVoteNs=now;lastSensorNs=sensorNs;latestGreen=green;votes++;
+         return true;
+     }
+@@ -187,39 +221,70 @@ final class M10RLiveMeterTiming162 {
+         return lastMovementSensorNs>0 && rawSensorNs<lastMovementSensorNs;
+     }
+ 
+-    /** Hold absolute photographic energy when the phone moves exposure on a steady subject.
+-     * When subject and phone agree on a step, allow up to a third stop beyond their shared
+-     * movement. Only a settled RAW may replace the reference during an ongoing pan. */
++    /** The phone's exposure was settled around a RAW: over the second before it and the next
++     * reading, its physical exposure stayed within SETTLED_EV, matched the plan's reference
++     * and reported no AE search. A slow phone ramp moves only a little per reading, so the
++     * whole second is compared, not neighbouring frames. */
++    private boolean phoneSettledAt(M10RPreviewPlan1A p) {
++        long at=p.meterSensorTimestampNs;
++        double reference=log2((double)p.referenceNs*p.referenceIso);
++        double low=reference, high=reference;
++        int seen=0;
++        for (Reading r:readings) {
++            if (r.sensorNs<at-SETTLED_WINDOW_NS || r.sensorNs>at+PERIOD_NS) continue;
++            seen++;
++            low=Math.min(low,r.cameraEv);high=Math.max(high,r.cameraEv);
++            if (r.aeState==1 /* CONTROL_AE_STATE_SEARCHING */) return false;
++        }
++        return seen>=3 && high-low<=SETTLED_EV;
++    }
++
++    /** Learn the level from each new RAW: the first one always, later ones only when the phone
++     * was settled around it, so the level never inherits the phone's own AE lag. The decision
++     * waits for one reading after the RAW, then is made once per plan. */
++    private void align(M10RPreviewPlan1A p,boolean scenePaired) {
++        if (p==null || p.id==seenPlanId) return;
++        if (!scenePaired) {
++            if (heldPlanId!=p.id) { heldPlanId=p.id;heldAmbiguous++;lastAlignment="held_unpaired"; }
++            return;
++        }
++        double candidate=log2((double)p.selection.exposureNs*p.selection.iso)-meterReferenceEv;
++        lastCandidateEv=candidate;
++        if (Double.isNaN(offsetEv)) {
++            seenPlanId=p.id;lastAlignment="first_RAW";offsetEv=candidate;
++        } else if (lastSensorNs<=p.meterSensorTimestampNs) {
++            return;
++        } else {
++            seenPlanId=p.id;
++            if (!phoneSettledAt(p)) { heldUnsettled++;lastAlignment="held_phone_AE_moving";return; }
++            // M9 3.56 alignment: a quick step when the two disagree by more than 1 EV, else a
++            // gentle one, so a single RAW decision cannot jump the viewfinder and the shot.
++            double difference=candidate-offsetEv;
++            double step=Math.abs(difference)>FAST_ALIGN_EV ? FAST_ALIGN : SLOW_ALIGN;
++            offsetEv+=step*difference;
++            lastAlignment=step==FAST_ALIGN ? "settled_RAW_fast" : "settled_RAW";
++        }
++        alignedPlanId=p.id;alignments++;placementUpdates++;placementPlanId=p.id;
++    }
++
++    /** The photographic exposure to display. A RAW that is aligned and still describes the
++     * scene shows its exact pair; otherwise the live reading plus the learned level does. The
++     * phone's AE state never gates the display: each frame's own exposure is divided out. */
+     double followPlan(M10RPreviewPlan1A p,boolean stable,double delivered,double userGain,long now) {
+         boolean moving=sceneNeedsRecheck(p==null ? 0 : p.meterSensorTimestampNs,now);
+-        boolean guarded=p!=null && stable && !moving;
+-        anchorDrawnExposure=false;
+-        supportedPhotoEv=Double.NaN;
+-        double camera=log2(delivered);
+-        if (p!=null && Double.isFinite(sceneDelta) && (placementPlanId==0 || guarded)) {
+-            if (placementPlanId==0) {
+-                anchorSceneEv=meterReferenceEv;
+-                anchorCameraEv=log2((double)p.referenceNs*p.referenceIso);
+-                anchorPhotoEv=log2((double)p.selection.exposureNs*p.selection.iso);
+-            }
+-            if (placementPlanId!=p.id) placementUpdates++;
+-            placementPlanId=p.id;
+-            anchorDrawnExposure=guarded;
++        boolean paired=p!=null && Double.isFinite(meterReferenceEv);
++        align(p,paired);
++        if (Double.isFinite(offsetEv) && freshReading(now) && !readings.isEmpty()) {
++            // guarded_RAW only marks that the shown level still belongs to an aligned RAW's
++            // scene, so the shutter may reuse that RAW's allocation. The level is the same.
++            followSource=p!=null && !moving && p.id==alignedPlanId && Double.isFinite(sceneDelta)
++                    ? "guarded_RAW" : "relative_scene";
++            return Math.pow(2,filtered+offsetEv);
+         }
+-        if (guarded) {
++        if (p!=null && stable && !moving) {
+             followSource="guarded_RAW";
+             return (double)p.selection.exposureNs*p.selection.iso;
+         }
+-        if (placementPlanId!=0 && freshReading(now)) {
+-            double sceneStep=changeSince(anchorSceneEv);
+-            double direction=Math.signum(sceneStep);
+-            double cameraStepInSceneDirection=Math.max(0,direction*(camera-anchorCameraEv));
+-            double shared=Math.min(Math.abs(sceneStep),cameraStepInSceneDirection);
+-            supportedPhotoEv=anchorPhotoEv+direction*shared;
+-            double predicted=anchorPhotoEv+direction*Math.min(Math.abs(sceneStep),shared+TRACKING_BAND_EV);
+-            followSource="relative_scene";
+-            return Math.pow(2,predicted);
+-        }
+         followSource="camera_reference";
+         return delivered*userGain;
+     }
+@@ -233,28 +298,32 @@ final class M10RLiveMeterTiming162 {
+             startEv=targetEv=wanted;startNs=now;fallbackAtNs=now;
+         } else if ("guarded_RAW".equals(kind) || !source.equals(kind) || now-fallbackAtNs>=PERIOD_NS) {
+             fallbackAtNs=now;
+-            if (Math.abs(wanted-targetEv)>1e-9 || (lastDrawClamped && !source.equals(kind))) {
+-                startEv=lastDrawClamped ? lastDrawnEv : visibleEv(now);
++            if (Math.abs(wanted-targetEv)>1e-9) {
++                startEv=visibleEv(now);
+                 startNs=now;targetEv=wanted;
+             }
+         }
+         source=kind;
+-        double interpolated=visibleEv(now);
+-        double drawn=interpolated;
+-        if ("relative_scene".equals(kind) && Double.isFinite(supportedPhotoEv)) {
+-            // Apply the bound in photographic EV. Bounding gain against the current
+-            // phone frame forced the screen to follow even an uncorroborated AE swing.
+-            drawn=Math.max(supportedPhotoEv-TRACKING_BAND_EV,Math.min(supportedPhotoEv+TRACKING_BAND_EV,drawn));
+-        } else if ("guarded_RAW".equals(kind) && anchorDrawnExposure) {
+-            // Resume the next pan from the level actually drawn, including a partial glide.
+-            anchorPhotoEv=drawn;
+-            anchorCameraEv=log2(delivered);
+-            anchorSceneEv=readings.getLast().rawEv;
+-        }
++        double drawn=visibleEv(now);
+         lastDrawnEv=drawn;
+-        lastDrawClamped=Math.abs(drawn-interpolated)>1e-9;
+         return Math.pow(2,drawn)/delivered;
+     }
++    /**
++     * METERLEVEL165: the photographic exposure product (ns x ISO) the viewfinder drew in the
++     * sample frozen at shutter admission, when that frame came from this meter. Zero when the
++     * shot must keep its own selection: no fresh sample, a lock, manual exposure, or a frame
++     * shown before the meter had a level.
++     */
++    static double displayedProduct(JSONObject frozenView) {
++        if (frozenView==null || !"measured".equals(frozenView.optString("status"))) return 0;
++        JSONObject frame=frozenView.optJSONObject("frame");
++        JSONObject meter=frame==null ? null : frame.optJSONObject("meterTiming162");
++        if (meter==null || !"exposure_simulation".equals(frame.optString("modeDrawn"))) return 0;
++        String source=meter.optString("source");
++        if (!"relative_scene".equals(source) && !"guarded_RAW".equals(source)) return 0;
++        double product=meter.optDouble("drawnExposureProduct",0);
++        return product>0 && Double.isFinite(product) ? product : 0;
++    }
+     private double visibleEv(long now) {
+         double f=Math.min(1,Math.max(0,(now-startNs)/(double)PERIOD_NS));
+         return startEv+(targetEv-startEv)*f;
+@@ -262,10 +331,16 @@ final class M10RLiveMeterTiming162 {
+     JSONObject diagnostics(long now) throws JSONException {
+         JSONObject out=new JSONObject().put("source",source).put("meterInput","physical_preview_green").put("readings",votes)
+                 .put("deadbandHolds",holds).put("bigChanges",jumps).put("placementUpdates",placementUpdates)
+-                .put("placementPlanId",placementPlanId).put("trackingBandEv",TRACKING_BAND_EV)
+-                .put("movementModel","scene_supported_164").put("agreeingReadings",agreeingReadings);
++                .put("placementPlanId",placementPlanId)
++                .put("movementModel","meter_level_165").put("revision",REVISION).put("agreeingReadings",agreeingReadings)
++                .put("alignments",alignments).put("alignHeldPhoneMoving",heldUnsettled)
++                .put("alignHeldUnpaired",heldAmbiguous).put("lastAlignment",lastAlignment)
++                .put("alignedPlanId",alignedPlanId);
++        if (Double.isFinite(offsetEv)) out.put("levelOffsetEv",offsetEv);
++        if (Double.isFinite(lastCandidateEv)) out.put("lastRawLevelEv",lastCandidateEv);
++        if (Double.isFinite(lastDrawnEv) && !Double.isNaN(startEv)) out.put("drawnExposureProduct",Math.pow(2,lastDrawnEv));
++        if (!readings.isEmpty()) out.put("liveReadingEv",filtered);
+         if (Double.isFinite(latestGreen)) out.put("meterGreen",latestGreen);
+-        if (placementPlanId!=0) out.put("referencePlacementEv",anchorPhotoEv-anchorCameraEv);
+         if (lastVoteNs>0) out.put("lastReadingAgeMs",(now-lastVoteNs)/1e6);
+         if (anchorDistanceNs>=0) out.put("anchorDistanceMs",anchorDistanceNs/1e6);
+         if (Double.isFinite(sceneDelta)) out.put("relativeSceneEv",sceneDelta);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
+index 3c56b8d..9d3e914 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
+@@ -121,6 +121,10 @@ public final class M10RLiveView161 {
+     }
+ 
+     /** Freeze at admission, before autofocus, the background probe or still processing. */
++    /** METERLEVEL165: the exposure product a frozen shutter-time sample drew, or 0. */
++    public static double displayedProduct165(JSONObject frozenView) {
++        return M10RLiveMeterTiming162.displayedProduct(frozenView);
++    }
+     public static synchronized JSONObject freeze(Object session, String key, String controls, long now) {
+         return freeze(session,key,controls,now,M10RPreviewState1A.display());
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java
+index 49c42c7..5c5ae58 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewGl1A.java
+@@ -44,8 +44,12 @@ public final class M10RPreviewGl1A {
+         M10RPreviewState1A.Observation matched=M10RPreviewState1A.forTexture(queuedSensorNs,now);
+         if (matched==null) return;
+         if (matched.meterEvidence && matched.timingMeter!=null) {
+-            double green=M10RLiveMeterTiming162.sensorGreen(queuedCells,matched);
+-            if (timing.observe(queuedSensorNs,queuedAtNs,matched.exposureNs,matched.iso,green)) {
++            double[] reading=M10RLiveMeterTiming162.sensorReading(queuedCells,matched);
++            Integer aeState=null;
++            try { if (matched.result!=null) aeState=matched.result.get(android.hardware.camera2.CaptureResult.CONTROL_AE_STATE); }
++            catch (RuntimeException unavailable) { aeState=null; }
++            if (reading!=null && timing.observe(queuedSensorNs,queuedAtNs,matched.exposureNs,matched.iso,
++                    reading[0],reading[1],aeState==null ? -1 : aeState)) {
+                 M10RPreviewPlan1A p=M10RPreviewState1A.plan();
+                 if (p!=null && p.matches(matched.owner,matched.key,matched.controls,now)) {
+                     if (timing.sceneNeedsRecheck(p.meterSensorTimestampNs,now))
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162Test.java
+index cd932ed..34f888b 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162Test.java
+@@ -152,7 +152,10 @@ public class M10RLiveMeterTiming162Test {
+                     M10RPreviewState1A.display().planId,clock.get()));
+             var sample=M10RLiveView161.freeze(p.owner,"cam","controls",clock.get()).getJSONObject("frame");
+             assertEquals(3,sample.getJSONObject("meterTiming162").getDouble("relativeSceneEv"),.04);
+-            assertEquals(guarded.previewScale(10*MS,200)*Math.pow(2,M10RLiveMeterTiming162.TRACKING_BAND_EV),sample.getDouble("scale"),1e-7);
++            // 1.65: the live level carries the whole measured scene change; 1.64 showed a third of a stop.
++            double relative=sample.getJSONObject("meterTiming162").getDouble("relativeSceneEv");
++            double expected=guarded.previewScale(10*MS,200)*Math.pow(2,relative);
++            assertEquals(expected,sample.getDouble("scale"),expected*1e-6);
+             clock.addAndGet(MS);
+             M10RPreviewState1A.observe(frame(clock.get(),SENSOR+2*TICK+MS,10*MS,"new EV"));
+             r.bind(1,SENSOR+2*TICK+MS);r.drawn();
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RMeterLevel165Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RMeterLevel165Test.java
+new file mode 100644
+index 0000000..d6dcf6c
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RMeterLevel165Test.java
+@@ -0,0 +1,166 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import java.util.Arrays;
++import org.json.JSONObject;
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++/** METERLEVEL165: one live level for the viewfinder and the shot, learned from settled RAWs. */
++public class M10RMeterLevel165Test {
++    private static final long MS=1_000_000L, NOW=1_100*MS, SENSOR=9_000*MS;
++    private static final long TICK=M10RLiveMeterTiming162.PERIOD_NS, SHUTTER=10*MS;
++    private final M10RLiveMeterTiming162 meter=new M10RLiveMeterTiming162();
++    private final M10RPreviewPlan1ATest fixture=new M10RPreviewPlan1ATest();
++
++    private M10RPreviewPlan1A raw(long id,int reading,int iso,double compensation) {
++        var p=fixture.plan(compensation,false);
++        return new M10RPreviewPlan1A(id,p.owner,p.cameraKey,p.controls,p.observedNs,p.completedNs,
++                SHUTTER,iso,p.selection,null,SENSOR+reading*TICK);
++    }
++    private static double ev(double v) { return M10RLiveMeterTiming162.log2(v); }
++    private static double planEv(M10RPreviewPlan1A p) { return ev((double)p.selection.exposureNs*p.selection.iso); }
++    private void read(int reading,int iso,double green) {
++        assertTrue(meter.observe(SENSOR+reading*TICK,NOW+reading*TICK,SHUTTER,iso,green));
++    }
++    /** Displayed photographic exposure, as log2(ns x ISO). */
++    private double draw(M10RPreviewPlan1A p,int iso,long now) {
++        double delivered=(double)SHUTTER*iso;
++        double desired=meter.followPlan(p,false,delivered,1,now);
++        return ev(delivered*meter.displayScale(delivered,desired,meter.followSource(),now));
++    }
++
++    @Test public void recordedDoorwayPanFollowsTheSceneAndDoesNotJumpWhenThePhoneSettles() throws Exception {
++        // 1.64 handset recording, 1 December 2026, 6-9.5 s. Phone at 1/100 s with ISO from the
++        // overlay, one value per 250 ms reading: 256 -> 639 -> 550 while the view moved from a
++        // monitor to a dark doorway. The RAW plans moved from 1/40 s ISO 100 to 1/24 s ISO 250,
++        // +2.06 EV; 1.64 held the viewfinder for 3.5 s and then jumped about 2 EV. The scene step
++        // here is that +2.06 EV, spread over the first 2.5 s. Greens are synthetic.
++        int[] iso={256,256,266,285,304,330,351,372,393,480,561,639,600,550,550,550,550,550,550};
++        double step=2.06;
++        var first=raw(7,0,iso[0],0);
++        M10RPreviewPlan1A shown=first;
++        double startEv=Double.NaN, previous=Double.NaN, largestLateStep=0, atReading8=Double.NaN, atReading12=Double.NaN;
++        for (int i=0;i<iso.length;i++) {
++            double scene=step*Math.min(1,i/10.0);
++            read(i,iso[i],.20*iso[i]/256.0/Math.pow(2,scene));
++            // Phone-anchored RAW plans during the ramp, and a settled one at reading 16.
++            if (i==3 || i==6 || i==9) shown=raw(10+i,i,iso[i],ev(iso[i]/256.0));
++            if (i==16) shown=raw(30,16,iso[i],step);
++            long now=NOW+i*TICK;
++            double drawn=draw(shown,iso[i],now);
++            drawn=draw(shown,iso[i],now+TICK/2);
++            if (i==0) startEv=drawn;
++            if (i==8) atReading8=drawn-startEv;
++            if (i==12) atReading12=drawn-startEv;
++            if (i>12) largestLateStep=Math.max(largestLateStep,Math.abs(drawn-previous));
++            previous=drawn;
++        }
++        assertEquals(planEv(first),startEv,1e-6);
++        // The viewfinder leads the phone: at reading 8 the phone had added only 0.62 EV.
++        assertTrue("mid-pan "+atReading8,atReading8>1.2);
++        assertEquals(step,atReading12,.15);
++        assertTrue("late step "+largestLateStep,largestLateStep<.1);
++        JSONObject d=meter.diagnostics(NOW+iso.length*TICK);
++        assertEquals(3,d.getInt("alignHeldPhoneMoving"));
++        assertEquals("settled_RAW",d.getString("lastAlignment"));
++    }
++
++    @Test public void settledRawsAlignTheLevelInM9Steps() throws Exception {
++        var first=raw(7,0,200,0);
++        for (int i=0;i<=5;i++) read(i,200,.12);
++        double level=draw(first,200,NOW+5*TICK);
++        assertEquals(planEv(first),level,1e-6);
++        // A settled RAW 0.6 EV brighter than the level moves it a quarter of the way.
++        var near=raw(8,4,200,.6);
++        read(6,200,.12);
++        draw(near,200,NOW+6*TICK);
++        double moved=draw(near,200,NOW+7*TICK)-level;
++        assertEquals(.25*(planEv(near)-planEv(first)),moved,.02);
++        // One more than 1 EV away moves it half way.
++        var far=raw(9,6,200,2);
++        read(7,200,.12);
++        draw(far,200,NOW+7*TICK);
++        double before=draw(far,200,NOW+7*TICK+MS);
++        read(8,200,.12);
++        double after=draw(far,200,NOW+9*TICK);
++        double gap=planEv(far)-(level+moved);
++        assertTrue(gap>1);
++        assertEquals(.5*gap,after-before,.03);
++        assertEquals("settled_RAW_fast",meter.diagnostics(NOW+9*TICK).getString("lastAlignment"));
++    }
++
++    @Test public void aRawTakenWhileThePhoneRampsCannotRecalibrateTheLevel() throws Exception {
++        var first=raw(7,0,200,0);
++        read(0,200,.12);
++        double level=draw(first,200,NOW);
++        // Steady subject; the phone climbs a third of a stop per reading and its RAW follows it.
++        int[] iso={200,252,317,400,504,635};
++        var lagging=raw(8,3,iso[3],1);
++        for (int i=1;i<iso.length;i++) {
++            read(i,iso[i],.12*iso[i]/200);
++            M10RPreviewPlan1A shown=i>=3 ? lagging : first;
++            assertEquals(level,draw(shown,iso[i],NOW+i*TICK+TICK/2),1e-6);
++        }
++        JSONObject d=meter.diagnostics(NOW+6*TICK);
++        assertEquals(1,d.getInt("alignHeldPhoneMoving"));
++        assertEquals(planEv(first),level,1e-6);
++    }
++
++    @Test public void aMonitorLeavingTheFrameMovesTheMultiFieldReading() {
++        var multi=new M10RMetering1U.Config(M10RMetering1U.Mode.MULTI_FIELD);
++        double[] cells=new double[22*16];
++        Arrays.fill(cells,.12);
++        for (int row=2;row<9;row++) for (int col=2;col<12;col++) cells[row*22+col]=.9;
++        double withMonitor=M10RLiveMeterTiming162.relativeGreen(cells,multi);
++        Arrays.fill(cells,.12);
++        double without=M10RLiveMeterTiming162.relativeGreen(cells,multi);
++        // 1.64 trimmed the field and saw no change; the photo meter's base is the full field.
++        assertTrue(ev(withMonitor/without)>1);
++        double correction=M10RLiveMeterTiming162.multiFieldEv(cells,multi);
++        assertTrue(correction>=-M10RMfm1B.MAX_NEGATIVE_EV && correction<=M10RMfm1B.MAX_POSITIVE_EV);
++        assertEquals(0,M10RLiveMeterTiming162.multiFieldEv(cells,new M10RMetering1U.Config(M10RMetering1U.Mode.SPOT)),0);
++        // A reading includes the Multi-Field correction in the same direction as the photo plan.
++        var assisted=new M10RLiveMeterTiming162();
++        assertTrue(assisted.observe(SENSOR,NOW,SHUTTER,200,.12,.5,2));
++        assertTrue(meter.observe(SENSOR,NOW,SHUTTER,200,.12,0,2));
++        try {
++            assertEquals(.5,assisted.diagnostics(NOW).getDouble("liveReadingEv")-meter.diagnostics(NOW).getDouble("liveReadingEv"),1e-12);
++        } catch (org.json.JSONException e) { throw new AssertionError(e); }
++    }
++
++    @Test public void theShotTakesTheDisplayedExposureWithTheSameAllocator() throws Exception {
++        var selection=fixture.plan(0,false).selection;
++        var limits=new M10RExposureCapture1B.Limits(1,1_000_000_000L,50,6400);
++        double before=(double)selection.exposureNs*selection.iso;
++        assertSame(selection,M10RExposureCapture1B.retarget(selection,before*Math.pow(2,1.0/48),limits));
++        var brighter=M10RExposureCapture1B.retarget(selection,before*2,limits);
++        assertNotSame(selection,brighter);
++        assertEquals(1,ev((double)brighter.exposureNs*brighter.iso/before),.1);
++        assertSame(selection.plan,brighter.plan);
++        assertTrue(brighter.apply && !brighter.manualBypass);
++        var darker=M10RExposureCapture1B.retarget(selection,before/4,limits);
++        assertEquals(-2,ev((double)darker.exposureNs*darker.iso/before),.1);
++        assertSame(selection,M10RExposureCapture1B.retarget(selection,Double.NaN,limits));
++    }
++
++    @Test public void onlyAFreshMeteredFrameSetsTheShot() throws Exception {
++        JSONObject timing=new JSONObject().put("source","relative_scene").put("drawnExposureProduct",4.0e9);
++        JSONObject frame=new JSONObject().put("modeDrawn","exposure_simulation").put("meterTiming162",timing);
++        JSONObject view=new JSONObject().put("status","measured").put("frame",frame);
++        assertEquals(4.0e9,M10RLiveMeterTiming162.displayedProduct(view),0);
++        timing.put("source","guarded_RAW");
++        assertEquals(4.0e9,M10RLiveMeterTiming162.displayedProduct(view),0);
++        timing.put("source","camera_reference");
++        assertEquals(0,M10RLiveMeterTiming162.displayedProduct(view),0);
++        timing.put("source","relative_scene");
++        frame.put("modeDrawn","camera_preview");
++        assertEquals(0,M10RLiveMeterTiming162.displayedProduct(view),0);
++        frame.put("modeDrawn","exposure_simulation");
++        view.put("status","display_sample_expired");
++        assertEquals(0,M10RLiveMeterTiming162.displayedProduct(view),0);
++        assertEquals(0,M10RLiveMeterTiming162.displayedProduct(null),0);
++        // A lock or manual exposure draws without the meter, so its frame has no timing block.
++        frame.remove("meterTiming162");view.put("status","measured");
++        assertEquals(0,M10RLiveMeterTiming162.displayedProduct(view),0);
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPanMeter164Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPanMeter164Test.java
+index c3f6819..358b01a 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPanMeter164Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPanMeter164Test.java
+@@ -69,7 +69,9 @@ public class M10RPanMeter164Test {
+             double first=draw(p,true,ISO,NOW);
+             read(1,iso,.12);
+             double step=ev((double)iso/ISO);
+-            assertEquals(step,ev(draw(p,false,iso,NOW+TICK)/first),1.0/3+1e-9);
++            // 1.65 glides every change over one meter beat, as M9 3.56; 1.64 clamped instantly.
++            assertEquals(0,ev(draw(p,false,iso,NOW+TICK)/first),1e-9);
++            assertEquals(step/2,ev(draw(p,false,iso,NOW+TICK+TICK/2)/first),1e-9);
+             assertEquals(step,ev(draw(p,false,iso,NOW+2*TICK)/first),1e-9);
+         }
+     }
+@@ -91,8 +93,12 @@ public class M10RPanMeter164Test {
+         assertFalse(meter.sceneNeedsRecheck(next.meterSensorTimestampNs,NOW+2*TICK));
+         draw(next,true,ISO,NOW+2*TICK);
+         assertEquals("guarded_RAW",meter.followSource());
+-        assertEquals((double)next.selection.exposureNs*next.selection.iso,
+-                draw(next,true,ISO,NOW+3*TICK),.001);
++        // 1.65 shows the live level, which the settled RAW has just realigned.
++        try {
++            JSONObject d=meter.diagnostics(NOW+3*TICK);
++            assertEquals(d.getDouble("liveReadingEv")+d.getDouble("levelOffsetEv"),
++                    ev(draw(next,true,ISO,NOW+3*TICK)),1e-9);
++        } catch (org.json.JSONException e) { throw new AssertionError(e); }
+     }
+ 
+     @Test public void anUnmatchedRawAcrossALightingStepCannotBecomeAuthoritativeOnTheQuietFrames() {
+@@ -108,21 +114,23 @@ public class M10RPanMeter164Test {
+         assertEquals("relative_scene",meter.followSource());
+     }
+ 
+-    @Test public void returningFromABoundedPanStartsAtTheActuallyDrawnLevel() {
++    @Test public void aRawRightAfterAPhoneStepKeepsTheLiveLevel() throws Exception {
++        // 1.65 replaces 1.64's bounded pan: the reading follows the 3-stop scene step at once,
++        // and a RAW taken while the phone was still moving cannot pull the level back.
+         var p=raw(7,SENSOR,ISO,0);
+         read(0,ISO,.12);
+-        draw(p,true,ISO,NOW);
++        double first=draw(p,true,ISO,NOW);
+         read(1,25,.12);
+-        double bounded=draw(p,false,25,NOW+TICK);
+-        // Supply the matching RAW only after a second independent reading. There
+-        // were no intervening draws, as can happen during metadata or surface gaps.
++        draw(p,false,25,NOW+TICK);
++        double followed=draw(p,false,25,NOW+2*TICK-MS);
++        assertEquals(-3,ev(followed/first),.02);
+         read(2,25,.12);
+         var next=raw(8,SENSOR+TICK,25,0);
+-        assertEquals(bounded,draw(next,true,25,NOW+2*TICK),.001);
+-        assertEquals("guarded_RAW",meter.followSource());
++        assertEquals(ev(followed),ev(draw(next,true,25,NOW+2*TICK)),.02);
++        assertEquals("held_phone_AE_moving",meter.diagnostics(NOW+2*TICK).getString("lastAlignment"));
+     }
+ 
+-    @Test public void sparseBrightAndDarkEdgesDoNotMoveMultiFieldButBroadChangesDo() {
++    @Test public void multiFieldUsesTheWholeFieldLikeThePhotoMeter() {
+         double[] cells=new double[22*16];
+         Arrays.fill(cells,.12);
+         for (int row=0;row<16;row++)
+@@ -130,10 +138,13 @@ public class M10RPanMeter164Test {
+                 cells[row*22+col]=1;
+                 cells[row*22+21-col]=.01;
+             }
+-        assertTrue(M10RLiveMeterTiming162.selectedMean(cells,multi)>.20);
+-        assertEquals(.12,M10RLiveMeterTiming162.relativeGreen(cells,multi),1e-10);
++        // 1.64 trimmed bright and dark edges here; 1.65 reads the full field, the base the
++        // photo plan's Multi-Field correction is applied to.
++        double whole=M10RLiveMeterTiming162.selectedMean(cells,multi);
++        assertTrue(whole>.20);
++        assertEquals(whole,M10RLiveMeterTiming162.relativeGreen(cells,multi),1e-12);
+         for (int i=0;i<cells.length;i++) cells[i]*=.5;
+-        assertEquals(.06,M10RLiveMeterTiming162.relativeGreen(cells,multi),1e-10);
++        assertEquals(whole/2,M10RLiveMeterTiming162.relativeGreen(cells,multi),1e-12);
+         var spot=new M10RMetering1U.Config(M10RMetering1U.Mode.SPOT,.2,.2,.8,.8,.08,.5);
+         var centre=new M10RMetering1U.Config(M10RMetering1U.Mode.CENTRE_WEIGHTED);
+         assertEquals(M10RLiveMeterTiming162.selectedMean(cells,spot),M10RLiveMeterTiming162.relativeGreen(cells,spot),0);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWindowPan163Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWindowPan163Test.java
+index 7545d80..03bea42 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWindowPan163Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RWindowPan163Test.java
+@@ -31,13 +31,19 @@ public class M10RWindowPan163Test {
+             double drawn=timing.displayScale(delivered,predicted,timing.followSource(),now);
+             if (i==0) {first=scale;assertEquals("guarded_RAW",timing.followSource());}
+             else {
++                // 1.65: one live level for every frame, including the one whose plan expired;
++                // 1.63-1.64 held the display within a third of a stop of the phone instead.
+                 assertEquals("relative_scene",timing.followSource());
+-                assertTrue(Math.abs(M10RLiveMeterTiming162.log2(scale/first))<=1.0/3+1e-9);
+-                assertTrue(Math.abs(M10RLiveMeterTiming162.log2(drawn/first))<=1.0/3+1e-9);
++                try {
++                    var d=timing.diagnostics(now);
++                    assertEquals(d.getDouble("liveReadingEv")+d.getDouble("levelOffsetEv"),
++                            M10RLiveMeterTiming162.log2(predicted),1e-9);
++                } catch (org.json.JSONException e) { throw new AssertionError(e); }
++                assertTrue(Double.isFinite(drawn) && drawn>0);
+             }
+         }
+     }
+-    @Test public void stationarySceneReturnsTheExactNewGuardedExposureAndClearsOnLensSwitch() {
++    @Test public void aRawAfterAPhoneStepWaitsForTheLevelAndClearsOnLensSwitch() throws Exception {
+         var raw=plan(7,SENSOR,10*MS,3197);
+         timing.observe(SENSOR,NOW,10*MS,3197,.12);
+         timing.followPlan(raw,true,10.0*MS*3197,1,NOW);
+@@ -46,8 +52,13 @@ public class M10RWindowPan163Test {
+         timing.followPlan(updated,true,10.0*MS*572,1,NOW+TICK);
+         assertEquals("relative_scene",timing.followSource());
+         timing.observe(SENSOR+2*TICK,NOW+2*TICK,10*MS,572,.15);
+-        assertEquals(energy(updated),timing.followPlan(updated,true,10.0*MS*572,1,NOW+2*TICK),.001);
+-        assertEquals("guarded_RAW",timing.followSource());
++        double shown=timing.followPlan(updated,true,10.0*MS*572,1,NOW+2*TICK);
++        // 1.65: the RAW followed a 2.5-stop phone step, so it cannot recalibrate the level yet.
++        assertEquals("held_phone_AE_moving",timing.diagnostics(NOW+2*TICK).getString("lastAlignment"));
++        var d=timing.diagnostics(NOW+2*TICK);
++        assertEquals(d.getDouble("liveReadingEv")+d.getDouble("levelOffsetEv"),M10RLiveMeterTiming162.log2(shown),1e-9);
++        // A held RAW does not own the display, so the shutter cannot reuse its pair either.
++        assertEquals("relative_scene",timing.followSource());
+         timing.clear();
+         assertEquals(80,timing.followPlan(null,false,40,2,NOW),.001);
+         assertEquals("camera_reference",timing.followSource());
+@@ -59,7 +70,13 @@ public class M10RWindowPan163Test {
+         assertEquals(80,timing.followPlan(null,false,40,2,NOW+3*TICK),.001);
+         assertEquals("camera_reference",timing.followSource());
+         timing.observe(SENSOR+5*TICK,NOW+5*TICK,10*MS,572,.25);
+-        assertEquals(40,timing.followPlan(null,false,40,1,NOW+5*TICK),0);
++        // 1.65 keeps the learned level across the gap, as M9 3.57 keeps its offset.
++        double resumed=timing.followPlan(null,false,40,1,NOW+5*TICK);
++        assertEquals("relative_scene",timing.followSource());
++        try {
++            var d=timing.diagnostics(NOW+5*TICK);
++            assertEquals(d.getDouble("liveReadingEv")+d.getDouble("levelOffsetEv"),M10RLiveMeterTiming162.log2(resumed),1e-9);
++        } catch (org.json.JSONException e) { throw new AssertionError(e); }
+     }
+     @Test public void scenePredictionHasOneTargetPerMeterBeatBetweenDistinctGuardedUpdates() {
+         timing.displayScale(100,100,"relative_scene",NOW);
