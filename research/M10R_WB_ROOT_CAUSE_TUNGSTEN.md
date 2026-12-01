@@ -1,19 +1,21 @@
-# Root cause: Leica Auto WB under tungsten light
+# Root cause: Leica Auto WB, worst under tungsten light
 
-*1 December 2026. Xiaomi 15 Ultra main camera, builds 1.52–1.58. The photographs are private and not committed. Detailed evidence: [M10R_WB_TUNGSTEN_158.md](M10R_WB_TUNGSTEN_158.md).*
+*1 December 2026. Xiaomi 15 Ultra main camera, builds 1.52–1.60. The photographs are private and not committed. Detailed evidence: [M10R_WB_TUNGSTEN_158.md](M10R_WB_TUNGSTEN_158.md).*
 
 ## Summary
 
-The magenta and blue colour shifts come from the white that the Leica Auto WB selector chooses under tungsten light. The colour conversion that follows works as intended. Given the right white, the same RAW files render clean neutrals and M10-R colour.
+The magenta and blue colour shifts come from the white that the Leica Auto WB selector chooses. They were seen under tungsten light, where the error is largest. The colour conversion that follows works as intended. Given the right white, the same RAW files render clean neutrals and M10-R colour.
 
 Under warm lamp light the selector's white differs from the actual light in two ways:
 
 - **Tint.** In all three photographs it assumes light 0.003–0.004 uv greener than the lamp. Correcting for green that isn't there turns whites magenta: a\* +1 to +4 on white surfaces and up to +7 on a white duvet, with skin pushed toward pink.
 - **Temperature.** In one room it also assumes light 18 mired warmer than the lamp. That adds about 0.2 stop of blue, leaving white doors at b\* −12 to −14.
 
-## Why tungsten
+The green lean is not limited to tungsten. In three overcast daylight photographs taken with 1.60, the selector's white was 0.003–0.005 uv greener than the phone's. On its own it would have pushed neutrals by an estimated a\* +2 to +4 and b\* −1 to −3. The 1.60 guard removed it, and those photographs have clean neutrals ([daylight check](#daylight-check-with-160)). Its temperature in daylight stayed within 12 mired of the phone's.
 
-On the phone the selector returns a white only in dim scenes, at EV100 2.6–6.5. Every photograph where it was applied was taken indoors under warm lamp light; the user identified the light in the clearest case as tungsten. Brighter scenes fall back to the phone's white. The selector has therefore not yet been applied in daylight on the phone: its daylight behaviour is untested, not known to be correct.
+## Why it showed under tungsten
+
+In the 1.52–1.58 photographs reviewed, the selector returned a white only in dim scenes, at EV100 2.6–6.5. Every photograph where it was applied was taken indoors under warm lamp light; the user identified the light in the clearest case as tungsten. The 1.52 daylight frames fell back to the phone's white. With 1.60 it also applied outdoors, at EV100 8.7–10.5.
 
 | Capture | Light | EV100 | Leica white | Phone white | Result with the Leica white |
 |---|---|---:|---|---|---|
@@ -39,6 +41,18 @@ Positive Duv is the green side of the blackbody curve. The phone's whites sit on
   - **End of the search range.** Its search settles near the warm end of its range (index 118–125 of 128, where 128 is illuminant A).
 - **Unknown: the genuine camera.** Whether a genuine M10-R makes the same choice under tungsten needs original M10-R DNG/JPEG pairs taken under tungsten.
 
+## Daylight check with 1.60
+
+Three photographs were taken outdoors under an overcast sky on 1 December 2026 with the 29019 handset build: a dog on a wet pavement, a white car, and a block of flats. In all three the Leica selector was applied and `tintGuard160.applied` is true. The temperature was not capped. The table gives each white's temperature and tint, where positive tint is the magenta side.
+
+| Capture | EV100 | Leica white | Phone white | 1.60 neutrals in the JPEG (a\*, b\*) | Leica white alone, estimated |
+|---|---:|---|---|---|---|
+| 10:41 flats | 10.5 | 5,886 K, tint −0.0010 | 6,318 K, tint +0.0016 | Sky −0.5 to −1.0, −1.8 to −2.6; asphalt 0.0, 0.0 | a\* +1.9, b\* −1.4 |
+| 10:45 car | 9.9 | 5,589 K, tint −0.0008 | 5,921 K, tint +0.0025 | Sky −1.0, −1.4; garage door −0.8, −0.9; car body in shade −1.5 to −2.6, −2.2 to −2.7 | a\* +2.4, b\* −2.0 |
+| 10:47 dog | 8.7 | 5,548 K, tint +0.0002 | 5,677 K, tint +0.0053 | Wet pavement reflecting the sky −2.2, −1.4 | a\* +3.7, b\* −3.1 |
+
+The 1.60 neutrals are within about 3 ΔE of grey and lean slightly cool, as expected under overcast skylight. The last column applies the selector's own white to a surface that 1.60 renders grey, through the frame's recorded forward matrix. It shows the same magenta-blue signature as indoors, at a smaller size. The JPEG measurements use full-resolution 12 MP files.
+
 ## Fix
 
 Build 1.60 keeps the selector's temperature within 12 mired of the phone's white and takes the phone's tint. It leaves the colour conversion unchanged. Host replay predicts:
@@ -51,6 +65,7 @@ If the photographed result still looks cool, the next step is to use the phone's
 ## Testing status
 
 - **Tested device:** the Xiaomi 15 Ultra 1× main camera only.
-- **Handset result:** the signed 1.60 rebuild on main (29019, SHA-256 `57c0223e…ff19`) has the same white-balance patch, built with the 1.59 native libraries and assets. [Build record](../experiments/wb-guard-160/handset-build/README.md) The user reviewed two tungsten and eleven outdoor captures with it. On 1 December 2026 the user reported that the colour issue appears to be resolved. White-surface measurements from those captures have not yet been recorded here.
+- **Handset result:** the signed 1.60 rebuild on main (29019, SHA-256 `57c0223e…ff19`) has the same white-balance patch, built with the 1.59 native libraries and assets. [Build record](../experiments/wb-guard-160/handset-build/README.md) The user reviewed two tungsten and eleven outdoor captures with it and reported that the colour issue appears to be resolved. Three of the outdoor captures were measured above.
+- **Still to measure:** a 1.60 photograph of the tungsten-lit room, to check whether the 12-mired cap leaves the predicted slight blue.
 - **Separate test APK:** the independently compiled 1.60 APK (`9814cf92…0036`) has not been run on a phone.
 - **Not yet tested:** the phone's other cameras; other phone models.
