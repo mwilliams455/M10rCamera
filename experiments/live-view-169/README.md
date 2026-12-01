@@ -1,6 +1,6 @@
 # M10RCam 1.69 · A press mid-transition takes the fresh measurement
 
-**1.69-m10r-shutter-transition-test (29028)** follows the first 1.68 handset photo, taken on the Xiaomi 15 Ultra on 1 December 2026. The handset check for 1.69 is pending. [Verification record](verification.json)
+**1.69-m10r-shutter-transition-test (29028)** follows the first 1.68 handset photo, taken on the Xiaomi 15 Ultra on 1 December 2026. Recorded on the handset with one photo; the transition rule still needs a photo taken mid-pan. [Verification record](verification.json)
 
 ## What the 1.68 photo showed
 
@@ -43,6 +43,17 @@ Half-press locks, manual exposure and frames drawn without the live meter keep t
 - **Pan, then press straight away,** with the debug overlay on, as in the 15:52 photo. The overlay should show `· adjusting` during the pan. The photo's JSON should show `viewfinderAdjusting` true and `shotMinusFreshEv` within ±0.33.
 - **Hold, then press.** `· adjusting` should be absent and `shotMinusDisplayedEv` should be 0.
 - **After the first photo,** the overlay's **A** or **H** counter should go up by one shortly after the shot, from the shared shutter measurement.
+
+## First handset recording
+
+The user recorded 1.69 on the Xiaomi 15 Ultra 1× camera at 17:16 on 1 December 2026 and took one photo at 8.9 s. No capture JSON was sent, so the photo was checked from its EXIF. [Record](handset-recording-20261201-1716.json)
+
+- **The `adjusting` flag behaved as designed.** It showed during each movement, including a swing toward the lamp and back, and cleared within half a second of each hold.
+- **The photo matched the viewfinder.** The press came 0.5 s after the last `adjusting`, so the new rule correctly stayed out. The viewfinder drew 0.96× the phone's preview, which ran at 1/50 s and ISO 1782. The photo is 1/30 s at ISO 1000, 0.03 stop from it.
+- **The RAW gap stayed within ±0.5 stop.** The viewfinder and the HUD agreed to a median of 0.02 stop before the press.
+- **Counters:** **A** went from 2 to 4 around the shot. That fits the shared shutter measurement, but without the JSON it cannot be told apart from a background plan that was in flight.
+- **Shutter lag:** 1.8 s from the press to the submitted shot, against 1.3 s for the 15:52 photo. A background RAW plan was shown at 10.0 s, before the shutter recheck at 10.4 s.
+- **Still to check:** a photo taken mid-pan, with its JSON, to see the transition rule engage.
 
 ## Build
 
