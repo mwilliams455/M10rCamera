@@ -50,6 +50,7 @@ If the photographed result still looks cool, the next step is to use the phone's
 
 ## Testing status
 
-- **Tested device:** the Xiaomi 15 Ultra main camera, under warm indoor light only.
-- **Not yet tested:** daylight with the Leica selector applied; the phone's other cameras; other phone models.
-- **Build 1.60:** not yet run on a phone.
+- **Tested device:** the Xiaomi 15 Ultra 1× main camera only.
+- **Handset result:** the signed 1.60 rebuild on main (29019, SHA-256 `57c0223e…ff19`) has the same white-balance patch, built with the 1.59 native libraries and assets. [Build record](../experiments/wb-guard-160/handset-build/README.md) The user reviewed two tungsten and eleven outdoor captures with it. On 1 December 2026 the user reported that the colour issue appears to be resolved. White-surface measurements from those captures have not yet been recorded here.
+- **Separate test APK:** the independently compiled 1.60 APK (`9814cf92…0036`) has not been run on a phone.
+- **Not yet tested:** the phone's other cameras; other phone models.
