@@ -1,5 +1,7 @@
 # Leica Auto WB under tungsten light (1.52–1.58)
 
+Root-cause summary: [M10R_WB_ROOT_CAUSE_TUNGSTEN.md](M10R_WB_ROOT_CAUSE_TUNGSTEN.md).
+
 A 1.58 capture on 30 November 2026 at 18:14 showed a magenta-blue cast on white surfaces. Settings: Xiaomi 15 Ultra main camera, Standard contrast, ISO 100, 30.1 ms, EV100 6.46. The room is lit by tungsten light. Its warm colour comes from the light, not from yellow paint; an earlier version of this note wrongly called it a yellow room. The photograph is private and not committed.
 
 ## Decision recorded in the sidecar
