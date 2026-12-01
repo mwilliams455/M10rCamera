@@ -64,6 +64,7 @@ Two indoor photographs were taken with the 29019 handset build on 1 December 202
 
 - **The magenta is gone.** At 09:56 the selector's temperature matched the phone's to within 1 mired. Its white was 0.005 uv greener, the largest offset recorded. The guard replaced only the tint, and the duvet has no magenta: a\* −0.6 to +0.8. Without it the duvet would have had a strong magenta-blue cast.
 - **Warmth is now the open question.** The duvet renders warm, at b\* +12 to +16, because the selector and the phone both put the light at about 2,915 K. The user's earlier manual white balance on a white duvet gave b\* +4. How much warmth to keep under tungsten is a temperature question, separate from the tint fault. The selector's search also ends at illuminant A (2,856 K): this frame sat at index 123 of 128, so it cannot assume a lamp much warmer than that.
+- **Decision (user, 1 December 2026).** The warm 1.60 rendering under tungsten is acceptable as it stands. A tungsten guard, offered as a user option as in the M9 app, is deferred until after the M10-R entry is merged into the M9 app. The app still carries the earlier opt-in output-colour guard (TUNGSTEN3J), retired since GUARDOFF3L.
 
 ## Fix
 
