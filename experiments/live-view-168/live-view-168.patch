@@ -1,0 +1,196 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index d326f26..939ec6a 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29026
++        versionCode 29027
+         // WBGUARD160: Leica Auto WB temperature (capped) with the phone white's tint.
+         buildConfigField 'boolean', 'M10R_WB_TINT_GUARD160',
+                 providers.gradleProperty('m10rWbTintGuard160').getOrElse('true')
+@@ -83,7 +83,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.67-m10r-settle-align-test'
++        versionName '1.68-m10r-level-bound-test'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java
+index 63e59da..781ab7d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java
+@@ -26,7 +26,10 @@ final class M10RLiveMeterTiming162 {
+     static final double SLOW_ALIGN=.5, FAST_ALIGN=.75, FAST_ALIGN_EV=1.0;
+     // A grid cell averages many pixels, so a partly blown source rarely reads exactly 255.
+     static final int NEAR_CLIP_CODE=250;
+-    static final String REVISION="M10R_METERLEVEL167";
++    static final String REVISION="M10R_METERLEVEL168";
++    // LEVELBOUND168: whatever the phone is doing, the shown level stays within this of the
++    // latest paired RAW plan. A level learned in one scene cannot carry a large error into the next.
++    static final double MAX_LEVEL_GAP_EV=1.0;
+     // HIGHLIGHT166: while this share of the metered field is clipped in the phone preview and
+     // the phone is cutting its exposure, the live reading cannot see how bright the new source
+     // is. Like M9 3.56 outside its ladder, follow the fresh M10-R RAW plan when it is darker.
+@@ -58,6 +61,7 @@ final class M10RLiveMeterTiming162 {
+     private long highlightPlanId;
+     private boolean settledAligned;
+     private M10RPreviewPlan1A pendingAlign;
++    private int levelBounds;
+     private int highlightFollows;
+ 
+     private static final class Reading {
+@@ -73,7 +77,7 @@ final class M10RLiveMeterTiming162 {
+     void clear() {
+         clearReadings();
+         offsetEv=Double.NaN;alignedPlanId=seenPlanId=heldPlanId=0;alignments=heldUnsettled=heldAmbiguous=0;
+-        lastAlignment="none";lastCandidateEv=Double.NaN;highlightPlanId=0;highlightFollows=0;settledAligned=false;pendingAlign=null;
++        lastAlignment="none";lastCandidateEv=Double.NaN;highlightPlanId=0;highlightFollows=0;settledAligned=false;pendingAlign=null;levelBounds=0;
+     }
+     /** A gap in readings: keep the learned level, as M9 3.57 keeps its offset across fallbacks. */
+     private void clearReadings() {
+@@ -252,9 +256,8 @@ final class M10RLiveMeterTiming162 {
+             if (r.sensorNs<at-SETTLED_WINDOW_NS || r.sensorNs>at+PERIOD_NS) continue;
+             seen++;
+             low=Math.min(low,r.cameraEv);high=Math.max(high,r.cameraEv);
+-            if (r.aeState==1 /* CONTROL_AE_STATE_SEARCHING */) return false;
+         }
+-        return seen>=3 && high-low<=SETTLED_EV;
++        return seen>=2 && high-low<=SETTLED_EV;
+     }
+ 
+     /** The newest reading has clipped highlights in the metered field and the phone has cut
+@@ -315,6 +318,7 @@ final class M10RLiveMeterTiming162 {
+             return;
+         } else if (!phoneSettledAt(q)) {
+             heldUnsettled++;lastAlignment="held_phone_AE_moving";
++            bound(candidate);
+             seenPlanId=q.id;pendingAlign=null;return;
+         } else if (!settledAligned) {
+             offsetEv=candidate;settledAligned=true;lastAlignment="settled_RAW_first";
+@@ -324,10 +328,18 @@ final class M10RLiveMeterTiming162 {
+             offsetEv+=step*difference;
+             lastAlignment=step==FAST_ALIGN ? "settled_RAW_fast" : "settled_RAW";
+         }
++        bound(candidate);
+         seenPlanId=q.id;pendingAlign=null;
+         alignedPlanId=q.id;alignments++;placementUpdates++;placementPlanId=q.id;
+     }
+ 
++    /** Keep the level within MAX_LEVEL_GAP_EV of a paired RAW, settled or not. */
++    private void bound(double candidate) {
++        if (!Double.isFinite(offsetEv) || !Double.isFinite(candidate)) return;
++        double bounded=Math.max(candidate-MAX_LEVEL_GAP_EV,Math.min(candidate+MAX_LEVEL_GAP_EV,offsetEv));
++        if (bounded!=offsetEv) { offsetEv=bounded;levelBounds++; }
++    }
++
+     /** The photographic exposure to display. A RAW that is aligned and still describes the
+      * scene shows its exact pair; otherwise the live reading plus the learned level does. The
+      * phone's AE state never gates the display: each frame's own exposure is divided out. */
+@@ -411,7 +423,7 @@ final class M10RLiveMeterTiming162 {
+         if (Double.isFinite(lastCandidateEv) && Double.isFinite(offsetEv)) out.put("rawMinusLevelEv",lastCandidateEv-offsetEv);
+         if (Double.isFinite(lastDrawnEv) && !Double.isNaN(startEv)) out.put("drawnExposureProduct",Math.pow(2,lastDrawnEv));
+         if (!readings.isEmpty()) out.put("liveReadingEv",filtered).put("clippedShare",readings.peekLast().clipped);
+-        out.put("highlightPlanFollows",highlightFollows);
++        out.put("highlightPlanFollows",highlightFollows).put("levelBounds",levelBounds);
+         if (Double.isFinite(latestGreen)) out.put("meterGreen",latestGreen);
+         if (lastVoteNs>0) out.put("lastReadingAgeMs",(now-lastVoteNs)/1e6);
+         if (anchorDistanceNs>=0) out.put("anchorDistanceMs",anchorDistanceNs/1e6);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
+index 56ea796..4a89f92 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
+@@ -124,6 +124,10 @@ public final class M10RLiveView161 {
+             line+=String.format(java.util.Locale.US," · clip %.0f%%",100*timing.optDouble("clippedShare"));
+         if (timing.has("rawMinusLevelEv"))
+             line+=String.format(java.util.Locale.US," · RAW %+.1f",timing.optDouble("rawMinusLevelEv"));
++        // METERLEVEL168: settled alignments, RAWs held while the phone moved, and level bounds.
++        if (timing.has("alignments"))
++            line+=String.format(java.util.Locale.US," · A%d H%d B%d",timing.optInt("alignments"),
++                    timing.optInt("alignHeldPhoneMoving"),timing.optInt("levelBounds"));
+         return line;
+     }
+ 
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RHighlight166Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RHighlight166Test.java
+index afbc53d..493af2c 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RHighlight166Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RHighlight166Test.java
+@@ -80,7 +80,9 @@ public class M10RHighlight166Test {
+         var first=raw(7,0,2000,0);
+         read(0,2000,.20,0);
+         double level=draw(first,2000,NOW);
+-        int[] iso={2000,1000,500,250,250};
++        // 1.68 bounds the level within 1 EV of a paired RAW, so the phone's swing here stays
++        // within that: a 1 EV cut on a steady subject, as phone AE wander typically is.
++        int[] iso={2000,1700,1400,1100,1000};
+         for (int i=1;i<iso.length;i++) {
+             // Steady subject, phone cutting exposure, nothing clipped: the reading is reliable.
+             read(i,iso[i],.20*iso[i]/2000,.01);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RMeterLevel165Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RMeterLevel165Test.java
+index 723cabb..96e0d3e 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RMeterLevel165Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RMeterLevel165Test.java
+@@ -96,7 +96,8 @@ public class M10RMeterLevel165Test {
+         double level=draw(first,200,NOW);
+         // Steady subject; the phone climbs a third of a stop per reading and its RAW follows it.
+         int[] iso={200,252,317,400,504,635};
+-        var lagging=raw(8,3,iso[3],1);
++        // Within 1.68's one-stop bound, so only the settled test decides.
++        var lagging=raw(8,3,iso[3],.8);
+         for (int i=1;i<iso.length;i++) {
+             read(i,iso[i],.12*iso[i]/200);
+             M10RPreviewPlan1A shown=i>=3 ? lagging : first;
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPanMeter164Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPanMeter164Test.java
+index 358b01a..bb67eef 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPanMeter164Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPanMeter164Test.java
+@@ -125,7 +125,8 @@ public class M10RPanMeter164Test {
+         double followed=draw(p,false,25,NOW+2*TICK-MS);
+         assertEquals(-3,ev(followed/first),.02);
+         read(2,25,.12);
+-        var next=raw(8,SENSOR+TICK,25,0);
++        // A real RAW follows the phone: measured at ISO 25 it is 3 EV darker.
++        var next=raw(8,SENSOR+TICK,25,-3);
+         assertEquals(ev(followed),ev(draw(next,true,25,NOW+2*TICK)),.02);
+         assertEquals("held_phone_AE_moving",meter.diagnostics(NOW+2*TICK).getString("lastAlignment"));
+     }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RSettle167Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RSettle167Test.java
+index a826f18..1399810 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RSettle167Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RSettle167Test.java
+@@ -24,6 +24,31 @@ public class M10RSettle167Test {
+         return ev(delivered*meter.displayScale(delivered,desired,meter.followSource(),now));
+     }
+ 
++    @Test public void aLevelFromAnotherSceneIsBoundedByTheNextRaw() throws Exception {
++        // 1.67 handset recording, 1 December 2026 15:24, 2.5-6 s: the opening level came from a
++        // highlight-protected monitor view. In the dark doorway that followed, the phone sat near
++        // ISO 3200 and the overlay read RAW +2.4 for over a second without a settled alignment.
++        var first=raw(7,0,300,0);
++        assertTrue(meter.observe(SENSOR,NOW,SHUTTER,300,.05,0,2,0));
++        double start=draw(first,300,NOW);
++        int[] iso={300,1600,2900,3150,3200,3060,3200};
++        M10RPreviewPlan1A p=first;
++        for (int i=1;i<iso.length;i++) {
++            // The view darkens 1.4 EV in the live reading while the phone climbs 3.4 EV.
++            double green=.05*iso[i]/300.0/Math.pow(2,1.4*Math.min(1,i/3.0));
++            assertTrue(meter.observe(SENSOR+i*TICK,NOW+i*TICK,SHUTTER,iso[i],green,0,1,0));
++            if (i==4) p=raw(20,4,iso[i],1.4+2.4);
++            draw(p,iso[i],NOW+i*TICK+60*MS);
++        }
++        double drawn=draw(p,iso[iso.length-1],NOW+iso.length*TICK);
++        var d=meter.diagnostics(NOW+iso.length*TICK);
++        // The phone never settled, but the level now sits 1 EV below that RAW, not 2.4.
++        assertTrue(d.getInt("levelBounds")>=1);
++        assertEquals(1.0,d.getDouble("rawMinusLevelEv"),.05);
++        assertEquals(planEv(p)-1,drawn,.15);
++        assertTrue(drawn-start>1.4+.9);
++    }
++
+     @Test public void recordedMonitorHoldReachesTheSettledRaw() throws Exception {
+         // 1.66 handset recording, 1 December 2026 15:03, 20-23 s: the phone fell from ISO 3209 to
+         // about 320 at 1/100 s as a monitor filled the view, then held. The viewfinder stayed

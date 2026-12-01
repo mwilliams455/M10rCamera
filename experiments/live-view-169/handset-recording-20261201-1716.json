@@ -1,0 +1,29 @@
+{
+  "build": "1.69-m10r-shutter-transition-test (29028)",
+  "device": "Xiaomi 15 Ultra, 1x camera, Multi-Field, Auto shutter and ISO",
+  "recorded": "2026-12-01 17:16, screen recording 15.8 s, with one photo taken at 17:16:29",
+  "method": "Debug overlay read at 10 fps with Tesseract 5.3.4; misreads removed. The photo's EXIF was read; no capture JSON was sent. The photo and recording are not committed.",
+  "adjustingEpisodesSeconds": [[1.5, 2.2], [3.6, 4.6], [5.3, 6.5], [7.0, 8.4], [14.3, 14.5]],
+  "adjustingNote": "Shown while the view moved or the phone ramped, including a swing toward the lamp at 3.6-5 s (viewfinder down 2.3 stops) and back; cleared within half a second of each hold.",
+  "rawMinusLevelEvSeen": [-0.4, 0.0, 0.5],
+  "viewfinderMinusHudEvBeforePress": {"samples": 20, "median": 0.02, "max": 0.14},
+  "press": {
+    "atSeconds": 8.9,
+    "lastAdjustingSeconds": 8.4,
+    "adjustingAtPress": false,
+    "viewfinder": {"gain": 0.96, "phoneShutterMs": 20.0, "phoneIso": 1782, "log2SecondsIso": 5.10},
+    "photoExif": {"exposureSeconds": 0.03349, "iso": 1000, "fNumber": 1.63, "focalLengthMm": 8.72, "log2SecondsIso": 5.07},
+    "photoMinusViewfinderEv": -0.03,
+    "clippedPixelPercent": 0.28,
+    "submittedSeconds": 10.7,
+    "pressToSubmittedSeconds": 1.8
+  },
+  "countersBeforeAndAfterShot": {"before": "A2 H3 B0", "after": "A4 H3 B0 at 14.1 s"},
+  "findings": [
+    "The adjusting flag behaved as designed: on during movement and phone ramps, off during holds.",
+    "The press came during a hold, so 1.69's transition rule correctly did not engage; the photo matched the viewfinder within 0.03 stop.",
+    "The RAW gap stayed within +/-0.5 stop.",
+    "Two settled alignments were added around the shot, consistent with the shared shutter measurement and an in-flight background plan; without the capture JSON this cannot be attributed.",
+    "Press to submitted took 1.8 s, longer than the 1.3 s of the 15:52 photo; a background RAW plan was displayed at 10.0 s, before the shutter recheck at 10.4 s."
+  ]
+}

@@ -1,0 +1,339 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 4d8642e..d326f26 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29025
++        versionCode 29026
+         // WBGUARD160: Leica Auto WB temperature (capped) with the phone white's tint.
+         buildConfigField 'boolean', 'M10R_WB_TINT_GUARD160',
+                 providers.gradleProperty('m10rWbTintGuard160').getOrElse('true')
+@@ -83,7 +83,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.66-m10r-highlight-follow-test'
++        versionName '1.67-m10r-settle-align-test'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java
+index 7c0e76d..63e59da 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java
+@@ -19,10 +19,14 @@ final class M10RLiveMeterTiming162 {
+     // A RAW measurement calibrates the live level only when the phone's physical exposure
+     // around it moved by less than this, matching the plan's own stable-reference test.
+     static final double SETTLED_EV=1.0/6;
+-    static final long SETTLED_WINDOW_NS=4*PERIOD_NS;
+-    // Per settled RAW (about one or two a second): about a 3 s time constant, or half the gap.
+-    static final double SLOW_ALIGN=.25, FAST_ALIGN=.5, FAST_ALIGN_EV=1.0;
+-    static final String REVISION="M10R_METERLEVEL166";
++    static final long SETTLED_WINDOW_NS=3*PERIOD_NS;
++    // 1.67: a settled RAW is the photograph's own exposure, so the level reaches it quickly.
++    // The first settled RAW after the opening estimate is taken whole; later ones move the
++    // level half way, or three quarters when they are more than 1 EV apart.
++    static final double SLOW_ALIGN=.5, FAST_ALIGN=.75, FAST_ALIGN_EV=1.0;
++    // A grid cell averages many pixels, so a partly blown source rarely reads exactly 255.
++    static final int NEAR_CLIP_CODE=250;
++    static final String REVISION="M10R_METERLEVEL167";
+     // HIGHLIGHT166: while this share of the metered field is clipped in the phone preview and
+     // the phone is cutting its exposure, the live reading cannot see how bright the new source
+     // is. Like M9 3.56 outside its ladder, follow the fresh M10-R RAW plan when it is darker.
+@@ -52,6 +56,8 @@ final class M10RLiveMeterTiming162 {
+     private String lastAlignment="none";
+     private double lastCandidateEv=Double.NaN;
+     private long highlightPlanId;
++    private boolean settledAligned;
++    private M10RPreviewPlan1A pendingAlign;
+     private int highlightFollows;
+ 
+     private static final class Reading {
+@@ -67,7 +73,7 @@ final class M10RLiveMeterTiming162 {
+     void clear() {
+         clearReadings();
+         offsetEv=Double.NaN;alignedPlanId=seenPlanId=heldPlanId=0;alignments=heldUnsettled=heldAmbiguous=0;
+-        lastAlignment="none";lastCandidateEv=Double.NaN;highlightPlanId=0;highlightFollows=0;
++        lastAlignment="none";lastCandidateEv=Double.NaN;highlightPlanId=0;highlightFollows=0;settledAligned=false;pendingAlign=null;
+     }
+     /** A gap in readings: keep the learned level, as M9 3.57 keeps its offset across fallbacks. */
+     private void clearReadings() {
+@@ -132,7 +138,7 @@ final class M10RLiveMeterTiming162 {
+             double[] signal=new double[rgb.length], clipped=new double[rgb.length];
+             for (int i=0;i<rgb.length;i++) {
+                 int red=(rgb[i]>>16)&255,g=(rgb[i]>>8)&255,blue=rgb[i]&255;
+-                if (red==255 || g==255 || blue==255) clipped[i]=1;
++                if (red>=NEAR_CLIP_CODE || g>=NEAR_CLIP_CODE || blue>=NEAR_CLIP_CODE) clipped[i]=1;
+                 signal[i]=Math.max(0,Math.min(1,green[0][red]+green[1][g]+green[2][blue]));
+             }
+             // A largely clipped meter area lacks a usable linear response.
+@@ -263,32 +269,63 @@ final class M10RLiveMeterTiming162 {
+         return last.cameraEv<=highest-FALLING_EV;
+     }
+ 
+-    /** Learn the level from each new RAW: the first one always, later ones only when the phone
+-     * was settled around it, so the level never inherits the phone's own AE lag. The decision
+-     * waits for one reading after the RAW, then is made once per plan. */
+-    private void align(M10RPreviewPlan1A p,boolean scenePaired) {
+-        if (p==null || p.id==seenPlanId) return;
+-        if (!scenePaired) {
+-            if (heldPlanId!=p.id) { heldPlanId=p.id;heldAmbiguous++;lastAlignment="held_unpaired"; }
++    /** The reading paired with a RAW's sensor time, or null: none within 350 ms, or a lighting
++     * step between the readings either side of it. Read-only, unlike relativeTo. */
++    private Reading readingAt(long rawSensorNs) {
++        Reading nearest=null,before=null,after=null;
++        long distance=Long.MAX_VALUE;
++        for (Reading r:readings) {
++            long d=Math.abs(r.sensorNs-rawSensorNs);
++            if (d<distance) { nearest=r;distance=d; }
++            if (r.sensorNs<=rawSensorNs) before=r;
++            if (r.sensorNs>=rawSensorNs && after==null) after=r;
++        }
++        if (nearest==null || distance>MAX_ANCHOR_DISTANCE_NS) return null;
++        if (before!=null && after!=null && before!=after && Math.abs(before.rawEv-after.rawEv)>BIG_CHANGE_EV
++                && distance>PERIOD_NS/4) return null;
++        return nearest;
++    }
++
++    /** Learn the level from each RAW: the first one always, later ones only when the phone was
++     * settled around it, so the level never inherits the phone's own AE lag. A RAW waits for
++     * one reading after it; 1.67 keeps it pending even when a newer RAW is already shown. */
++    private void align(M10RPreviewPlan1A p) {
++        if (p!=null && p.id!=seenPlanId && (pendingAlign==null || pendingAlign.id!=p.id)) {
++            if (pendingAlign!=null) decide(pendingAlign,true);
++            pendingAlign=p;
++        }
++        if (pendingAlign!=null) decide(pendingAlign,false);
++    }
++
++    /** Returns once the plan is decided or dropped; superseded drops an undecidable one. */
++    private void decide(M10RPreviewPlan1A q,boolean superseded) {
++        Reading r=readingAt(q.meterSensorTimestampNs);
++        if (r==null) {
++            if (superseded || lastSensorNs>q.meterSensorTimestampNs+MAX_ANCHOR_DISTANCE_NS) {
++                heldAmbiguous++;lastAlignment="held_unpaired";pendingAlign=null;
++            }
+             return;
+         }
+-        double candidate=log2((double)p.selection.exposureNs*p.selection.iso)-meterReferenceEv;
++        double candidate=log2((double)q.selection.exposureNs*q.selection.iso)-r.rawEv;
+         lastCandidateEv=candidate;
+         if (Double.isNaN(offsetEv)) {
+-            seenPlanId=p.id;lastAlignment="first_RAW";offsetEv=candidate;
+-        } else if (lastSensorNs<=p.meterSensorTimestampNs) {
++            lastAlignment="first_RAW";offsetEv=candidate;settledAligned=false;
++        } else if (lastSensorNs<=q.meterSensorTimestampNs) {
++            if (superseded) pendingAlign=null;
+             return;
++        } else if (!phoneSettledAt(q)) {
++            heldUnsettled++;lastAlignment="held_phone_AE_moving";
++            seenPlanId=q.id;pendingAlign=null;return;
++        } else if (!settledAligned) {
++            offsetEv=candidate;settledAligned=true;lastAlignment="settled_RAW_first";
+         } else {
+-            seenPlanId=p.id;
+-            if (!phoneSettledAt(p)) { heldUnsettled++;lastAlignment="held_phone_AE_moving";return; }
+-            // M9 3.56 alignment: a quick step when the two disagree by more than 1 EV, else a
+-            // gentle one, so a single RAW decision cannot jump the viewfinder and the shot.
+             double difference=candidate-offsetEv;
+             double step=Math.abs(difference)>FAST_ALIGN_EV ? FAST_ALIGN : SLOW_ALIGN;
+             offsetEv+=step*difference;
+             lastAlignment=step==FAST_ALIGN ? "settled_RAW_fast" : "settled_RAW";
+         }
+-        alignedPlanId=p.id;alignments++;placementUpdates++;placementPlanId=p.id;
++        seenPlanId=q.id;pendingAlign=null;
++        alignedPlanId=q.id;alignments++;placementUpdates++;placementPlanId=q.id;
+     }
+ 
+     /** The photographic exposure to display. A RAW that is aligned and still describes the
+@@ -296,8 +333,7 @@ final class M10RLiveMeterTiming162 {
+      * phone's AE state never gates the display: each frame's own exposure is divided out. */
+     double followPlan(M10RPreviewPlan1A p,boolean stable,double delivered,double userGain,long now) {
+         boolean moving=sceneNeedsRecheck(p==null ? 0 : p.meterSensorTimestampNs,now);
+-        boolean paired=p!=null && Double.isFinite(meterReferenceEv);
+-        align(p,paired);
++        align(p);
+         if (Double.isFinite(offsetEv) && freshReading(now) && !readings.isEmpty()) {
+             double level=filtered+offsetEv;
+             if (p!=null && highlightsEntering() && now>=p.completedNs && now-p.completedNs<=PLAN_FRESH_NS) {
+@@ -372,6 +408,7 @@ final class M10RLiveMeterTiming162 {
+                 .put("alignedPlanId",alignedPlanId);
+         if (Double.isFinite(offsetEv)) out.put("levelOffsetEv",offsetEv);
+         if (Double.isFinite(lastCandidateEv)) out.put("lastRawLevelEv",lastCandidateEv);
++        if (Double.isFinite(lastCandidateEv) && Double.isFinite(offsetEv)) out.put("rawMinusLevelEv",lastCandidateEv-offsetEv);
+         if (Double.isFinite(lastDrawnEv) && !Double.isNaN(startEv)) out.put("drawnExposureProduct",Math.pow(2,lastDrawnEv));
+         if (!readings.isEmpty()) out.put("liveReadingEv",filtered).put("clippedShare",readings.peekLast().clipped);
+         out.put("highlightPlanFollows",highlightFollows);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
+index 9d3e914..56ea796 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
+@@ -115,9 +115,16 @@ public final class M10RLiveView161 {
+                 || !M10RPreviewState1A.current(s.observation)) return "—";
+         JSONObject timing=s.values.optJSONObject("meterTiming162");
+         if (timing==null) return "—";
+-        return String.format(java.util.Locale.US,"%.1f ms · ISO %d · %s · %s",
++        String line=String.format(java.util.Locale.US,"%.1f ms · ISO %d · %s · %s",
+                 s.observation.exposureNs/1e6,s.observation.iso,timing.optString("source"),
+                 s.values.optBoolean("exactTimestamp") ? "paired" : "recent");
++        // METERLEVEL167: clipped share of the metered grid, and how far the latest RAW plan
++        // would move the shown level (positive: brighter).
++        if (timing.has("clippedShare"))
++            line+=String.format(java.util.Locale.US," · clip %.0f%%",100*timing.optDouble("clippedShare"));
++        if (timing.has("rawMinusLevelEv"))
++            line+=String.format(java.util.Locale.US," · RAW %+.1f",timing.optDouble("rawMinusLevelEv"));
++        return line;
+     }
+ 
+     /** Freeze at admission, before autofocus, the background probe or still processing. */
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RHighlight166Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RHighlight166Test.java
+index 2939dc9..afbc53d 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RHighlight166Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RHighlight166Test.java
+@@ -60,19 +60,20 @@ public class M10RHighlight166Test {
+         assertNotEquals("highlight_RAW",meter.followSource());
+     }
+ 
+-    @Test public void aSteadyClippedWindowKeepsTheLiveLevel() {
++    @Test public void aSteadyClippedWindowIsAlignedNotFollowed() throws Exception {
+         var first=raw(7,0,600,0);
+         read(0,600,.20,.2);
+         double level=draw(first,600,NOW);
+-        // A fresh plan a stop darker, as Multi-Field decisions can swing on a window. With the
+-        // phone steady it only realigns the level in M9 steps; the view does not jump to it.
++        // A fresh plan a stop darker on a steady, clipped window: the phone is not cutting its
++        // exposure, so the highlight rule stays out and the settled RAW realigns the level.
+         var darker=raw(10,1,600,-1);
+         for (int i=1;i<=3;i++) {
+             read(i,600,.20,.2);
+-            double drawn=draw(darker,600,NOW+i*TICK+60*MS);
++            draw(darker,600,NOW+i*TICK+60*MS);
+             assertNotEquals("highlight_RAW",meter.followSource());
+-            assertTrue("step "+(drawn-level),drawn-level>-.35);
+         }
++        assertEquals("settled_RAW_first",meter.diagnostics(NOW+3*TICK+60*MS).getString("lastAlignment"));
++        assertEquals(planEv(darker),draw(darker,600,NOW+3*TICK+60*MS+TICK),.02);
+     }
+ 
+     @Test public void anUnclippedPhoneCutKeepsTheLiveLevel() {
+@@ -89,6 +90,18 @@ public class M10RHighlight166Test {
+         }
+     }
+ 
++    @Test public void theOverlayNamesTheClippedShareAndTheRawGap() throws Exception {
++        var o=new M10RPreviewState1A.Observation(fixture.owner,"cam","controls",null,null,NOW,0,0,SENSOR,SHUTTER,200);
++        M10RPreviewState1A.observe(o);
++        var timing=new JSONObject().put("source","relative_scene").put("clippedShare",.12).put("rawMinusLevelEv",-1.84);
++        M10RLiveView161.publish(new M10RLiveView161.Sample(o,NOW,new JSONObject().put("exactTimestamp",true).put("meterTiming162",timing)));
++        try {
++            assertEquals("10.0 ms · ISO 200 · relative_scene · paired · clip 12% · RAW -1.8",M10RLiveView161.debugMeterInput(NOW+MS));
++        } finally {
++            M10RLiveView161.clearSample();M10RPreviewState1A.clear(null);
++        }
++    }
++
+     @Test public void theShotAcceptsAHighlightPlanFrame() throws Exception {
+         JSONObject timing=new JSONObject().put("source","highlight_RAW").put("drawnExposureProduct",2.0e9);
+         JSONObject view=new JSONObject().put("status","measured").put("frame",
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RMeterLevel165Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RMeterLevel165Test.java
+index d6dcf6c..723cabb 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RMeterLevel165Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RMeterLevel165Test.java
+@@ -62,21 +62,22 @@ public class M10RMeterLevel165Test {
+         assertTrue("late step "+largestLateStep,largestLateStep<.1);
+         JSONObject d=meter.diagnostics(NOW+iso.length*TICK);
+         assertEquals(3,d.getInt("alignHeldPhoneMoving"));
+-        assertEquals("settled_RAW",d.getString("lastAlignment"));
++        assertTrue(d.getString("lastAlignment").startsWith("settled_RAW"));
+     }
+ 
+-    @Test public void settledRawsAlignTheLevelInM9Steps() throws Exception {
++    @Test public void settledRawsAlignTheLevelQuickly() throws Exception {
+         var first=raw(7,0,200,0);
+         for (int i=0;i<=5;i++) read(i,200,.12);
+         double level=draw(first,200,NOW+5*TICK);
+         assertEquals(planEv(first),level,1e-6);
+-        // A settled RAW 0.6 EV brighter than the level moves it a quarter of the way.
++        // 1.67: the first settled RAW after the opening estimate is taken whole.
+         var near=raw(8,4,200,.6);
+         read(6,200,.12);
+         draw(near,200,NOW+6*TICK);
+         double moved=draw(near,200,NOW+7*TICK)-level;
+-        assertEquals(.25*(planEv(near)-planEv(first)),moved,.02);
+-        // One more than 1 EV away moves it half way.
++        assertEquals(planEv(near)-planEv(first),moved,.02);
++        assertEquals("settled_RAW_first",meter.diagnostics(NOW+7*TICK).getString("lastAlignment"));
++        // A later one more than 1 EV away moves it three quarters of the way.
+         var far=raw(9,6,200,2);
+         read(7,200,.12);
+         draw(far,200,NOW+7*TICK);
+@@ -85,7 +86,7 @@ public class M10RMeterLevel165Test {
+         double after=draw(far,200,NOW+9*TICK);
+         double gap=planEv(far)-(level+moved);
+         assertTrue(gap>1);
+-        assertEquals(.5*gap,after-before,.03);
++        assertEquals(.75*gap,after-before,.03);
+         assertEquals("settled_RAW_fast",meter.diagnostics(NOW+9*TICK).getString("lastAlignment"));
+     }
+ 
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RSettle167Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RSettle167Test.java
+new file mode 100644
+index 0000000..a826f18
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RSettle167Test.java
+@@ -0,0 +1,52 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++/** METERLEVEL167: once the phone settles, the level reaches the settled RAW within a beat or two. */
++public class M10RSettle167Test {
++    private static final long MS=1_000_000L, NOW=1_100*MS, SENSOR=9_000*MS;
++    private static final long TICK=M10RLiveMeterTiming162.PERIOD_NS, SHUTTER=10*MS;
++    private final M10RLiveMeterTiming162 meter=new M10RLiveMeterTiming162();
++    private final M10RPreviewPlan1ATest fixture=new M10RPreviewPlan1ATest();
++
++    private static double ev(double v) { return M10RLiveMeterTiming162.log2(v); }
++    private static double planEv(M10RPreviewPlan1A p) { return ev((double)p.selection.exposureNs*p.selection.iso); }
++    private M10RPreviewPlan1A raw(long id,int reading,int iso,double compensation) {
++        var p=fixture.plan(compensation,false);
++        long done=NOW+reading*TICK+50*MS;
++        return new M10RPreviewPlan1A(id,p.owner,p.cameraKey,p.controls,done-60*MS,done,
++                SHUTTER,iso,p.selection,null,SENSOR+reading*TICK);
++    }
++    private double draw(M10RPreviewPlan1A p,int iso,long now) {
++        double delivered=(double)SHUTTER*iso;
++        double desired=meter.followPlan(p,false,delivered,1,now);
++        return ev(delivered*meter.displayScale(delivered,desired,meter.followSource(),now));
++    }
++
++    @Test public void recordedMonitorHoldReachesTheSettledRaw() throws Exception {
++        // 1.66 handset recording, 1 December 2026 15:03, 20-23 s: the phone fell from ISO 3209 to
++        // about 320 at 1/100 s as a monitor filled the view, then held. The viewfinder stayed
++        // 1.8-2.1 EV above the phone's preview and crept only 0.2 EV in 1.4 s. Phone ISO per
++        // reading follows the overlay; the live reading is modelled as missing 1.3 EV of the fall
++        // (clipped highlights), and the RAW plans as following the phone.
++        int[] iso={3209,1221,713,493,396,326,321,318,315,324,324,321};
++        var first=raw(7,0,iso[0],0);
++        assertTrue(meter.observe(SENSOR,NOW,SHUTTER,iso[0],.20,0,2,0));
++        double start=draw(first,iso[0],NOW);
++        M10RPreviewPlan1A p=first;
++        double drawn=start;
++        for (int i=1;i<iso.length;i++) {
++            double fall=ev((double)iso[i]/iso[0]);
++            // The phone keeps green near constant; clipping hides 1.3 EV of the brightening.
++            double green=.20/Math.pow(2,1.3*Math.min(1,i/5.0));
++            assertTrue(meter.observe(SENSOR+i*TICK,NOW+i*TICK,SHUTTER,iso[i],green,0,2,.01));
++            p=raw(10+i,i,iso[i],fall);
++            drawn=draw(p,iso[i],NOW+i*TICK+60*MS);
++        }
++        drawn=draw(p,iso[iso.length-1],NOW+iso.length*TICK);
++        // 1.66 would still be about 1.3 EV above the plan here.
++        assertEquals(planEv(p),drawn,.1);
++        assertTrue(meter.diagnostics(NOW+iso.length*TICK).getString("lastAlignment").startsWith("settled_RAW"));
++    }
++}

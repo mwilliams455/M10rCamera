@@ -1,6 +1,10 @@
 # M10rCamera
 
-The current Live View test build is **1.64-m10r-pan-meter-test** (29023). During a pan, the viewfinder uses measured changes in scene brightness to compensate for changes in the phone’s shutter speed and ISO. [Build, pan measurements and handset check](experiments/live-view-164/README.md) · [1.64 verification record](experiments/live-view-164/verification.json)
+The current Live View test build is **1.69-m10r-shutter-transition-test** (29028). A press while the view is still adjusting takes the fresh shutter measurement, within 1/3 stop. [1.69 build and handset check](experiments/live-view-169/README.md)
+
+The previous Live View build is **1.67-m10r-settle-align-test** (29026). As in the M9 app, one steady meter level sets both the viewfinder and the shot. It is recalibrated from M10-R RAW measurements taken while the phone's exposure is settled, and follows the RAW plan while a bright source entering the view clips the phone preview. [1.67 build and handset check](experiments/live-view-167/README.md) · [1.66 highlights](experiments/live-view-166/README.md) · [1.65 meter level](experiments/live-view-165/README.md)
+
+The previous Live View build is **1.64-m10r-pan-meter-test** (29023). [1.64 pan measurements](experiments/live-view-164/README.md)
 
 The white-balance baseline is **1.60-m10r-wb-tint-guard-test** (29019). It uses the registered RAW stream calibration to combine the M10-R selector's estimated temperature with the phone's tint for eligible Auto WB stills. The signed rebuild was tested on the Xiaomi 15 Ultra main camera in tungsten and daylight. [Reproduce the handset build](experiments/wb-guard-160/handset-build/README.md) · [White-balance implementation](experiments/wb-guard-160/README.md)
 
