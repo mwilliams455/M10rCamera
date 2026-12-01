@@ -26,3 +26,22 @@ The white surfaces' black-subtracted, lens-shading-corrected RAW ratios agree wi
 ## Proposed guard (not implemented)
 
 Accept the selector's white only within about 0.12–0.15 stop of the frame's phone capture white, per R/G and B/G. Otherwise use the phone white and record the reason. Before adopting it, check this frame and the earlier APPLIED captures by replay.
+
+## Systematic tint in Leica-selected whites (1 December 2026)
+
+Every Auto WB capture in which the Leica selector was applied showed magenta neutrals:
+
+- 1.52 indoor: a\* +1 to +4.
+- 1.58 yellow room: a\* +2 to +4.
+- A living-room capture: duvet a\* +2.6 to +7.3, skin hue about 29°.
+
+Captures that used the phone white did not. The phone white and the Leica white were each measured against the calibrated physical-camera blackbody curve, separating warmth (along the curve) from tint (across it). In both replayable APPLIED captures, the Leica white assumed light about **0.09–0.11 stop greener** than the phone white. The yellow room also had a 35-mired temperature error, the indoor capture 14 mired.
+
+**Replay of the candidate rule.** Keep Leica's temperature, capped at ±15 mired from the phone white, and use the phone white's tint. Results:
+
+- Indoor: humidifier a\* +1.2 → −0.9, ceiling +2.1 → −1.0.
+- Yellow room: doors a\* +2.0 → −1.0 to −1.7, b\* −12.9 → −3.0 to −5.7.
+
+**Handset confirmation.** The user white-balanced the same living-room scene manually on the white duvet. The duvet came out at a\* −1.8 to −2.3 and b\* +4, and skin hue at 68°. The user judged the result to look very much like an M10-R.
+
+**Conclusion.** The visible colour fault is the Auto WB decision, not the M10-R colour rendering (CC0, tone, CC1, DG). Fixing the selector's tint and limiting its temperature departures takes priority over sensor-response calibration.
