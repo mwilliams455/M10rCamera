@@ -1,0 +1,309 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 939ec6a..67f9743 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29027
++        versionCode 29028
+         // WBGUARD160: Leica Auto WB temperature (capped) with the phone white's tint.
+         buildConfigField 'boolean', 'M10R_WB_TINT_GUARD160',
+                 providers.gradleProperty('m10rWbTintGuard160').getOrElse('true')
+@@ -83,7 +83,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.68-m10r-level-bound-test'
++        versionName '1.69-m10r-shutter-transition-test'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 03774f0..6c0438d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -4926,7 +4926,19 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                         in.controlsKey,output.probe.observedAtNs,System.nanoTime(),output.probe.referenceExposureNs,
+                         output.probe.referenceIso,selection,report,output.probe.textureTimestampNs),in.previewGeneration4B);
+                 }
+-            }else captureStillPicturePrepared1C(selection,report);
++            }else{
++                captureStillPicturePrepared1C(selection,report);
++                // SHOT169: the fresh measurement made at the shutter also re-levels the
++                // viewfinder, under the same settled and bound rules as a background RAW.
++                if(output!=null&&selection.plan.ready()&&!selection.fallback){
++                    try{
++                        com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.publish(
++                            new com.particlesdevs.photoncamera.m10r.M10RPreviewPlan1A(in.id,in.session,in.cameraKey,
++                            in.controlsKey,output.probe.observedAtNs,System.nanoTime(),output.probe.referenceExposureNs,
++                            output.probe.referenceIso,selection,report,output.probe.textureTimestampNs),in.previewGeneration4B);
++                    }catch(RuntimeException e){Log.w(TAG,"M10R shutter measurement not shared with the viewfinder",e);}
++                }
++            }
+         }catch(Exception|LinkageError|OutOfMemoryError e){
+             if(background)Log.w(TAG,"M10R preview selection unavailable",e);
+             else m10rAbortShot1C("selection failed: "+e.getMessage());
+@@ -4939,7 +4951,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+ 
+     /** METERLEVEL165: the photograph takes the exposure the viewfinder showed at admission,
+      * as the M9 meter timing captures its displayed energy. Locks, manual exposure, the timing
+-     * switch off and frames drawn before the meter had a level keep their own selection. */
++     * switch off and frames drawn before the meter had a level keep their own selection.
++     * SHOT169: a press while the view was still adjusting takes the fresh M10-R measurement
++     * made at the shutter, within 1/3 stop of it, because the shown level lags large changes. */
+     private com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.Selection m10rViewfinderLevel165(
+             com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.Selection e1c,M10RShotContrast4B settings,
+             org.json.JSONObject payload) {
+@@ -4948,10 +4962,19 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         var limits=m10rLevelLimits165();
+         if(limits==null)return e1c;
+         try{
+-            var shot=com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.retarget(e1c,shown,limits);
++            String decision=payload.optString("exposureDecision161");
++            boolean freshMeasurement="shutter_recheck".equals(decision)||"fresh_displayed_plan".equals(decision);
++            boolean adjusting=com.particlesdevs.photoncamera.m10r.M10RLiveView161.adjusting169(settings.liveView);
++            double fresh=(double)e1c.exposureNs*e1c.iso;
++            double target=com.particlesdevs.photoncamera.m10r.M10RLiveView161.shotTarget169(shown,fresh,adjusting&&freshMeasurement);
++            var shot=com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.retarget(e1c,target,limits);
+             payload.put("meterLevel165",new org.json.JSONObject()
+                     .put("revision",com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.LEVEL_REVISION)
+                     .put("applied",shot!=e1c).put("displayedExposureProductNsIso",shown)
++                    .put("viewfinderAdjusting",adjusting).put("freshMeasurement",freshMeasurement)
++                    .put("freshExposureProductNsIso",fresh).put("targetExposureProductNsIso",target)
++                    .put("transitionBandEv",com.particlesdevs.photoncamera.m10r.M10RLiveView161.shotBandEv169())
++                    .put("shotMinusFreshEv",Math.log((double)shot.exposureNs*shot.iso/fresh)/Math.log(2))
+                     .put("selectionBeforeExposureNs",e1c.exposureNs).put("selectionBeforeIso",e1c.iso)
+                     .put("selectedExposureNs",shot.exposureNs).put("selectedIso",shot.iso)
+                     .put("shotMinusSelectionEv",Math.log((double)shot.exposureNs*shot.iso/((double)e1c.exposureNs*e1c.iso))/Math.log(2))
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureCapture1B.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureCapture1B.java
+index 845201f..58b756e 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureCapture1B.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureCapture1B.java
+@@ -63,7 +63,7 @@ public final class M10RExposureCapture1B {
+      * reference permits user-EV-only fallback. Missing reference -> no new allocation;
+      * the caller must retain its physical preview request, NOT fall through to old +MFM.
+      */
+-    public static final String LEVEL_REVISION="M10R_METERLEVEL165_CAPTURE";
++    public static final String LEVEL_REVISION="M10R_METERLEVEL169_CAPTURE";
+     /**
+      * METERLEVEL165: give the photograph the photographic exposure the viewfinder showed at
+      * the shutter, as the M9 meter timing captures its displayed energy. The same A-mode
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java
+index 781ab7d..c9ac924 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java
+@@ -26,7 +26,7 @@ final class M10RLiveMeterTiming162 {
+     static final double SLOW_ALIGN=.5, FAST_ALIGN=.75, FAST_ALIGN_EV=1.0;
+     // A grid cell averages many pixels, so a partly blown source rarely reads exactly 255.
+     static final int NEAR_CLIP_CODE=250;
+-    static final String REVISION="M10R_METERLEVEL168";
++    static final String REVISION="M10R_METERLEVEL169";
+     // LEVELBOUND168: whatever the phone is doing, the shown level stays within this of the
+     // latest paired RAW plan. A level learned in one scene cannot carry a large error into the next.
+     static final double MAX_LEVEL_GAP_EV=1.0;
+@@ -35,6 +35,11 @@ final class M10RLiveMeterTiming162 {
+     // is. Like M9 3.56 outside its ladder, follow the fresh M10-R RAW plan when it is darker.
+     static final double CLIP_FRACTION=.04, FALLING_EV=1.0/3;
+     static final long PLAN_FRESH_NS=600_000_000L;
++    // SHOT169: the viewfinder is still adjusting when the phone's exposure or the live reading
++    // moved this much over the settled window. A shutter press then takes the fresh M10-R
++    // measurement made at the shutter, within SHOT_BAND_EV of it, instead of the shown level,
++    // which lags large scene changes (1.68 handset photo, 1 December 2026 15:52).
++    static final double ADJUSTING_EV=1.0/3, SHOT_BAND_EV=1.0/3;
+     private static final double LOG2=Math.log(2);
+     private final double[] history=new double[4];
+     private final ArrayDeque<Reading> readings=new ArrayDeque<>(16);
+@@ -272,6 +277,28 @@ final class M10RLiveMeterTiming162 {
+         return last.cameraEv<=highest-FALLING_EV;
+     }
+ 
++    /** {phone exposure range, live reading range} over the settled window up to the newest
++     * reading, in EV; NaN without two readings in it. */
++    private double[] recentRanges() {
++        Reading last=readings.peekLast();
++        if (last==null) return new double[]{Double.NaN,Double.NaN};
++        double cameraLow=last.cameraEv,cameraHigh=last.cameraEv,rawLow=last.rawEv,rawHigh=last.rawEv;
++        int seen=0;
++        for (Reading r:readings) {
++            if (r.sensorNs<last.sensorNs-SETTLED_WINDOW_NS) continue;
++            seen++;
++            cameraLow=Math.min(cameraLow,r.cameraEv);cameraHigh=Math.max(cameraHigh,r.cameraEv);
++            rawLow=Math.min(rawLow,r.rawEv);rawHigh=Math.max(rawHigh,r.rawEv);
++        }
++        return seen<2 ? new double[]{Double.NaN,Double.NaN} : new double[]{cameraHigh-cameraLow,rawHigh-rawLow};
++    }
++
++    /** SHOT169: the phone's exposure or the live reading is still moving. */
++    boolean adjusting() {
++        double[] range=recentRanges();
++        return range[0]>=ADJUSTING_EV || range[1]>=ADJUSTING_EV;
++    }
++
+     /** The reading paired with a RAW's sensor time, or null: none within 350 ms, or a lighting
+      * step between the readings either side of it. Read-only, unlike relativeTo. */
+     private Reading readingAt(long rawSensorNs) {
+@@ -406,6 +433,22 @@ final class M10RLiveMeterTiming162 {
+         double product=meter.optDouble("drawnExposureProduct",0);
+         return product>0 && Double.isFinite(product) ? product : 0;
+     }
++    /** SHOT169: the frame frozen at shutter admission was drawn while the view was adjusting. */
++    static boolean adjustingAt(JSONObject frozenView) {
++        JSONObject frame=frozenView==null ? null : frozenView.optJSONObject("frame");
++        JSONObject meter=frame==null ? null : frame.optJSONObject("meterTiming162");
++        return meter!=null && meter.optBoolean("adjusting",false);
++    }
++    /**
++     * SHOT169: the exposure product the photograph takes. Normally the shown level, as since
++     * 1.65. While the view was adjusting, the fresh M10-R measurement at the shutter is more
++     * current than the lagging level, so the shot stays within SHOT_BAND_EV of it.
++     */
++    static double shotTarget(double shown,double fresh,boolean adjusting) {
++        if (!adjusting || !(fresh>0) || !Double.isFinite(fresh) || !(shown>0)) return shown;
++        double band=Math.pow(2,SHOT_BAND_EV);
++        return Math.max(fresh/band,Math.min(fresh*band,shown));
++    }
+     private double visibleEv(long now) {
+         double f=Math.min(1,Math.max(0,(now-startNs)/(double)PERIOD_NS));
+         return startEv+(targetEv-startEv)*f;
+@@ -428,6 +471,9 @@ final class M10RLiveMeterTiming162 {
+         if (lastVoteNs>0) out.put("lastReadingAgeMs",(now-lastVoteNs)/1e6);
+         if (anchorDistanceNs>=0) out.put("anchorDistanceMs",anchorDistanceNs/1e6);
+         if (Double.isFinite(sceneDelta)) out.put("relativeSceneEv",sceneDelta);
++        double[] range=recentRanges();
++        if (Double.isFinite(range[0])) out.put("recentPhoneRangeEv",range[0]).put("recentReadingRangeEv",range[1]);
++        out.put("adjusting",adjusting());
+         return out;
+     }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
+index 4a89f92..19869a7 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
+@@ -128,6 +128,8 @@ public final class M10RLiveView161 {
+         if (timing.has("alignments"))
+             line+=String.format(java.util.Locale.US," · A%d H%d B%d",timing.optInt("alignments"),
+                     timing.optInt("alignHeldPhoneMoving"),timing.optInt("levelBounds"));
++        // SHOT169: a press now takes the fresh measurement at the shutter, within 1/3 stop.
++        if (timing.optBoolean("adjusting",false)) line+=" · adjusting";
+         return line;
+     }
+ 
+@@ -136,6 +138,13 @@ public final class M10RLiveView161 {
+     public static double displayedProduct165(JSONObject frozenView) {
+         return M10RLiveMeterTiming162.displayedProduct(frozenView);
+     }
++    public static boolean adjusting169(JSONObject frozenView) {
++        return M10RLiveMeterTiming162.adjustingAt(frozenView);
++    }
++    public static double shotTarget169(double shown,double fresh,boolean adjusting) {
++        return M10RLiveMeterTiming162.shotTarget(shown,fresh,adjusting);
++    }
++    public static double shotBandEv169() { return M10RLiveMeterTiming162.SHOT_BAND_EV; }
+     public static synchronized JSONObject freeze(Object session, String key, String controls, long now) {
+         return freeze(session,key,controls,now,M10RPreviewState1A.display());
+     }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RShot169Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RShot169Test.java
+new file mode 100644
+index 0000000..c48ad67
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RShot169Test.java
+@@ -0,0 +1,97 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import org.json.JSONObject;
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++/** SHOT169: a press while the view is adjusting takes the fresh shutter measurement, within 1/3 stop. */
++public class M10RShot169Test {
++    private static final long MS=1_000_000L, NOW=1_100*MS, SENSOR=9_000*MS;
++    private static final long TICK=M10RLiveMeterTiming162.PERIOD_NS, SHUTTER=10*MS;
++    private static final double THIRD=1.0/3;
++    private final M10RLiveMeterTiming162 meter=new M10RLiveMeterTiming162();
++
++    private static double ev(double v) { return M10RLiveMeterTiming162.log2(v); }
++    private static JSONObject frozen(JSONObject timing) throws Exception {
++        return new JSONObject().put("status","measured").put("frame",
++                new JSONObject().put("modeDrawn","exposure_simulation").put("meterTiming162",timing));
++    }
++
++    @Test public void recordedPressAfterAPanTakesTheFreshMeasurement() throws Exception {
++        // 1.68 handset photo, 1 December 2026 15:52:41: the viewfinder drew 1/30 s at ISO 400
++        // (13.39e9 ns x ISO) while the fresh measurement at the shutter asked for 1/29 s at
++        // ISO 800 (27.69e9). 1.68 took the viewfinder's exposure, 1.05 stops below it.
++        double shown=13_392_798_661.0, fresh=34_612_500.0*800;
++        double shot=M10RLiveMeterTiming162.shotTarget(shown,fresh,true);
++        assertEquals(-THIRD,ev(shot/fresh),1e-9);
++        assertEquals(.71,ev(shot/shown),.01);
++        // A view that has stopped adjusting still gives the shot exactly what it showed.
++        assertEquals(shown,M10RLiveMeterTiming162.shotTarget(shown,fresh,false),0);
++    }
++
++    @Test public void aSmallGapMidTransitionKeepsTheViewfinder() {
++        double fresh=10e9;
++        double under=fresh*Math.pow(2,-.25), over=fresh*Math.pow(2,.3);
++        assertEquals(under,M10RLiveMeterTiming162.shotTarget(under,fresh,true),0);
++        assertEquals(over,M10RLiveMeterTiming162.shotTarget(over,fresh,true),0);
++        // Too bright by more than the band: limited to 1/3 stop above the fresh measurement.
++        assertEquals(THIRD,ev(M10RLiveMeterTiming162.shotTarget(fresh*4,fresh,true)/fresh),1e-9);
++        // Without a usable fresh measurement the shown level stands.
++        assertEquals(under,M10RLiveMeterTiming162.shotTarget(under,0,true),0);
++        assertEquals(under,M10RLiveMeterTiming162.shotTarget(under,Double.NaN,true),0);
++    }
++
++    @Test public void theRecordedPhoneRampMarksTheViewAdjusting() throws Exception {
++        // Phone ISO at 1/100 s over the second before the 15:52:41 press, one per reading,
++        // then a steady hold. The scene is modelled as fixed, so only the phone moves.
++        int[] iso={975,1508,2067,2676,2676,2676,2676,2676};
++        for (int i=0;i<iso.length;i++) {
++            assertTrue(meter.observe(SENSOR+i*TICK,NOW+i*TICK,SHUTTER,iso[i],.05*iso[i]/975.0,0,1,0));
++            JSONObject d=meter.diagnostics(NOW+i*TICK);
++            if (i>=1 && i<=4) assertTrue("reading "+i,d.getBoolean("adjusting"));
++            if (i==3) assertEquals(ev(2676.0/975),d.getDouble("recentPhoneRangeEv"),1e-9);
++        }
++        // Once the phone has held for the settled window, a press keeps the viewfinder's exposure.
++        JSONObject d=meter.diagnostics(NOW+iso.length*TICK);
++        assertFalse(d.getBoolean("adjusting"));
++        assertEquals(0,d.getDouble("recentPhoneRangeEv"),1e-9);
++        assertEquals(0,d.getDouble("recentReadingRangeEv"),1e-9);
++    }
++
++    @Test public void aSceneChangeAtAFixedPhoneExposureIsAlsoAdjusting() throws Exception {
++        // The phone holds while the view moves: the live reading changes by half a stop.
++        assertTrue(meter.observe(SENSOR,NOW,SHUTTER,400,.10,0,2,0));
++        assertTrue(meter.observe(SENSOR+TICK,NOW+TICK,SHUTTER,400,.10/Math.pow(2,.5),0,2,0));
++        JSONObject d=meter.diagnostics(NOW+TICK);
++        assertEquals(0,d.getDouble("recentPhoneRangeEv"),1e-9);
++        assertEquals(.5,d.getDouble("recentReadingRangeEv"),1e-9);
++        assertTrue(d.getBoolean("adjusting"));
++        assertTrue(M10RLiveMeterTiming162.adjustingAt(frozen(d)));
++    }
++
++    @Test public void onlyAFrozenAdjustingFrameIsAdjusting() throws Exception {
++        assertFalse(M10RLiveMeterTiming162.adjustingAt(null));
++        assertFalse(M10RLiveMeterTiming162.adjustingAt(new JSONObject().put("status","measured")));
++        assertFalse(M10RLiveMeterTiming162.adjustingAt(frozen(new JSONObject().put("source","relative_scene"))));
++        assertFalse(M10RLiveMeterTiming162.adjustingAt(frozen(new JSONObject().put("adjusting",false))));
++        assertTrue(M10RLiveMeterTiming162.adjustingAt(frozen(new JSONObject().put("adjusting",true))));
++        // A single reading has no range yet.
++        assertTrue(meter.observe(SENSOR,NOW,SHUTTER,400,.10,0,2,0));
++        JSONObject d=meter.diagnostics(NOW);
++        assertFalse(d.getBoolean("adjusting"));
++        assertFalse(d.has("recentPhoneRangeEv"));
++    }
++
++    @Test public void theOverlayNamesAnAdjustingView() throws Exception {
++        M10RPreviewPlan1ATest fixture=new M10RPreviewPlan1ATest();
++        var o=new M10RPreviewState1A.Observation(fixture.owner,"cam","controls",null,null,NOW,0,0,SENSOR,SHUTTER,200);
++        M10RPreviewState1A.observe(o);
++        var timing=new JSONObject().put("source","relative_scene").put("clippedShare",0).put("adjusting",true);
++        M10RLiveView161.publish(new M10RLiveView161.Sample(o,NOW,new JSONObject().put("exactTimestamp",true).put("meterTiming162",timing)));
++        try {
++            assertEquals("10.0 ms · ISO 200 · relative_scene · paired · clip 0% · adjusting",M10RLiveView161.debugMeterInput(NOW+MS));
++        } finally {
++            M10RLiveView161.clearSample();M10RPreviewState1A.clear(null);
++        }
++    }
++}
