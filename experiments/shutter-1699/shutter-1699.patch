@@ -1,0 +1,453 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index a912cd27e4b3828b6fd4ce1287d69fe4fb5246fe..9d397fc176d3526fb679656aada00d2981a85e94 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29036
++        versionCode 29037
+         // WBGUARD160: Leica Auto WB temperature (capped) with the phone white's tint.
+         buildConfigField 'boolean', 'M10R_WB_TINT_GUARD160',
+                 providers.gradleProperty('m10rWbTintGuard160').getOrElse('true')
+@@ -83,7 +83,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.69.8-m10r-shutter-test'
++        versionName '1.69.9-m10r-shutter-test'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/cpp/amaze1a/jni.cpp b/app/src/main/cpp/amaze1a/jni.cpp
+index 3c54dfce2cacf721e64e769c67dae24b45ad5fa1..5fa8ffc194076f72995e4f5190181bc03aeea4d8 100644
+--- a/app/src/main/cpp/amaze1a/jni.cpp
++++ b/app/src/main/cpp/amaze1a/jni.cpp
+@@ -1,7 +1,9 @@
+ #include <jni.h>
++#include <atomic>
+ #include <memory>
+ #include <new>
+ #include "session.h"
++#include "workers.h"
+ using m10r_amaze1a::Session;
+ namespace {
+ void report(JNIEnv* env,const char* type,const char* text) {
+@@ -40,12 +42,25 @@ Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeReadBand(
+         throw std::invalid_argument("AMAZE1A output array shape or closed session");
+     s->process(top,rows);
+     const int count=(s->width-2*m10r_amaze1a::Border)*3;
+-    std::vector<uint16_t> row(count);
+-    for(int y=std::max(top,m10r_amaze1a::Border); y<std::min(top+rows,s->height-m10r_amaze1a::Border); ++y) {
+-        s->interiorRow(y,row.data());
+-        // Only the interior is overwritten. The existing EA border stays exact.
++    const int first=std::max(top,m10r_amaze1a::Border);
++    const int end=std::min(top+rows,s->height-m10r_amaze1a::Border);
++    if(first>=end) return;
++    if(s->packedInterior.empty()) {
++        const int maxRows=std::min(s->capacityRows,s->height-2*m10r_amaze1a::Border);
++        s->packedInterior.resize(size_t(maxRows)*count);
++    }
++    std::atomic<int> next{first};
++    const int stripe=8;
++    m10r_amaze1a::runWorkers(std::min(s->workers,(end-first+stripe-1)/stripe), [&] {
++        for(int row=next.fetch_add(stripe,std::memory_order_relaxed);row<end;row=next.fetch_add(stripe,std::memory_order_relaxed)) {
++            for(int y=row; y<std::min(end,row+stripe); ++y)
++                s->interiorRow(y,s->packedInterior.data()+size_t(y-first)*count);
++        }
++    });
++    // Only the calling thread talks to JNI. Each row's existing EA border stays intact.
++    for(int y=first;y<end;++y) {
+         env->SetShortArrayRegion(rgb,((y-top)*s->width+m10r_amaze1a::Border)*3,count,
+-                reinterpret_cast<const jshort*>(row.data()));
++                reinterpret_cast<const jshort*>(s->packedInterior.data()+size_t(y-first)*count));
+         if(env->ExceptionCheck()) return;
+     }
+  }catch(const std::bad_alloc&) {report(env,"java/lang/OutOfMemoryError","AMAZE1A band allocation");}
+@@ -53,6 +68,35 @@ Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeReadBand(
+  catch(const std::exception& e) {report(env,"java/lang/IllegalStateException",e.what());}
+  catch(...) {report(env,"java/lang/IllegalStateException","AMAZE1A unknown native band failure");}
+ }
++// Centre of the same uniformly spaced interior cell used by the Java meter.
++static int sampleCoordinate(int index,int samples,int dimension) {
++    return m10r_amaze1a::Border + (2*index+1)*(dimension-2*m10r_amaze1a::Border)/(2*samples);
++}
++extern "C" JNIEXPORT void JNICALL
++Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeReadSampledBand(
++ JNIEnv* env,jclass,jlong handle,jint top,jint rows,jint gridWidth,jint gridHeight,jshortArray samples) {
++ try {
++    Session* s=ptr(handle);
++    if(!s || !samples || gridWidth<1 || gridHeight<1 ||
++            gridWidth>s->width-2*m10r_amaze1a::Border || gridHeight>s->height-2*m10r_amaze1a::Border ||
++            env->GetArrayLength(samples)!=int64_t(gridWidth)*gridHeight*3)
++        throw std::invalid_argument("AMAZE1A meter grid shape or closed session");
++    s->process(top,rows);
++    std::vector<uint16_t> row(3*gridWidth);
++    for(int gy=0;gy<gridHeight;++gy) {
++        const int y=sampleCoordinate(gy,gridHeight,s->height);
++        if(y<top) continue;
++        if(y>=top+rows) break;
++        for(int gx=0;gx<gridWidth;++gx)
++            s->interiorPixel(y,sampleCoordinate(gx,gridWidth,s->width),row.data()+3*gx);
++        env->SetShortArrayRegion(samples,gy*3*gridWidth,3*gridWidth,reinterpret_cast<const jshort*>(row.data()));
++        if(env->ExceptionCheck()) return;
++    }
++ }catch(const std::bad_alloc&) {report(env,"java/lang/OutOfMemoryError","AMAZE1A sampled band allocation");}
++ catch(const std::invalid_argument& e) {report(env,"java/lang/IllegalArgumentException",e.what());}
++ catch(const std::exception& e) {report(env,"java/lang/IllegalStateException",e.what());}
++ catch(...) {report(env,"java/lang/IllegalStateException","AMAZE1A unknown native sampling failure");}
++}
+ extern "C" JNIEXPORT void JNICALL
+ Java_com_particlesdevs_photoncamera_m10r_M10RAmaze1A_nativeClose(JNIEnv*,jclass,jlong handle) {
+  delete ptr(handle);
+diff --git a/app/src/main/cpp/amaze1a/session.h b/app/src/main/cpp/amaze1a/session.h
+index c3c26342d9e6f2daa9c22d8d9022accf7ce15799..76f333304ea66e30e79ea1e72e0a6928b673680e 100644
+--- a/app/src/main/cpp/amaze1a/session.h
++++ b/app/src/main/cpp/amaze1a/session.h
+@@ -18,6 +18,8 @@ public:
+     std::vector<float> input;
+     std::vector<float*> inRows, rRows, gRows, bRows;
+     std::vector<float> red, green, blue;
++    // Used only by the photographic reader. The sparse meter never allocates this space.
++    std::vector<uint16_t> packedInterior;
+     int nextRow = 0, loadedRows = 0;
+     Session(int w, int h, int pattern, double s, double redNeutral,
+             double blueNeutral, int threads, int capacity = BandRows)
+@@ -82,17 +84,20 @@ public:
+         if(rc!=RP_NO_ERROR) throw std::runtime_error("AMAZE1A upstream failure "+std::to_string(int(rc)));
+         nextRow=top+rows;
+     }
++    // Both photographic output and the exposure meter use the same RGB16 rounding.
++    void interiorPixel(int y,int x,uint16_t* rgb) const {
++        const double values[3]={rRows[y][x],gRows[y][x],bRows[y][x]};
++        for(int ch=0;ch<3;++ch) {
++            const double value=values[ch]*headroom*neutral(ch);
++            if(!std::isfinite(value)) throw std::runtime_error("AMAZE1A nonfinite reconstruction");
++            rgb[ch]=uint16_t(std::llround(std::clamp(value,0.0,65535.0)));
++        }
++    }
+     void interiorRow(int y,uint16_t* rgb) const {
+         if(!rgb || y<Border || y>=height-Border || y>=nextRow || !rRows[y])
+             throw std::invalid_argument("AMAZE1A invalid output row");
+-        for(int x=Border;x<width-Border;++x) {
+-            const double values[3]={rRows[y][x],gRows[y][x],bRows[y][x]};
+-            for(int ch=0;ch<3;++ch) {
+-                const double value=values[ch]*headroom*neutral(ch);
+-                if(!std::isfinite(value)) throw std::runtime_error("AMAZE1A nonfinite reconstruction");
+-                rgb[3*(x-Border)+ch]=uint16_t(std::llround(std::clamp(value,0.0,65535.0)));
+-            }
+-        }
++        for(int x=Border;x<width-Border;++x)
++            interiorPixel(y,x,rgb+3*(x-Border));
+     }
+ };
+ }
+diff --git a/app/src/main/cpp/amaze1a/upstream/amaze_m10r_fix1.cc b/app/src/main/cpp/amaze1a/upstream/amaze_m10r_fix1.cc
+index 02cf9fbbf790e9b8270387e67e1585405cb45f28..15c4336cb92425679470c31a4fc47095c2863dc0 100644
+--- a/app/src/main/cpp/amaze1a/upstream/amaze_m10r_fix1.cc
++++ b/app/src/main/cpp/amaze1a/upstream/amaze_m10r_fix1.cc
+@@ -131,8 +131,12 @@ rpError amaze_demosaic(int raw_width, int raw_height, int winx, int winy, int wi
+
+     // Only scheduling changes: retain the global 128-pixel tile lattice,
+     // per-tile scratch reset, reconstruction arithmetic and output writes.
+-    const int columns = (width + ts - 17) / (ts - 32);
+-    const int rows = (height + ts - 17) / (ts - 32);
++    // The first output coordinate is the tile origin + 16, and the last
++    // writable coordinate is strictly before the window end. Halo-only tiles
++    // have no destination, including the row after each complete 256-row band.
++    constexpr int outputWidth = ts - 32;
++    const int columns = (width + outputWidth - 1) / outputWidth;
++    const int rows = (height + outputWidth - 1) / outputWidth;
+     const int tileCount = columns * rows;
+     const int batch = int(std::max<std::size_t>(1, std::min<std::size_t>(chunkSize, tileCount)));
+     std::atomic<int> nextTile{0};
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index e01eb503c5bfd5bffc674dcf93714b5efa66b689..ea476b7e98fd82686f99cca72ae49f31e4775772 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -4547,9 +4547,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 shot.latency.steadyDecision("expired_template_without_settled_calibration");
+                 return false;
+             }
++            var reference = M10RLiveView161.shutterReference(shot.liveView);
+             var selected = liveReference
+                     ? com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.allocateLiveReading(plan.selection.plan,
+-                            shown, frame.optLong("previewShutterNs"), frame.optInt("previewIso"),
++                            shown, reference.optLong("previewShutterNs"), reference.optInt("previewIso"),
+                             shot.liveView.optDouble("liveAperture1696"), shot.liveView.optDouble("liveFocal35mm1696"), limits)
+                     : com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.retarget(plan.selection, shown, limits);
+             if (selected == null) {
+@@ -4574,6 +4575,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     .put("backgroundHandoff1693", handoff).put("frozenDecisionAgeMs", heldNs / 1e6)
+                     .put("backgroundMeterId", meter == null ? org.json.JSONObject.NULL : meter.id)
+                     .put("revision", "M10R_STEADY_SHUTTER1692").put("exposureDecision161", "steady_measured_live_level")
++                    .put("shutterPairing1699", reference == frame ? "at_draw" : "after_draw")
+                     .put("sourceKey", key).put("allocationTemplatePlanId", plan.id)
+                     .put("allocationTemplateAgeMs", (now-plan.observedNs)/1e6)
+                     .put("allocationReference1696", liveReference ? "paired_live_frame" : "current_raw_template")
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java
+index b7b2e80191ac213d651171684915942f49cd5837..914b331396284c0603bfaa8a2f78c937adcaaece 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmaze1A.java
+@@ -11,6 +11,7 @@ public final class M10RAmaze1A implements AutoCloseable {
+     private long handle;
+     private static native long nativeOpen(short[] raw,int w,int h,int cfa,double scale,double nr,double nb,int workers);
+     private static native void nativeReadBand(long handle,int top,int rows,short[] rgb);
++    private static native void nativeReadSampledBand(long handle,int top,int rows,int gridWidth,int gridHeight,short[] samples);
+     private static native void nativeClose(long handle);
+     private M10RAmaze1A(long handle) { this.handle=handle; }
+
+@@ -75,6 +76,10 @@ public final class M10RAmaze1A implements AutoCloseable {
+         if(handle==0) throw new IllegalStateException("AMAZE1A session closed");
+         nativeReadBand(handle,top,rows,rgb);
+     }
++    synchronized void readSampledBand(int top,int rows,int gridWidth,int gridHeight,short[] samples) {
++        if(handle==0) throw new IllegalStateException("AMAZE1A session closed");
++        nativeReadSampledBand(handle,top,rows,gridWidth,gridHeight,samples);
++    }
+     @Override public synchronized void close() {
+         long pointer=handle; handle=0;
+         if(pointer!=0) nativeClose(pointer);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureProbe1B.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureProbe1B.java
+index 7fe04686b67b5a0a128f3ea75e3931826fd26ff4..0158c5667c4464b36e0e4d68c82883d9fd008c63 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureProbe1B.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureProbe1B.java
+@@ -100,30 +100,19 @@ public final class M10RExposureProbe1B {
+             throw new IllegalArgumentException("probe grid requires complete AMaZE interior");
+         progress.step("freshness_before_amaze");
+         check(binding,clock,cancelled);
+-        int[] xs=new int[WIDTH],ys=new int[HEIGHT];
+-        for(int x=0;x<WIDTH;x++)xs[x]=BORDER+(int)((x+.5)*(raw.width-2*BORDER)/WIDTH);
+-        for(int y=0;y<HEIGHT;y++)ys[y]=BORDER+(int)((y+.5)*(raw.height-2*BORDER)/HEIGHT);
+         short[] samples=new short[WIDTH*HEIGHT*3];
+-        long start=clock.nowNs();int sampleRow=0;
++        long start=clock.nowNs();
+         progress.step("amaze_initialization");
+         try(M10RAmaze1A amaze=M10RAmaze1A.open(raw.normalized,raw.width,raw.height,raw.cfa,
+                 raw.storageScale,result,context.sourceWhite,new JSONObject())) {
+             progress.step("amaze_reconstruction");
+-            short[] band=new short[raw.width*Math.min(256,raw.height)*3];
+-            for(int top=0;top<raw.height;top+=256){
++            for(int top=0;top<raw.height;top+=256) {
+                 check(binding,clock,cancelled);
+-                int rows=Math.min(256,raw.height-top);amaze.readBand(top,rows,band);
+-                while(sampleRow<HEIGHT&&ys[sampleRow]<top+rows){
+-                    int y=ys[sampleRow];
+-                    for(int x=0;x<WIDTH;x++)System.arraycopy(band,((y-top)*raw.width+xs[x])*3,
+-                            samples,(sampleRow*WIDTH+x)*3,3);
+-                    sampleRow++;
+-                }
++                amaze.readSampledBand(top,Math.min(256,raw.height-top),WIDTH,HEIGHT,samples);
+             }
+         }
+         long reconstructed=clock.nowNs();
+         progress.step("sample_validation");
+-        if(sampleRow!=HEIGHT)throw new IllegalStateException("incomplete RAW probe sampling");
+         // MFM sees intent-removed RAW green; colour guards are relative to the USER's
+         // chosen EV. Testing only neutral candidates would miss clipping at user +EV.
+         double reference=binding.referenceUserEv+binding.referenceAutoEv;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
+index c2014a25b7d684af1aaf322bfdc600e6299194bb..6d04d81cbe80c0ce258549d61d91171177bb85b0 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
+@@ -157,14 +157,52 @@ public final class M10RLiveView161 {
+     public static double displayedProduct165(JSONObject frozenView) {
+         return M10RLiveMeterTiming162.displayedProduct(frozenView);
+     }
++    /** Physical capture reference; the frame object always records exactly what was available to GL. */
++    public static JSONObject shutterReference(JSONObject view) {
++        JSONObject late = view.optJSONObject("shutterPair1699");
++        return late != null ? late : view.optJSONObject("frame");
++    }
++
++    private static M10RPreviewState1A.Observation matchAfterDraw(Sample sample, long now) {
++        JSONObject frame = sample.values;
++        var drawn = sample.observation;
++        if (!drawn.captureEvidence || drawn.manual() || !frame.optBoolean("settled")
++                || !"display_only_recent_metadata".equals(frame.optString("status"))
++                || !"exposure_simulation".equals(frame.optString("modeDrawn"))
++                || frame.optJSONObject("meterTiming162") == null || !drawn.key.equals(frame.optString("physicalKey"))
++                || drawn.timestamp != frame.optLong("metadataTimestampNs") || drawn.exposureNs != frame.optLong("previewShutterNs")
++                || drawn.iso != frame.optInt("previewIso")) return null;
++        long texture = frame.optLong("textureTimestampNs");
++        if (texture <= drawn.timestamp || texture - drawn.timestamp > M10RPreviewState1A.DISPLAY_METADATA_LAG_NS) return null;
++        // The result may arrive after GL drew the texture. Only an exact, already delivered
++        // physical result can close the pair. Both shutter and ISO must still describe the draw.
++        var pair = M10RPreviewState1A.forTexture(texture, now);
++        if (pair == null || !pair.captureEvidence || pair.manual() || pair.owner != drawn.owner
++                || !pair.key.equals(drawn.key) || !pair.controls.equals(drawn.controls)
++                || pair.referenceEv != drawn.referenceEv || pair.userEv != drawn.userEv
++                || pair.observedNs < drawn.observedNs) return null;
++        double shutterRatio = (double)pair.exposureNs / drawn.exposureNs;
++        double isoRatio = (double)pair.iso / drawn.iso;
++        if (!withinAllocationTolerance(shutterRatio) || !withinAllocationTolerance(isoRatio)
++                || !withinAllocationTolerance(shutterRatio * isoRatio)) return null;
++        return pair;
++    }
++
++    // Same 1/24-stop error allowance as the final shutter allocation.
++    private static boolean withinAllocationTolerance(double ratio) {
++        return Math.abs(Math.log(ratio) / Math.log(2)) <= 1.0 / 24;
++    }
++
+     /** Accept a measured draw only while the paired live reading and its physical RAW placement agree. */
+     public static double steadyShutterProduct(JSONObject view, String cameraKey, long allocationPlanId,
+                                                long elapsedSinceFreezeNs) {
+         double shown = displayedProduct165(view);
+         if (shown <= 0 || elapsedSinceFreezeNs < 0 || !view.optBoolean("meterTiming162Enabled")) return 0;
+         JSONObject frame = view.optJSONObject("frame");
+-        if (!frame.optBoolean("exactTimestamp") || !cameraKey.equals(frame.optString("physicalKey"))) return 0;
+-        long sensorTime = frame.optLong("metadataTimestampNs");
++        JSONObject reference = shutterReference(view);
++        if ((!frame.optBoolean("exactTimestamp") && reference == frame)
++                || !cameraKey.equals(frame.optString("physicalKey")) || !cameraKey.equals(reference.optString("physicalKey"))) return 0;
++        long sensorTime = reference.optLong("metadataTimestampNs");
+         if (sensorTime <= 0 || sensorTime != frame.optLong("textureTimestampNs")) return 0;
+         JSONObject meter = frame.optJSONObject("meterTiming162");
+         if (meter == null) return 0;
+@@ -195,7 +233,7 @@ public final class M10RLiveView161 {
+         if (meter == null || meter.optLong("alignedPlanId") != planId || meter.optLong("placementPlanId") != planId)
+             return false;
+         long first = meter.optLong("firstVoteSensorNs"), last = meter.optLong("lastVoteSensorNs");
+-        long draw = frame.optLong("metadataTimestampNs");
++        long draw = frame.optLong("textureTimestampNs",frame.optLong("metadataTimestampNs"));
+         double phoneRange = meter.optDouble("recentPhoneRangeEv"), sceneRange = meter.optDouble("recentReadingRangeEv");
+         double peakClip = meter.optDouble("peakClippedShare");
+         return first > 0 && last > first && last - first <= M10RLiveMeterTiming162.SETTLED_WINDOW_NS
+@@ -258,11 +296,21 @@ public final class M10RLiveView161 {
+             long age = now - s.drawnNs;
+             out.put("ageMs", age / 1e6);
+             if (age < 0 || age > MAX_SAMPLE_AGE_NS) return out.put("status", "display_sample_expired");
+-            // Freeze the physical optics with the same paired frame as its exposure and ISO.
+             var o = s.observation;
+-            if (s.values.optBoolean("exactTimestamp") && o.timestamp == s.values.optLong("metadataTimestampNs")
+-                    && o.exposureNs == s.values.optLong("previewShutterNs") && o.iso == s.values.optInt("previewIso")
+-                    && o.result != null && o.characteristics != null) {
++            boolean paired = s.values.optBoolean("exactTimestamp") && o.timestamp == s.values.optLong("textureTimestampNs")
++                    && o.timestamp == s.values.optLong("metadataTimestampNs")
++                    && o.exposureNs == s.values.optLong("previewShutterNs") && o.iso == s.values.optInt("previewIso");
++            if (timingEnabled && !s.values.optBoolean("exactTimestamp")) {
++                var match = matchAfterDraw(s, now);
++                if (match != null) {
++                    o = match;
++                    paired = true;
++                    out.put("shutterPair1699", new JSONObject().put("physicalKey", o.key)
++                            .put("metadataTimestampNs", o.timestamp).put("previewShutterNs", o.exposureNs).put("previewIso", o.iso));
++                }
++            }
++            // Freeze the physical optics from the result belonging to this texture.
++            if (paired && o.result != null && o.characteristics != null) {
+                 Float aperture = o.result.get(CaptureResult.LENS_APERTURE);
+                 Float focal = o.result.get(CaptureResult.LENS_FOCAL_LENGTH);
+                 SizeF size = o.characteristics.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLateShutterPairTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLateShutterPairTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1719f83342ffabab03c134cbdd72ffaa6eab1a74
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLateShutterPairTest.java
+@@ -0,0 +1,104 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import org.json.JSONObject;
++import org.junit.After;
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public class M10RLateShutterPairTest {
++    private static final long MS = 1_000_000L;
++    private static final long META = 1_095_140_938_694_159L;
++    private static final long TEXTURE = 1_095_140_971_960_200L;
++    private static final long DRAW = 3_000 * MS;
++    private static final String KEY = "2:4096x3072:0";
++    private final Object owner = new Object();
++    private final String controls = "auto";
++
++    private M10RPreviewState1A.Observation observe(long timestamp, long time, int iso,
++                                                    long received, boolean captureEvidence) {
++        var o = new M10RPreviewState1A.Observation(owner, KEY, controls, null, null, received,
++                0, 0, timestamp, time, iso, captureEvidence);
++        M10RPreviewState1A.observe(o);
++        return o;
++    }
++
++    // The first exposure in the six-photo sequence. GL used the result from one frame earlier.
++    private JSONObject draw() throws Exception {
++        var o = observe(META, 10*MS, 1597, DRAW-18*MS, true);
++        var meter = new JSONObject().put("source", "relative_scene").put("adjusting", false)
++                .put("alignedPlanId", 3).put("placementPlanId", 3).put("alignments", 2)
++                .put("drawnExposureProduct", 14267748199.577127).put("agreeingReadings", 2)
++                .put("recentPhoneRangeEv", 0).put("recentReadingRangeEv", .003)
++                .put("clippedShare", .003).put("peakClippedShare", .003).put("rawMinusLevelEv", 0)
++                .put("lastReadingAgeMs", 251.83).put("firstVoteSensorNs", 1_095_140_173_574_159L)
++                .put("lastVoteSensorNs", 1_095_140_705_831_450L);
++        var f = new JSONObject().put("physicalKey", KEY).put("textureTimestampNs", TEXTURE)
++                .put("metadataTimestampNs", META).put("previewShutterNs", 10*MS).put("previewIso", 1597)
++                .put("status", "display_only_recent_metadata").put("modeDrawn", "exposure_simulation")
++                .put("settled", true).put("exactTimestamp", false).put("meterTiming162", meter);
++        M10RLiveView161.publish(new M10RLiveView161.Sample(o, DRAW, f));
++        return f;
++    }
++
++    private JSONObject freeze() {
++        return M10RLiveView161.freeze(owner, KEY, controls, DRAW+95*MS);
++    }
++
++    @After public void reset() {
++        M10RLiveView161.clearSample();
++        M10RLiveView161.setTimingEnabled(true);
++        M10RPreviewState1A.clear(null);
++    }
++
++    @Test public void alreadyDeliveredExactResultClosesOnlyTheShutterPair() throws Exception {
++        var frame = draw();
++        observe(TEXTURE, 10*MS, 1600, DRAW+12*MS, true);
++        var view = freeze();
++        assertEquals(TEXTURE, M10RLiveView161.shutterReference(view).getLong("metadataTimestampNs"));
++        assertEquals(1600, M10RLiveView161.shutterReference(view).getInt("previewIso"));
++        assertSame(frame, view.getJSONObject("frame"));
++        assertFalse(frame.getBoolean("exactTimestamp"));
++        assertEquals(META, frame.getLong("metadataTimestampNs"));
++        assertTrue(M10RLiveView161.hasSettledCalibration(frame, 3));
++        assertEquals(frame.getJSONObject("meterTiming162").getDouble("drawnExposureProduct"),
++                M10RLiveView161.steadyShutterProduct(view, KEY, 3, 0), 0);
++    }
++
++    @Test public void absentNextFrameFutureResultAndRequestOnlyMetadataCannotClosePair() throws Exception {
++        draw();
++        observe(TEXTURE+33*MS, 10*MS, 1597, DRAW+20*MS, true);
++        assertFalse(freeze().has("shutterPair1699"));
++        observe(TEXTURE, 10*MS, 1597, DRAW+96*MS, true);
++        assertFalse(freeze().has("shutterPair1699"));
++        observe(TEXTURE, 10*MS, 1597, DRAW+15*MS, false);
++        assertEquals(0, M10RLiveView161.steadyShutterProduct(freeze(), KEY, 3, 0), 0);
++    }
++
++    @Test public void compensatingIsoAndShutterChangesCannotQualifyByProductAlone() throws Exception {
++        draw();
++        observe(TEXTURE, 20*MS, 800, DRAW+12*MS, true);
++        assertFalse(freeze().has("shutterPair1699"));
++    }
++
++    @Test public void motionClippingAndExpiredVotesStillRequireFreshRaw() throws Exception {
++        var f = draw();
++        var meter = f.getJSONObject("meterTiming162");
++        observe(TEXTURE, 10*MS, 1597, DRAW+12*MS, true);
++        meter.put("adjusting", true);
++        assertEquals(0, M10RLiveView161.steadyShutterProduct(freeze(), KEY, 3, 0), 0);
++        meter.put("adjusting", false).put("clippedShare", .08);
++        assertEquals(0, M10RLiveView161.steadyShutterProduct(freeze(), KEY, 3, 0), 0);
++        meter.put("clippedShare", 0).put("lastReadingAgeMs", 421);
++        assertEquals(0, M10RLiveView161.steadyShutterProduct(freeze(), KEY, 3, 0), 0);
++    }
++
++    @Test public void unsettledDrawAndCameraReplacementCannotReuseTheMeter() throws Exception {
++        var frame = draw().put("settled", false);
++        observe(TEXTURE, 10*MS, 1597, DRAW+12*MS, true);
++        assertFalse(freeze().has("shutterPair1699"));
++        frame.put("settled", true);
++        M10RPreviewState1A.clear(owner);
++        observe(TEXTURE, 10*MS, 1597, DRAW+18*MS, true);
++        assertEquals(0, M10RLiveView161.steadyShutterProduct(freeze(), KEY, 3, 0), 0);
++    }
++}
