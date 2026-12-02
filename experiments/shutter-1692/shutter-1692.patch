@@ -1,0 +1,800 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 4c448cd..3ad7d7c 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29029
++        versionCode 29030
+         // WBGUARD160: Leica Auto WB temperature (capped) with the phone white's tint.
+         buildConfigField 'boolean', 'M10R_WB_TINT_GUARD160',
+                 providers.gradleProperty('m10rWbTintGuard160').getOrElse('true')
+@@ -83,7 +83,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.69.1-m10r-shutter-test'
++        versionName '1.69.2-m10r-shutter-test'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 41c0577..2cddcdd 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -564,14 +564,17 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         final org.json.JSONObject liveView;
+         final boolean timingAtShutter;
+         final M10RShutterTiming latency;
+-        final long pendingMeterId;
++        final long pendingMeterId, viewFrozenNs;
++        final M10RPreviewPlan1A allocationPlan;
+         Integer settledAfMode;
+         boolean waitedForDisplay;
+         final com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.Display displayed;
+         M10RShotContrast4B(long ticket, M10RContrast4B.Level level, M10RSaturation saturation,
+                 org.json.JSONObject liveView, com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.Display displayed,
+                 M10RLiveView161.Lock exposureLock, String manualControls, IsoExpoSelector.ExpoPair manualPair,
+-                M10RShutterTiming latency, long pendingMeterId) {
++                M10RShutterTiming latency, long pendingMeterId, long viewFrozenNs, M10RPreviewPlan1A allocationPlan) {
++            this.viewFrozenNs=viewFrozenNs;
++            this.allocationPlan=allocationPlan;
+             this.latency=latency;
+             this.pendingMeterId=pendingMeterId;
+             this.exposureLock=exposureLock;this.manualControls=manualControls;this.manualPair=manualPair;
+@@ -3778,13 +3781,15 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             if (paramController!=null && paramController.getCurrentExposureValue()>0 && mPreviewRequestBuilder!=null
+                     && mCameraCharacteristics!=null && mPreviewExposureTime>0 && mPreviewIso>0)
+                 manual=IsoExpoSelector.manualViewfinderPair(this);
+-            var displayAtShutter=com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.display();
++            long viewFrozenNs=System.nanoTime();
++            var displayAtShutter=M10RPreviewState1A.display();
++            var allocationPlan=M10RPreviewState1A.plan();
+             org.json.JSONObject view=M10RLiveView161.freeze(mCaptureSession,mImageReaderRaw==null || mCameraCharacteristics==null ? null : m10rCameraKey1A(),
+-                    controls,System.nanoTime(),displayAtShutter);
++                    controls,viewFrozenNs,displayAtShutter);
+             m10rShotContrast4B=new M10RShotContrast4B(admittedTicket4B,contrast,M10RSaturation.current(),
+                     view,displayAtShutter,exposureLock,controls,manual,
+                     new M10RShutterTiming(actionNs,SystemClock.elapsedRealtimeNanos()),
+-                    m10rBackgroundInput1A==null ? 0 : m10rBackgroundInput1A.id);
++                    m10rBackgroundInput1A==null ? 0 : m10rBackgroundInput1A.id,viewFrozenNs,allocationPlan);
+         }
+         takePictureAdmitted1G();
+     }
+@@ -4368,6 +4373,50 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             return true;
+         } catch (org.json.JSONException e) { return false; }
+     }
++    private boolean captureSteadyLiveLevel() {
++        M10RShotContrast4B shot = m10rShotContrast4B;
++        if (shot == null || !m10rShot1G.owns(shot.ticket) || !shot.timingAtShutter
++                || shot.exposureLock != null || shot.manualPair != null || !m10rAuto1C()
++                || !ordinaryM10RShutter() || mImageReaderRaw == null || mCameraCharacteristics == null
++                || mImageReaderRaw == m10rRejectedRawReader1C || m10rMeasuredRaw3N.busy()
++                || m10rMeasuredAdmission3P.pending() || !M10RPreviewState1A.currentIdentity(shot.displayed)) return false;
++        M10RPreviewPlan1A plan = shot.allocationPlan;
++        long now = System.nanoTime();
++        String key = m10rCameraKey1A();
++        if (plan == null || plan.report == null || plan.report.contrast4B != shot.level
++                || plan.completedNs > shot.viewFrozenNs
++                || !plan.matches(mCaptureSession, key, m10rControls1C(shot.level), now)) return false;
++        double shown = M10RLiveView161.steadyShutterProduct(shot.liveView, key, plan.id, now - shot.viewFrozenNs);
++        if (shown <= 0) return false;
++        var limits = m10rLevelLimits165();
++        if (limits == null) return false;
++        try {
++            var selected = com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.retarget(plan.selection, shown, limits);
++            double difference = Math.log((double)selected.exposureNs * selected.iso / shown) / Math.log(2);
++            if (!Double.isFinite(difference) || Math.abs(difference) > 1.0 / 24) return false;
++            org.json.JSONObject level = new org.json.JSONObject()
++                    .put("revision", com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.LEVEL_REVISION)
++                    .put("applied", true).put("displayedExposureProductNsIso", shown)
++                    .put("targetExposureProductNsIso", shown).put("viewfinderAdjusting", false)
++                    .put("freshMeasurement", false).put("selectedExposureNs", selected.exposureNs)
++                    .put("selectedIso", selected.iso).put("shotMinusDisplayedEv", difference);
++            org.json.JSONObject report = new org.json.JSONObject()
++                    .put("revision", "M10R_STEADY_SHUTTER1692").put("exposureDecision161", "steady_measured_live_level")
++                    .put("sourceKey", key).put("allocationTemplatePlanId", plan.id)
++                    .put("allocationTemplateAgeMs", (now-plan.observedNs)/1e6)
++                    .put("meteringMode", com.particlesdevs.photoncamera.m10r.M10RMetering1U.mode(PreferenceKeys.getAeMeteringStd()).name())
++                    .put("selectedFixedIso", limits.fixedIso).put("autoIsoCeiling", selected.autoIsoCeiling)
++                    .put("hardwareClamped", selected.clamped).put("selectedExposureNs", selected.exposureNs)
++                    .put("selectedIso", selected.iso).put("previewPlanReused", false)
++                    .put("temporaryMeterRawRequested", false).put("photographicRawFrameCount", 1)
++                    .put("frameFusion", false).put("meterLevel165", level);
++            captureStillPicturePrepared1C(selected, new com.particlesdevs.photoncamera.m10r.M10RExposureReport1C(report, shot.level));
++            return true;
++        } catch (IllegalArgumentException | org.json.JSONException invalidMeasurement) {
++            return false;
++        }
++    }
++
+     private boolean m10rCaptureShared1A(){
+         com.particlesdevs.photoncamera.m10r.M10RPreviewPlan1A plan=
+                 com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.plan();
+@@ -4753,14 +4802,14 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             // A timestamp-matched meter image may still be computing after its Image was closed.
+             // The meter gate has already relinquished that reader, so the photo can use it now.
+             m10rQueuedShutter1A=true;
+-            if (background.rawReleased() && (captureHeldExposure161() || m10rCaptureShared1A()))
++            if (background.rawReleased() && (captureHeldExposure161() || captureSteadyLiveLevel() || m10rCaptureShared1A()))
+                 m10rQueuedShutter1A=false;
+             return;
+         }
+         if(m10rPendingInput1C!=null||m10rExposure1C.busy())return;
+         if(!m10rAuto1C()){captureStillPicturePrepared1C(null,null);return;}
+         if(burst)return;
+-        if(captureHeldExposure161() || m10rCaptureShared1A())return;
++        if(captureHeldExposure161() || captureSteadyLiveLevel() || m10rCaptureShared1A())return;
+         M10RPreviewPlan1A plan=M10RPreviewState1A.plan();
+         if (shot!=null && plan!=null && shot.pendingMeterId==plan.id && !shot.waitedForDisplay
+                 && !M10RLiveView161.adjusting169(shot.liveView)
+@@ -5097,7 +5146,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     throw new IllegalStateException("contrast selection differs from admitted photograph");
+                 org.json.JSONObject payload = new org.json.JSONObject(report.json).put("liveView161", settings.liveView);
+                 if (!payload.has("exposureDecision161")) payload.put("exposureDecision161","manual_shutter");
+-                e1c=m10rViewfinderLevel165(e1c,settings,payload);
++                if (!"steady_measured_live_level".equals(payload.optString("exposureDecision161")))
++                    e1c=m10rViewfinderLevel165(e1c,settings,payload);
+                 report=new com.particlesdevs.photoncamera.m10r.M10RExposureReport1C(payload,frozenContrast4B)
+                         .withSaturation(settings.saturation).withTiming(settings.latency);
+             }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmazeBorders.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmazeBorders.java
+new file mode 100644
+index 0000000..3cbd831
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RAmazeBorders.java
+@@ -0,0 +1,44 @@
++package com.particlesdevs.photoncamera.m10r;
++
++/** OpenCV EA supplies the outer 16 pixels. AMaZE overwrites every other pixel in a central band. */
++final class M10RAmazeBorders {
++    static final int BORDER = 16; // m10r_amaze1a::Border in amaze1a/session.h
++    private static final int SIDE = BORDER + 4; // EA neighbourhood on the inner edge of each strip
++    private final int width, rightStart;
++    final int packedWidth;
++    private final short[] raw;
++    final short[] rgb;
++    int bands;
++
++    M10RAmazeBorders(int width, int blockRows, int halo) {
++        this.width = width;
++        // Each strip starts on the same Bayer phase as its position in the full sensor.
++        rightStart = (width - SIDE) & ~1;
++        packedWidth = SIDE + width - rightStart;
++        raw = new short[packedWidth * (blockRows + 2 * halo + 2)];
++        rgb = new short[3 * packedWidth * blockRows];
++    }
++
++    boolean interiorBand(int y, int rows, int height) {
++        return rightStart >= SIDE && y >= BORDER && y + rows <= height - BORDER;
++    }
++
++    short[] packRaw(short[] source, int y, int rows) {
++        for (int row = 0; row < rows; row++) {
++            int src = (y + row) * width, dst = row * packedWidth;
++            System.arraycopy(source, src, raw, dst, SIDE);
++            System.arraycopy(source, src + rightStart, raw, dst + SIDE, width - rightStart);
++        }
++        return raw;
++    }
++
++    void copyRgbBorders(short[] destination, int rows) {
++        int count = BORDER * 3;
++        for (int row = 0; row < rows; row++) {
++            int src = row * packedWidth * 3, dst = row * width * 3;
++            System.arraycopy(rgb, src, destination, dst, count);
++            System.arraycopy(rgb, src + packedWidth * 3 - count, destination, dst + width * 3 - count, count);
++        }
++        bands++;
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
+index c632e9e..35e0ac7 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
+@@ -154,6 +154,37 @@ public final class M10RLiveView161 {
+     public static double displayedProduct165(JSONObject frozenView) {
+         return M10RLiveMeterTiming162.displayedProduct(frozenView);
+     }
++    /** Accept a measured draw only while the paired live reading and its physical RAW placement agree. */
++    public static double steadyShutterProduct(JSONObject view, String cameraKey, long allocationPlanId,
++                                               long elapsedSinceFreezeNs) {
++        double shown = displayedProduct165(view);
++        if (shown <= 0 || elapsedSinceFreezeNs < 0 || !view.optBoolean("meterTiming162Enabled")) return 0;
++        JSONObject frame = view.optJSONObject("frame");
++        if (!frame.optBoolean("exactTimestamp") || !cameraKey.equals(frame.optString("physicalKey"))) return 0;
++        long sensorTime = frame.optLong("metadataTimestampNs");
++        if (sensorTime <= 0 || sensorTime != frame.optLong("textureTimestampNs")) return 0;
++        JSONObject meter = frame.optJSONObject("meterTiming162");
++        if (meter == null) return 0;
++        String source = meter.optString("source");
++        if (!"relative_scene".equals(source) && !"guarded_RAW".equals(source)) return 0;
++        long anchor = meter.optLong("alignedPlanId");
++        double drawAge = view.optDouble("ageMs");
++        double age = drawAge + elapsedSinceFreezeNs / 1e6;
++        double readingAge = meter.optDouble("lastReadingAgeMs");
++        double phoneRange = meter.optDouble("recentPhoneRangeEv");
++        double sceneRange = meter.optDouble("recentReadingRangeEv");
++        double clipped = meter.optDouble("clippedShare");
++        boolean current = drawAge >= 0 && age <= MAX_SAMPLE_AGE_NS / 1e6 && readingAge >= 0
++                && age + readingAge <= 2 * M10RLiveMeterTiming162.PERIOD_NS / 1e6;
++        boolean stable = !meter.optBoolean("adjusting", true) && meter.optInt("agreeingReadings") >= 2
++                && phoneRange >= 0 && phoneRange < M10RLiveMeterTiming162.ADJUSTING_EV
++                && sceneRange >= 0 && sceneRange < M10RLiveMeterTiming162.ADJUSTING_EV;
++        boolean calibrated = anchor > 0 && anchor <= allocationPlanId && meter.optInt("alignments") > 0
++                && Math.abs(meter.optDouble("rawMinusLevelEv")) <= M10RLiveMeterTiming162.SHOT_BAND_EV
++                && clipped >= 0 && clipped < M10RLiveMeterTiming162.CLIP_FRACTION;
++        return current && stable && calibrated ? shown : 0;
++    }
++
+     public static boolean adjusting169(JSONObject frozenView) {
+         return M10RLiveMeterTiming162.adjustingAt(frozenView);
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index c228011..d346d98 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -223,6 +223,12 @@ public final class M10RNativeRenderer {
+                                 CaptureResult captureResult,
+                                 CaptureRequest captureRequest,
+                                 int cameraRotation) throws Exception {
++        return render(frame, characteristics, captureResult, captureRequest, cameraRotation, null);
++    }
++
++    public static Result render(ImageFrame frame, CameraCharacteristics characteristics,
++                                CaptureResult captureResult, CaptureRequest captureRequest, int cameraRotation,
++                                java.util.function.Consumer<M10RPhotoDngProfile> rawFinished) throws Exception {
+         long startNs = System.nanoTime();
+         M10RStageTiming3E timing3E = new M10RStageTiming3E("frameMetadata", startNs);
+         if (frame == null || frame.buffer == null) throw new IllegalArgumentException("RAW frame missing");
+@@ -423,6 +429,7 @@ public final class M10RNativeRenderer {
+             final int blockRows = 256;
+             final int demosaicHaloRows = 4;
+             short[] bgr = new short[Math.multiplyExact(frame.width * blockRows, 3)];
++            M10RAmazeBorders borders = new M10RAmazeBorders(frame.width, blockRows, demosaicHaloRows);
+             int[] argb = new int[frame.width * blockRows];
+             int[] oriented = new int[frame.width * blockRows];
+             short[] rawTileData = new short[Math.multiplyExact(frame.width, blockRows + 2*demosaicHaloRows + 2)];
+@@ -474,18 +481,26 @@ public final class M10RNativeRenderer {
+                 int srcY1 = Math.min(frame.height, y0 + rows + demosaicHaloRows);
+                 if ((srcY1 & 1) != 0 && srcY1 < frame.height) srcY1++;
+                 int tileRows = srcY1 - srcY0;
+-                int tileSamples = Math.multiplyExact(frame.width, tileRows);
+-                System.arraycopy(normalized.data, srcY0 * frame.width, rawTileData, 0, tileSamples);
+-
+-                tileRaw = new Mat(tileRows, frame.width, CvType.CV_16UC1);
+-                tileRaw.put(0, 0, rawTileData);
++                boolean sidesOnly = borders.interiorBand(y0, rows, frame.height);
++                int eaWidth = sidesOnly ? borders.packedWidth : frame.width;
++                short[] eaInput = sidesOnly ? borders.packRaw(normalized.data, srcY0, tileRows) : rawTileData;
++                if (!sidesOnly)
++                    System.arraycopy(normalized.data, srcY0 * frame.width, eaInput, 0, frame.width * tileRows);
++
++                tileRaw = new Mat(tileRows, eaWidth, CvType.CV_16UC1);
++                tileRaw.put(0, 0, eaInput);
+                 tileBgr = new Mat();
+                 Imgproc.cvtColor(tileRaw, tileBgr, demosaicCode(cfa));
+                 tileRaw.release();
+                 tileRaw = null;
+
+                 int centralRow = y0 - srcY0;
+-                tileBgr.get(centralRow, 0, bgr);
++                if (sidesOnly) {
++                    tileBgr.get(centralRow, 0, borders.rgb);
++                    borders.copyRgbBorders(bgr, rows);
++                } else {
++                    tileBgr.get(centralRow, 0, bgr);
++                }
+ // AMAZE1A_INSERT_BEGIN
+                 timing3E.next("amazeBandReconstruction");
+                 long amazeBandStartNs = System.nanoTime();
+@@ -676,20 +691,10 @@ public final class M10RNativeRenderer {
+                         for (int x=0; x<frame.width; x++) oriented[dst + (frame.width - 1 - x)] = argb[so + x];
+                     }
+                     bitmap.setPixels(oriented, 0, frame.width, 0, frame.height - y0 - rows, frame.width, rows);
+-                } else if (rotation == 90) {
+-                    int stripeX = frame.height - y0 - rows;
+-                    for (int sy=0; sy<rows; sy++) {
+-                        int localX = rows - 1 - sy;
+-                        int so = sy * frame.width;
+-                        for (int x=0; x<frame.width; x++) oriented[x * rows + localX] = argb[so + x];
+-                    }
+-                    bitmap.setPixels(oriented, 0, rows, stripeX, 0, rows, frame.width);
+-                } else if (rotation == 270) {
+-                    int stripeX = y0;
+-                    for (int sy=0; sy<rows; sy++) {
+-                        int so = sy * frame.width;
+-                        for (int x=0; x<frame.width; x++) oriented[(frame.width - 1 - x) * rows + sy] = argb[so + x];
+-                    }
++                } else if (quarterTurn) {
++                    boolean clockwise = rotation == 90;
++                    M10RPortraitTile.rotate(argb, oriented, frame.width, rows, clockwise);
++                    int stripeX = clockwise ? frame.height - y0 - rows : y0;
+                     bitmap.setPixels(oriented, 0, rows, stripeX, 0, rows, frame.width);
+                 } else {
+                     throw new IllegalStateException("unsupported camera rotation: " + rotation);
+@@ -854,6 +859,8 @@ public final class M10RNativeRenderer {
+             timing3E.next("amazeRelease");
+             amaze.close();
+             amaze = null;
++            // All RAW reads and native demosaic allocations have finished. The remainder uses the bitmap.
++            if (rawFinished != null) rawFinished.accept(source.dngProfile);
+             timing3E.next("outputMetadata");
+             d.put("amazeInitMs", amazeInitNs / 1_000_000.0);
+             d.put("amazeBandsMs", amazeBandsNs / 1_000_000.0);
+@@ -867,6 +874,7 @@ public final class M10RNativeRenderer {
+             d.put("diagnosticSamplingEnabled", BuildConfig.M10R_LEGACY_DIAGNOSTICS3F);
+             d.put("diagnosticSamplingStride", BuildConfig.M10R_LEGACY_DIAGNOSTICS3F ? 64 : JSONObject.NULL);
+             d.put("diagnosticSamplingAffectsPixels", false);
++            d.put("eaBorderOnlyBands1692", borders.bands);
+             d.put("demosaicTileRows", blockRows);
+             d.put("demosaicHaloRows", demosaicHaloRows);
+             d.put("fullFrameBgrMatAllocated", false);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPortraitTile.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPortraitTile.java
+new file mode 100644
+index 0000000..fcf7c20
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPortraitTile.java
+@@ -0,0 +1,22 @@
++package com.particlesdevs.photoncamera.m10r;
++
++/** Transpose packed ARGB in cache-sized blocks before the single oriented bitmap write. */
++final class M10RPortraitTile {
++    private M10RPortraitTile() {}
++
++    static void rotate(int[] source, int[] target, int width, int rows, boolean clockwise) {
++        final int block = 16;
++        final int stride = clockwise ? rows : -rows;
++        for (int y0 = 0; y0 < rows; y0 += block) {
++            int bottom = Math.min(y0 + block, rows);
++            for (int x0 = 0; x0 < width; x0 += block) {
++                int right = Math.min(x0 + block, width);
++                for (int y = y0; y < bottom; y++) {
++                    int src = y * width + x0;
++                    int dst = clockwise ? x0 * rows + rows - 1 - y : (width - 1 - x0) * rows + y;
++                    for (int x = x0; x < right; x++, dst += stride) target[dst] = source[src++];
++                }
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
+index 8ef8c01..641e202 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPreviewState1A.java
+@@ -38,6 +38,9 @@ public final class M10RPreviewState1A {
+     }
+     private static volatile Display display=new Display(0,0,"waiting_for_preview");
+     public static Display display(){return display;}
++    public static synchronized boolean currentIdentity(Display frozen) {
++        return frozen != null && frozen.identity == identityEpoch161;
++    }
+     public static synchronized long currentGeneration4B(){return generation4B;}
+     public static void unavailable(String reason){display=new Display(0,0,reason);}
+     static synchronized void withdrawDisplayedPlan(M10RPreviewPlan1A measured) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
+index f7c00b2..632242b 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
+@@ -63,16 +63,21 @@ public class DefaultSaver extends SaverImplementation {
+             ImageFrame capture1Frame = IMAGE_BUFFER.get(0);
+             boolean dngSaved = false;
+             boolean jpegSaved = false;
++            M10RDngSave dng = new M10RDngSave(profile -> ImageSaver.Util.saveSingleRawM10RPhysicalCfa(
++                    capture1Dng, capture1Frame, characteristics, captureResult, captureRequest, cameraRotation, profile),
++                    task -> new Thread(task, "M10R-DNG").start());
+             M10RNativeRenderer.Result capture1b = null;
+             try {
+-                // DEVICE1: render first to avoid overlapping DNG-creation memory with the
+-                // full-resolution OpenCV/Bitmap render. The RAW bytes are read-only here.
+                 try {
+                     capture1Frame.requireM10rRaw16();
+                     M10RNativeRenderer.persistBreadcrumb(capture1Dng, "before_render");
+                     saveTiming3E.next("renderCall");
+-                    capture1b = M10RNativeRenderer.render(
+-                            capture1Frame, characteristics, captureResult, captureRequest, cameraRotation);
++                    if (M10RDngSave.hasHeadroom(PhotonCamera.getAppContext(), capture1Frame.width, capture1Frame.height)) {
++                        capture1b = M10RNativeRenderer.render(capture1Frame, characteristics, captureResult, captureRequest,
++                                cameraRotation, dng::startAfterReconstruction);
++                    } else {
++                        capture1b = M10RNativeRenderer.render(capture1Frame, characteristics, captureResult, captureRequest, cameraRotation);
++                    }
+                     saveTiming3E.next("postRenderBookkeeping");
+                     M10RNativeRenderer.persistBreadcrumb(capture1Dng, "after_render");
+                     capture1b.diagnostics.put("stillModes3A", new org.json.JSONObject()
+@@ -83,7 +88,7 @@ public class DefaultSaver extends SaverImplementation {
+                             .put("sameM10rExposurePolicy", true));
+                     capture1b.diagnostics.put("dngPath", capture1Dng.toString());
+                     capture1b.diagnostics.put("jpegPath", capture1Jpeg.toString());
+-                    capture1b.diagnostics.put("device1RenderBeforeDng", true);
++                    capture1b.diagnostics.put("device1RenderBeforeDng", !dng.startedInParallel());
+                     capture1b.diagnostics.put("m10rPhotonUpstream", com.particlesdevs.photoncamera.m10r.M10RUpstream1A.REVISION);
+                     capture1b.diagnostics.put("photonUpstreamCommit", com.particlesdevs.photoncamera.m10r.M10RUpstream1A.PHOTON_COMMIT);
+                     capture1b.diagnostics.put("rawBufferPackedBits", capture1Frame.packedBits);
+@@ -113,11 +118,9 @@ public class DefaultSaver extends SaverImplementation {
+                 }
+
+                 // DNG remains unconditional and uses the same untouched single RAW frame.
+-                M10RNativeRenderer.persistBreadcrumb(capture1Dng, "before_dng_save");
+-                saveTiming3E.next("dngEncodeAndWrite");
+-                dngSaved = ImageSaver.Util.saveSingleRawM10RPhysicalCfa(
+-                        capture1Dng, capture1Frame, characteristics, captureResult, captureRequest, cameraRotation,
+-                        capture1b == null ? null : capture1b.dngProfile);
++                M10RNativeRenderer.persistBreadcrumb(capture1Dng, dng.startedInParallel() ? "before_dng_join" : "before_dng_save");
++                saveTiming3E.next(dng.startedInParallel() ? "dngJoinWait" : "dngEncodeAndWrite");
++                dngSaved = dng.finish(capture1b == null ? null : capture1b.dngProfile);
+                 saveTiming3E.next("postDngBookkeeping");
+                 M10RNativeRenderer.persistBreadcrumb(capture1Dng, dngSaved ? "after_dng_saved" : "after_dng_failed");
+                 processingEventsListener.notifyImageSavedStatus(dngSaved, capture1Dng);
+@@ -145,6 +148,7 @@ public class DefaultSaver extends SaverImplementation {
+                                 .put("syntheticM10rNeutralWrittenToPhoneRaw", false));
+                         capture1b.diagnostics.put("savePathTiming3E", saveTiming3E.finish().json("RAW_acquired_save_branch_through_before_sidecar")
+                                 .put("rendererTiming3EIsNestedInRenderCall", true)
++                                .put("dngWrite1692", dng.timing(saveStartNs3E))
+                                 .put("excludes", "shutter_AE_RAW_queue_wait_sidecar_write_final_release"));
+                     } catch (Throwable ignored) {}
+                     long sidecarStartNs3E = System.nanoTime();
+@@ -160,6 +164,7 @@ public class DefaultSaver extends SaverImplementation {
+             } finally {
+                 try {
+                     M10RNativeRenderer.persistBreadcrumb(capture1Dng, "capture_finally_release");
++                    dng.awaitBeforeRawRelease();
+                     capture1Frame.close();
+                 } finally {
+                     IMAGE_BUFFER.clear();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/M10RDngSave.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/M10RDngSave.java
+new file mode 100644
+index 0000000..a0bfff9
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/M10RDngSave.java
+@@ -0,0 +1,108 @@
++package com.particlesdevs.photoncamera.processing;
++
++import android.app.ActivityManager;
++import android.content.Context;
++import com.particlesdevs.photoncamera.m10r.M10RPhotoDngProfile;
++import com.particlesdevs.photoncamera.util.Log;
++import java.util.concurrent.ExecutionException;
++import java.util.concurrent.Executor;
++import java.util.concurrent.FutureTask;
++import java.util.concurrent.RejectedExecutionException;
++import java.util.function.Predicate;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/** One DNG write for one owned RAW. Only the write runs off the saver thread. */
++final class M10RDngSave {
++    private final Predicate<M10RPhotoDngProfile> write;
++    private final Executor executor;
++    private FutureTask<Boolean> task;
++    private boolean parallel;
++    private long startNs, endNs, joinNs;
++
++    M10RDngSave(Predicate<M10RPhotoDngProfile> write, Executor executor) {
++        this.write = write;
++        this.executor = executor;
++    }
++
++    static boolean hasHeadroom(Context context, int width, int height) {
++        long pixels = (long) width * height;
++        // The overlap covers bitmap detail scratch plus native DNG staging (24 bytes/pixel).
++        // Larger streams keep the established sequential allocation schedule.
++        if (context == null || pixels <= 0 || pixels > 16_777_216L) return false;
++        try {
++            ActivityManager manager = context.getSystemService(ActivityManager.class);
++            if (manager == null || manager.isLowRamDevice()) return false;
++            ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
++            manager.getMemoryInfo(info);
++            return !info.lowMemory && info.availMem - info.threshold >= pixels * 24;
++        } catch (RuntimeException unavailable) {
++            return false;
++        }
++    }
++
++    private FutureTask<Boolean> create(M10RPhotoDngProfile profile) {
++        return new FutureTask<>(() -> {
++            startNs = System.nanoTime();
++            try {
++                return write.test(profile);
++            } finally {
++                endNs = System.nanoTime();
++            }
++        });
++    }
++
++    void startAfterReconstruction(M10RPhotoDngProfile profile) {
++        if (task != null) return;
++        FutureTask<Boolean> pending = create(profile);
++        try {
++            executor.execute(pending);
++            task = pending;
++            parallel = true;
++        } catch (RejectedExecutionException | SecurityException | OutOfMemoryError unavailable) {
++            Log.w("M10RDngSave", "DNG worker unavailable; saving after JPEG", unavailable);
++        }
++    }
++
++    boolean startedInParallel() { return parallel; }
++
++    boolean finish(M10RPhotoDngProfile profile) {
++        joinNs = System.nanoTime();
++        if (task == null) {
++            task = create(profile);
++            task.run();
++        }
++        return await();
++    }
++
++    private boolean await() {
++        boolean interrupted = false;
++        try {
++            for (;;) {
++                try {
++                    return task.get();
++                } catch (InterruptedException e) {
++                    // Camera teardown may interrupt the saver. The native write still owns its RAW.
++                    interrupted = true;
++                } catch (ExecutionException e) {
++                    Log.e("M10RDngSave", "DNG write failed", e.getCause());
++                    return false;
++                }
++            }
++        } finally {
++            if (interrupted) Thread.currentThread().interrupt();
++        }
++    }
++
++    void awaitBeforeRawRelease() {
++        if (task != null && !task.isDone()) await();
++    }
++
++    JSONObject timing(long saveStartNs) throws JSONException {
++        return new JSONObject()
++                .put("mode", parallel ? "after_reconstruction_parallel" : "after_jpeg_serial")
++                .put("startAfterSaveEntryMs", (startNs - saveStartNs) / 1e6)
++                .put("writeMs", (endNs - startNs) / 1e6)
++                .put("preJoinOverlapMs", parallel ? Math.max(0, Math.min(endNs, joinNs) - startNs) / 1e6 : 0);
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRenderTiles1692Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRenderTiles1692Test.java
+new file mode 100644
+index 0000000..fdc6432
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RRenderTiles1692Test.java
+@@ -0,0 +1,47 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import java.util.Arrays;
++import java.util.Random;
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public class M10RRenderTiles1692Test {
++    @Test public void portraitWritesEveryArgbAtItsOriginalRotatedCoordinate() {
++        Random rng = new Random(1692);
++        for (int w : new int[]{1, 15, 16, 17, 257, 4096}) for (int h : new int[]{1, 15, 16, 17, 255, 256}) {
++            int[] source = new int[w*h], target = new int[w*h];
++            for (int i = 0; i < source.length; i++) source[i] = rng.nextInt();
++            for (boolean clockwise : new boolean[]{true, false}) {
++                M10RPortraitTile.rotate(source, target, w, h, clockwise);
++                for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
++                    assertEquals(source[y*w+x], target[(clockwise ? x : w-1-x)*h + (clockwise ? h-1-y : y)]);
++            }
++        }
++    }
++
++    @Test public void evenAndOddWidthsKeepTheSameBayerPhaseAndOnlyReplaceTheSixteenPixelBorders() {
++        for (int w : new int[]{64, 65, 4096, 4097}) {
++            var edges = new M10RAmazeBorders(w, 16, 4);
++            assertFalse(edges.interiorBand(0, 16, 80));
++            assertTrue(edges.interiorBand(16, 16, 80));
++            assertFalse(edges.interiorBand(64, 16, 80));
++            short[] input = new short[w*80];
++            for (int i = 0; i < input.length; i++) input[i] = (short)i;
++            short[] packed = edges.packRaw(input, 12, 24);
++            for (int row = 0; row < 24; row++) for (int x = 0; x < edges.packedWidth; x++) {
++                int sx = x < 20 ? x : w - edges.packedWidth + x;
++                assertEquals(sx & 1, x & 1);
++                assertEquals(input[(row + 12)*w + sx], packed[row*edges.packedWidth+x]);
++            }
++            short[] out = new short[w*16*3];
++            Arrays.fill(out, (short)-1);
++            for (int i = 0; i < edges.rgb.length; i++) edges.rgb[i] = (short)i;
++            edges.copyRgbBorders(out, 16);
++            for (int i = 0; i < out.length; i++) {
++                int x = (i/3)%w, row = (i/3)/w;
++                int px = x < 16 ? x : edges.packedWidth-w+x;
++                assertEquals(x < 16 || x >= w-16 ? edges.rgb[(row*edges.packedWidth+px)*3+i%3] : -1, out[i]);
++            }
++        }
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RShutterMerge169Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RShutterMerge169Test.java
+index 3c2a7b4..3c0a479 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RShutterMerge169Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RShutterMerge169Test.java
+@@ -151,4 +151,76 @@ public class M10RShutterMerge169Test {
+         M10RLiveView161.publish(new M10RLiveView161.Sample(o,now,settled));
+         assertFalse(M10RLiveView161.steadyForMeterRefresh(fixture.owner,now));
+     }
++    // The 17:41 Xiaomi trace had zero displayed plan ID and an interpolating draw, yet the
++    // exact-camera live meter and its learned RAW placement were already within 1/3 stop.
++    private JSONObject recordedFrame() throws Exception {
++        JSONObject frame = frame(45_728_075_017.33044, false).put("settled", false)
++                .put("physicalKey", CAMERA).put("metadataTimestampNs", 445L)
++                .put("textureTimestampNs", 445L).put("displayedPlanId", 0);
++        frame.getJSONObject("meterTiming162").put("alignedPlanId", 53).put("alignments", 1)
++                .put("agreeingReadings", 2).put("clippedShare", 0).put("rawMinusLevelEv", -.07343662)
++                .put("recentPhoneRangeEv", .14145251).put("recentReadingRangeEv", .27480184)
++                .put("lastReadingAgeMs", 130.933);
++        return frame;
++    }
++
++    private JSONObject frozen(JSONObject frame) throws Exception {
++        return new JSONObject().put("status", "measured").put("ageMs", 129.649)
++                .put("meterTiming162Enabled", true).put("frame", frame);
++    }
++
++    @Test public void recordedHoldSubmitsDisplayedEnergyWithoutAnotherRaw() throws Exception {
++        try (var f = new M10RCaptureMeterReference1ITest.Fixture(0);
++             var sensors = mockStatic(SensorConfigInjector.class);
++             var expo = mockStatic(IsoExpoSelector.class);
++             var live = mockStatic(M10RLiveMeterState.class);
++             var area = mockStatic(M10RMeterArea1A.class)) {
++            expo.when(() -> IsoExpoSelector.GenerateExpoPair(-1, f.controller))
++                    .thenThrow(new IllegalStateException("test ends at tagged photographic request"));
++            JSONObject frame = recordedFrame();
++            var seed = observe(f, 445L);
++            var selected = new M10RPreviewPlan1ATest().plan(0, false).selection;
++            M10RPreviewState1A.publish(plan(f, selected, 55, 400L));
++            M10RPreviewState1A.unavailable("display_only_exposure_transition");
++            M10RLiveView161.publish(new M10RLiveView161.Sample(seed, System.nanoTime() - 130 * MS, frame));
++            f.gate.finish(f.gate.active());
++            f.controller.takePicture();
++            verify(f.exposure, never()).start(any());
++            var tag = ArgumentCaptor.forClass(Object.class);
++            verify(f.meter).setTag(tag.capture());
++            JSONObject report = new JSONObject(((M10RExposureReport1C)tag.getValue()).json);
++            assertEquals("steady_measured_live_level", report.getString("exposureDecision161"));
++            assertFalse(report.getBoolean("temporaryMeterRawRequested"));
++            assertEquals(55, report.getInt("allocationTemplatePlanId"));
++            JSONObject level = report.getJSONObject("meterLevel165");
++            assertFalse(level.getBoolean("freshMeasurement"));
++            assertEquals(0, level.getDouble("shotMinusDisplayedEv"), 1.0/24);
++            assertEquals(45_728_075_017.33044, level.getDouble("targetExposureProductNsIso"), .001);
++        }
++    }
++
++    @Test public void staleUnpairedOrMismatchedDrawCannotAuthorizeShutter() throws Exception {
++        JSONObject view = frozen(recordedFrame());
++        double expected = 45_728_075_017.33044;
++        assertEquals(expected, M10RLiveView161.steadyShutterProduct(view, CAMERA, 55, 0), .001);
++        assertEquals(0, M10RLiveView161.steadyShutterProduct(view, "other lens", 55, 0), 0);
++        assertEquals(0, M10RLiveView161.steadyShutterProduct(view, CAMERA, 52, 0), 0);
++        assertEquals(0, M10RLiveView161.steadyShutterProduct(view, CAMERA, 55, 200*MS), 0);
++        view.getJSONObject("frame").put("textureTimestampNs", 444);
++        assertEquals(0, M10RLiveView161.steadyShutterProduct(view, CAMERA, 55, 0), 0);
++        view = frozen(recordedFrame()).put("meterTiming162Enabled", false);
++        assertEquals(0, M10RLiveView161.steadyShutterProduct(view, CAMERA, 55, 0), 0);
++    }
++
++    @Test public void panningClippingAndMissingRawAgreementKeepAFullRecheck() throws Exception {
++        Object[][] cases = {{"adjusting", true}, {"agreeingReadings", 1}, {"recentPhoneRangeEv", 1.0/3},
++                {"recentReadingRangeEv", .5}, {"rawMinusLevelEv", -.8}, {"rawMinusLevelEv", JSONObject.NULL},
++                {"lastReadingAgeMs", 450}, {"clippedShare", .04}, {"alignments", 0}, {"source", "highlight_RAW"}};
++        for (Object[] change : cases) {
++            JSONObject frame = recordedFrame();
++            frame.getJSONObject("meterTiming162").put((String)change[0], change[1]);
++            assertEquals((String)change[0], 0, M10RLiveView161.steadyShutterProduct(frozen(frame), CAMERA, 55, 0), 0);
++        }
++    }
++
+ }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/processing/M10RDngSaveTest.java b/app/src/test/java/com/particlesdevs/photoncamera/processing/M10RDngSaveTest.java
+new file mode 100644
+index 0000000..ff7dbbd
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/processing/M10RDngSaveTest.java
+@@ -0,0 +1,99 @@
++package com.particlesdevs.photoncamera.processing;
++
++import android.app.ActivityManager;
++import android.content.Context;
++import com.particlesdevs.photoncamera.m10r.M10RPhotoDngProfile;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.RejectedExecutionException;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicBoolean;
++import java.util.concurrent.atomic.AtomicInteger;
++import java.util.concurrent.atomic.AtomicReference;
++import org.junit.Test;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++public class M10RDngSaveTest {
++    @Test public void sameProfileWritesOnceAndFinishesBeforeRawRelease() throws Exception {
++        var profile = mock(M10RPhotoDngProfile.class);
++        var entered = new CountDownLatch(1);
++        var allowWrite = new CountDownLatch(1);
++        var waiting = new CountDownLatch(1);
++        var profileUsed = new AtomicReference<M10RPhotoDngProfile>();
++        var count = new AtomicInteger();
++        var interrupted = new AtomicBoolean();
++        long start = System.nanoTime();
++        var save = new M10RDngSave(p -> {
++            profileUsed.set(p);
++            count.incrementAndGet();
++            entered.countDown();
++            try {
++                return allowWrite.await(5, TimeUnit.SECONDS);
++            } catch (InterruptedException e) {
++                throw new AssertionError(e);
++            }
++        }, r -> new Thread(r).start());
++        save.startAfterReconstruction(profile);
++        assertTrue(entered.await(5, TimeUnit.SECONDS));
++        save.startAfterReconstruction(null);
++        assertTrue(save.startedInParallel());
++        Thread releasing = new Thread(() -> {
++            Thread.currentThread().interrupt();
++            waiting.countDown();
++            save.awaitBeforeRawRelease();
++            interrupted.set(Thread.currentThread().isInterrupted());
++        });
++        releasing.start();
++        assertTrue(waiting.await(5, TimeUnit.SECONDS));
++        releasing.join(20);
++        assertTrue(releasing.isAlive());
++        allowWrite.countDown();
++        releasing.join(5000);
++        assertFalse(releasing.isAlive());
++        assertTrue(interrupted.get());
++        assertTrue(save.finish(null));
++        assertEquals(1, count.get());
++        assertSame(profile, profileUsed.get());
++        assertTrue(save.timing(start).getDouble("preJoinOverlapMs") > 0);
++    }
++
++    @Test public void rejectedWorkerFallsBackToSerialWithTheSameProfile() throws Exception {
++        var profile = mock(M10RPhotoDngProfile.class);
++        var calls = new AtomicInteger();
++        var save = new M10RDngSave(p -> { calls.incrementAndGet(); return p == profile; },
++                r -> { throw new RejectedExecutionException(); });
++        save.startAfterReconstruction(profile);
++        assertFalse(save.startedInParallel());
++        assertEquals(0, calls.get());
++        assertTrue(save.finish(profile));
++        assertEquals(1, calls.get());
++        assertEquals(0, save.timing(0).getDouble("preJoinOverlapMs"), 0);
++    }
++
++    @Test public void failedParallelWriteReportsFailureWithoutRewritingTheRaw() {
++        var count = new AtomicInteger();
++        var save = new M10RDngSave(p -> { count.incrementAndGet(); throw new IllegalStateException("write failed"); }, Runnable::run);
++        save.startAfterReconstruction(null);
++        assertFalse(save.finish(null));
++        save.awaitBeforeRawRelease();
++        assertEquals(1, count.get());
++    }
++
++    @Test public void lowMemoryAndMaximumResolutionUseTheExistingSerialSchedule() {
++        var context = mock(Context.class);
++        var manager = mock(ActivityManager.class);
++        when(context.getSystemService(ActivityManager.class)).thenReturn(manager);
++        long pixels = 4096L * 3072;
++        doAnswer(i -> {
++            ActivityManager.MemoryInfo info = i.getArgument(0);
++            info.threshold = 100_000_000L;
++            info.availMem = info.threshold + pixels * 24;
++            return null;
++        }).when(manager).getMemoryInfo(any());
++        assertTrue(M10RDngSave.hasHeadroom(context, 4096, 3072));
++        assertFalse(M10RDngSave.hasHeadroom(context, 8192, 6144));
++        when(manager.isLowRamDevice()).thenReturn(true);
++        assertFalse(M10RDngSave.hasHeadroom(context, 4096, 3072));
++        assertFalse(M10RDngSave.hasHeadroom(null, 4096, 3072));
++    }
++}
