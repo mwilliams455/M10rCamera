@@ -1,0 +1,800 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 94f1e40..9adeb28 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29041
++        versionCode 29044
+         // WBGUARD160: Leica Auto WB temperature (capped) with the phone white's tint.
+         buildConfigField 'boolean', 'M10R_WB_TINT_GUARD160',
+                 providers.gradleProperty('m10rWbTintGuard160').getOrElse('true')
+@@ -83,7 +83,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.69.13-m10r-live-meter-test'
++        versionName '1.70.1-m10r-jpeg-controls'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/assets/shaders/preview/blur_oes_fs.glsl b/app/src/main/assets/shaders/preview/blur_oes_fs.glsl
+index 5f98e27..5b34a05 100644
+--- a/app/src/main/assets/shaders/preview/blur_oes_fs.glsl
++++ b/app/src/main/assets/shaders/preview/blur_oes_fs.glsl
+@@ -12,6 +12,7 @@ uniform vec2 uOffsetPx;
+ uniform float uCos;
+ uniform float uSin;
+ uniform bool mirror;
++uniform bool m10rMonochrome;
+ out vec4 Output;
+ void main() {
+     vec2 scale = uViewSize / uFboSize;
+@@ -30,5 +31,6 @@ void main() {
+         sum += texture(sTexture, clamp(uv, vec2(0.0), vec2(1.0))).rgb * w;
+         wsum += w;
+     }
+-    Output = vec4(sum / wsum, 1.0);
++    vec3 rgb = sum / wsum;
++    Output = vec4(m10rMonochrome ? vec3(dot(rgb, vec3(1224.0, 2403.0, 469.0) / 4096.0)) : rgb, 1.0);
+ }
+diff --git a/app/src/main/assets/shaders/preview/main_fs.glsl b/app/src/main/assets/shaders/preview/main_fs.glsl
+index 76b4f2e..75f84e8 100644
+--- a/app/src/main/assets/shaders/preview/main_fs.glsl
++++ b/app/src/main/assets/shaders/preview/main_fs.glsl
+@@ -4,6 +4,7 @@ uniform samplerExternalOES sTexture;
+ uniform vec2 resolution;
+ uniform bool enablePeak;
+ uniform bool mirror;
++uniform bool m10rMonochrome;
+ // Rounded viewfinder corners (px, 0 = square). Fragments outside the rounded
+ // rect are dropped so the blurred backdrop beneath the preview shows through.
+ uniform float uCornerRadius;
+@@ -64,7 +65,7 @@ void main() {
+     // denoise
+     float w = (diff * diff) /(denoiseK + (diff * diff));
+     vec4 dc = vec4(1.0,0.0,1.0,0.0);
+-    color.rgb=m10rColour;
++    color.rgb = m10rMonochrome ? vec3(dot(m10rColour, vec3(1224.0, 2403.0, 469.0) / 4096.0)) : m10rColour;
+     if(enablePeak)
+         color = color + dc*32.0*diff*w;
+     Output = color;
+diff --git a/app/src/main/cpp/m10rDetail4A.h b/app/src/main/cpp/m10rDetail4A.h
+index d40269f..3557a80 100644
+--- a/app/src/main/cpp/m10rDetail4A.h
++++ b/app/src/main/cpp/m10rDetail4A.h
+@@ -37,6 +37,8 @@ constexpr double FIRMWARE_CORE = 450.0;
+ constexpr double FIRMWARE_RANGE = 551.0;   // DETAIL3D limit 1001 - core 450
+
+ struct Options {
++    // -1 keeps the original Standard ISO curve; zero skips only the high-frequency edge pass.
++    int edgeGainWord = -1;
+     bool noiseReduction = true;
+     bool adaptiveCoring = true;
+     int lumaRadius = 2;
+@@ -382,7 +384,8 @@ inline int64_t edgePass(uint8_t* base, int w, int h, int stride, int iso,
+     }
+
+     const double synthGain = iso <= 160 ? (5400.0 / 4096.0) : (iso <= 640 ? 1.0 : (3700.0 / 4096.0));
+-    const double hfRecordGain = iso <= 160 ? (160.0 / 256.0) : (iso <= 640 ? (128.0 / 256.0) : (80.0 / 256.0));
++    const int standardGainWord = iso <= 160 ? 160 : (iso <= 640 ? 128 : 80);
++    const double hfRecordGain = (o.edgeGainWord < 0 ? standardGainWord : o.edgeGainWord) / 256.0;
+     std::vector<int64_t> affected(static_cast<size_t>(nt), 0);
+     const int rows = std::max(0, h - 4);
+     parallelFor(rows, nt, [&](int i, int t) {
+@@ -426,7 +429,7 @@ inline int64_t run(uint8_t* base, int w, int h, int stride, int iso,
+     const auto t0 = clk::now();
+     if (o.noiseReduction) noiseReduce(base, w, h, stride, o, st);
+     const auto t1 = clk::now();
+-    const int64_t affected = edgePass(base, w, h, stride, iso, scaleTable, o, st);
++    const int64_t affected = o.edgeGainWord == 0 ? 0 : edgePass(base, w, h, stride, iso, scaleTable, o, st);
+     const auto t2 = clk::now();
+     st.nrMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+     st.edgeMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+diff --git a/app/src/main/cpp/m10rRender.cpp b/app/src/main/cpp/m10rRender.cpp
+index fd31649..e897b07 100644
+--- a/app/src/main/cpp/m10rRender.cpp
++++ b/app/src/main/cpp/m10rRender.cpp
+@@ -864,9 +864,8 @@ Java_com_particlesdevs_photoncamera_m10r_M10RNativeRenderer_nativeEdgePass(
+ // the unchanged DETAIL3D edge arithmetic (see m10rDetail4A.h). Options are
+ // read from jopts (DETAIL4A_OPTION_* layout in M10RDetail4A.java); results
+ // are written to jstats. Returns affected pixels, or a negative error.
+-extern "C" JNIEXPORT jlong JNICALL
+-Java_com_particlesdevs_photoncamera_m10r_M10RNativeRenderer_nativeDetailPass4A(
+-        JNIEnv* env, jclass, jobject bitmap, jint iso, jdoubleArray jopts, jdoubleArray jstats) {
++static jlong detailPass4A(JNIEnv* env, jobject bitmap, jint iso, jint gainWord,
++                          jdoubleArray jopts, jdoubleArray jstats) {
+     constexpr int OPTION_COUNT = 13;
+     constexpr int NB = m10r_detail4a::NB;
+     constexpr int STATS_HEADER = 16;
+@@ -876,6 +875,7 @@ Java_com_particlesdevs_photoncamera_m10r_M10RNativeRenderer_nativeDetailPass4A(
+     env->GetDoubleArrayRegion(jopts, 0, OPTION_COUNT, opt);
+     for (double v : opt) if (!std::isfinite(v)) return -22;
+     m10r_detail4a::Options o;
++    o.edgeGainWord = gainWord;
+     o.noiseReduction = opt[0] != 0.0;
+     o.adaptiveCoring = opt[1] != 0.0;
+     o.lumaRadius = std::max(1, std::min(8, static_cast<int>(opt[2])));
+@@ -922,6 +922,36 @@ Java_com_particlesdevs_photoncamera_m10r_M10RNativeRenderer_nativeDetailPass4A(
+ }
+
+
++extern "C" JNIEXPORT jlong JNICALL
++Java_com_particlesdevs_photoncamera_m10r_M10RNativeRenderer_nativeDetailPass4A(
++        JNIEnv* env, jclass, jobject bitmap, jint iso, jdoubleArray options, jdoubleArray stats) {
++    return detailPass4A(env, bitmap, iso, -1, options, stats);
++}
++
++extern "C" JNIEXPORT jlong JNICALL
++Java_com_particlesdevs_photoncamera_m10r_M10RJpegNative_detail(
++        JNIEnv* env, jclass, jobject bitmap, jint iso, jint gainWord, jdoubleArray options, jdoubleArray stats) {
++    if (gainWord < 0 || gainWord > 256) return -23;
++    return detailPass4A(env, bitmap, iso, gainWord, options, stats);
++}
++
++extern "C" JNIEXPORT jint JNICALL
++Java_com_particlesdevs_photoncamera_m10r_M10RJpegNative_monochrome(JNIEnv* env, jclass, jobject bitmap) {
++    AndroidBitmapInfo info{};
++    if (!bitmap || AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return -1;
++    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) return -2;
++    void* pixels = nullptr;
++    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || !pixels) return -3;
++    for (uint32_t y = 0; y < info.height; ++y) {
++        auto* p = static_cast<uint8_t*>(pixels) + static_cast<size_t>(y) * info.stride;
++        for (uint32_t x = 0; x < info.width; ++x, p += 4) {
++            const uint8_t luma = (1224 * p[0] + 2403 * p[1] + 469 * p[2] + 2048) >> 12;
++            p[0] = p[1] = p[2] = luma;
++        }
++    }
++    return AndroidBitmap_unlockPixels(env, bitmap);
++}
++
+ // RENDER1H TRANSFER1A diagnostic only.
+ // Input is the already-formed WORKING1A bitmap AFTER the frozen EDGE1A path.
+ // Every channel is decoded with the exact inverse of the textbook sRGB OETF
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/api/ParseExif.java b/app/src/main/java/com/particlesdevs/photoncamera/api/ParseExif.java
+index 4c2c9b4..7b70b07 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/api/ParseExif.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/api/ParseExif.java
+@@ -156,6 +156,7 @@ public class ParseExif {
+         inter.setAttribute(TAG_COLOR_SPACE, data.COLOR_SPACE);
+         inter.setAttribute(TAG_EXIF_VERSION, data.EXIF_VERSION);
+         inter.setAttribute(TAG_IMAGE_DESCRIPTION, data.IMAGE_DESCRIPTION);
++        if (data.SHARPNESS != null) inter.setAttribute(ExifInterface.TAG_SHARPNESS, data.SHARPNESS);
+         if (data.SATURATION != null) inter.setAttribute(ExifInterface.TAG_SATURATION, data.SATURATION);
+         if (data.WHITE_BALANCE != null) inter.setAttribute(TAG_WHITE_BALANCE, data.WHITE_BALANCE);
+         // Rendered still dimensions (set by encoders from the Bitmap; readers
+@@ -291,6 +292,7 @@ public class ParseExif {
+         public String PHOTOGRAPHIC_SENSITIVITY;
+         public String ISO_SPEED;
+         public String WHITE_BALANCE;
++        public String SHARPNESS;
+         public String SATURATION;
+         public String FRAME_DURATION;
+         /** Rendered still dimensions in pixels; null = do not write. */
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 9524d24..e09935b 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -105,6 +105,7 @@ import com.particlesdevs.photoncamera.processing.parameters.IsoExpoSelector;
+ import com.particlesdevs.photoncamera.m10r.M10RLiveMeterState;
+ import com.particlesdevs.photoncamera.m10r.M10RContrast4B;
+ import com.particlesdevs.photoncamera.m10r.M10RSaturation;
++import com.particlesdevs.photoncamera.m10r.M10RJpegSettings;
+ import com.particlesdevs.photoncamera.m10r.M10RMeasuredFrame3N;
+ import com.particlesdevs.photoncamera.m10r.M10RMeasuredRaw3N;
+ import com.particlesdevs.photoncamera.m10r.M10RMeasuredAdmission3P;
+@@ -564,7 +565,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             new com.particlesdevs.photoncamera.m10r.M10RCaptureLifecycle1G(M10RPhotoBuffer.SHARED);
+     private static final class M10RShotContrast4B {
+         final long ticket; final M10RContrast4B.Level level;
+-        final M10RSaturation saturation;
++        final M10RJpegSettings jpegSettings;
+         final M10RLiveView161.Lock exposureLock;
+         final String manualControls;
+         final IsoExpoSelector.ExpoPair manualPair;
+@@ -580,7 +581,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         M10RLiveView161.Tap tap;
+         boolean waitingForReadout;
+         final com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.Display displayed;
+-        M10RShotContrast4B(long ticket, M10RContrast4B.Level level, M10RSaturation saturation,
++        M10RShotContrast4B(long ticket, M10RContrast4B.Level level, M10RJpegSettings jpegSettings,
+                 org.json.JSONObject liveView, com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.Display displayed,
+                 M10RLiveView161.Lock exposureLock, String manualControls, IsoExpoSelector.ExpoPair manualPair,
+                 M10RShutterTiming latency, long pendingMeterId, long viewFrozenNs, M10RPreviewPlan1A allocationPlan) {
+@@ -593,7 +594,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             this.displayed=displayed;
+             this.ticket=ticket;
+             this.level=level;
+-            this.saturation=saturation;
++            this.jpegSettings=jpegSettings;
+         }
+     }
+     private volatile M10RShotContrast4B m10rShotContrast4B;
+@@ -3827,7 +3828,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             final String physical = physicalID;
+             final CameraMode captureMode = PhotonCamera.getSettings().selectedMode;
+             final M10RContrast4B.Level contrast = M10RContrast4B.current();
+-            final M10RSaturation saturation = M10RSaturation.current();
++            final M10RJpegSettings jpegSettings = M10RJpegSettings.current();
+             final String controls = m10rControls1C(contrast);
+             final M10RShutterTiming timing = new M10RShutterTiming(actionNs, SystemClock.elapsedRealtimeNanos());
+             if (bufferDepthReader != reader || m10rShot1G.outstanding() == 0 || bufferDepth == 0) {
+@@ -3846,7 +3847,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     return;
+                 }
+                 timing.cameraAvailable(id, SystemClock.elapsedRealtimeNanos());
+-                m10rStartReservedPhoto(id, exposureLock, contrast, saturation, controls, timing, tap, manual, meterAtTap);
++                m10rStartReservedPhoto(id, exposureLock, contrast, jpegSettings, controls, timing, tap, manual, meterAtTap);
+             });
+             if (ticket == 0) {
+                 Log.d(TAG, "M10R shutter full: " + m10rShot1G.status());
+@@ -3887,7 +3888,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     }
+
+     private void m10rStartReservedPhoto(long admittedTicket4B, M10RLiveView161.Lock exposureLock,
+-            M10RContrast4B.Level contrast, M10RSaturation saturation, String controls, M10RShutterTiming timing,
++            M10RContrast4B.Level contrast, M10RJpegSettings jpegSettings, String controls, M10RShutterTiming timing,
+             M10RLiveView161.Tap tap, IsoExpoSelector.ExpoPair manual, long meterAtTap) {
+         if (tap == null) {
+             m10rCancelPreparing1G("Camera mode changed before capture");
+@@ -3899,7 +3900,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             timing.openingMeter(meterAtTap, sameMeter ? meter.matchedSensorNs() : 0,
+                     realtimeSensorClock(mCameraCharacteristics), meterAtTap == 0 ? "no_pending_meter" : "pending_at_press");
+         }
+-        m10rShotContrast4B = new M10RShotContrast4B(admittedTicket4B, contrast, saturation,
++        m10rShotContrast4B = new M10RShotContrast4B(admittedTicket4B, contrast, jpegSettings,
+                 tap.meter, tap.display, exposureLock, controls, manual, timing, meterAtTap, tap.atNs, tap.plan);
+         m10rShotContrast4B.tap = tap;
+         takePictureAdmitted1G();
+@@ -5024,7 +5025,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 // also checks a clear that happens after this generation check.
+                 long previewGeneration4B=com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.currentGeneration4B();
+                 M10RContrast4B.Level previewContrast4B=M10RContrast4B.current();
+-                M10RSaturation previewSaturation=M10RSaturation.current();
++                M10RSaturation previewSaturation=M10RJpegSettings.previewSaturation();
+                 previewControls=m10rControls1C(previewContrast4B);
+                 Integer steps=mPreviewRequestBuilder.get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION);
+                 double user=PhotonCamera.getSettings().exposureCompensation
+@@ -5502,7 +5503,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 if (settings.tap != null) payload.put("tapExposure16911", settings.tap.diagnostic());
+                 if (!payload.has("exposureDecision161")) payload.put("exposureDecision161","manual_shutter");
+                 report=new com.particlesdevs.photoncamera.m10r.M10RExposureReport1C(payload,frozenContrast4B)
+-                        .withSaturation(settings.saturation).withTiming(settings.latency);
++                        .withJpegSettings(settings.jpegSettings).withTiming(settings.latency);
+             }
+             if (null == mCameraDevice) {
+                 throw new IllegalStateException("Camera closed before capture");
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureReport1C.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureReport1C.java
+index f9eae8e..b184e1e 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureReport1C.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureReport1C.java
+@@ -4,30 +4,38 @@ public final class M10RExposureReport1C {
+     public final String json;
+     public final M10RShutterTiming timing;
+     public final M10RSaturation saturation;
++    public final M10RJpegSettings jpegSettings;
+     public final M10RRawBinding4A.CameraContext rawContext4A;
+     public final M10RContrast4B.Level contrast4B;
+     public M10RExposureReport1C(org.json.JSONObject value){this(value,M10RContrast4B.Level.STANDARD);}
+     public M10RExposureReport1C(org.json.JSONObject value,M10RContrast4B.Level contrast){
+         if(value==null)throw new IllegalArgumentException();
+-        saturation=M10RSaturation.STANDARD;timing=null;
++        jpegSettings=M10RJpegSettings.DEFAULT;saturation=jpegSettings.effectiveSaturation();timing=null;
+         json=value.toString();rawContext4A=null;contrast4B=M10RContrast4B.normalized(contrast);
+     }
+-    private M10RExposureReport1C(String json,M10RRawBinding4A.CameraContext context,M10RContrast4B.Level contrast, M10RSaturation saturation, M10RShutterTiming timing){
++    private M10RExposureReport1C(String json,M10RRawBinding4A.CameraContext context,M10RContrast4B.Level contrast, M10RJpegSettings jpegSettings, M10RShutterTiming timing){
+         this.timing=timing;
+-        this.saturation=saturation;
++        this.jpegSettings=jpegSettings;
++        this.saturation=jpegSettings.effectiveSaturation();
+         this.json=json;this.rawContext4A=context;this.contrast4B=contrast;
+     }
+     public M10RExposureReport1C withSaturation(M10RSaturation level) {
+         if (level == null) throw new IllegalArgumentException("Missing saturation");
+-        return level == saturation ? this : new M10RExposureReport1C(json, rawContext4A, contrast4B, level,timing);
++        if (level == jpegSettings.colourSaturation) return this;
++        return withJpegSettings(new M10RJpegSettings(jpegSettings.sharpness, jpegSettings.monochrome, level));
++    }
++
++    public M10RExposureReport1C withJpegSettings(M10RJpegSettings settings) {
++        return new M10RExposureReport1C(json, rawContext4A, contrast4B,
++                java.util.Objects.requireNonNull(settings), timing);
+     }
+
+     public M10RExposureReport1C withTiming(M10RShutterTiming timing) {
+-        return new M10RExposureReport1C(json,rawContext4A,contrast4B,saturation,timing);
++        return new M10RExposureReport1C(json,rawContext4A,contrast4B,jpegSettings,timing);
+     }
+
+     /** Retain the exact exposure payload while binding this request's RAW source. */
+     public M10RExposureReport1C withRawContext4A(M10RRawBinding4A.CameraContext context){
+-        return new M10RExposureReport1C(json,context,contrast4B,saturation,timing);
++        return new M10RExposureReport1C(json,context,contrast4B,jpegSettings,timing);
+     }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RJpegNative.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RJpegNative.java
+new file mode 100644
+index 0000000..57efdad
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RJpegNative.java
+@@ -0,0 +1,11 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.graphics.Bitmap;
++
++final class M10RJpegNative {
++    static { System.loadLibrary("m10rjpeg170"); }
++    private M10RJpegNative() {}
++
++    static native long detail(Bitmap bitmap, int iso, int gainWord, double[] options, double[] stats);
++    static native int monochrome(Bitmap bitmap);
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RJpegSettings.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RJpegSettings.java
+new file mode 100644
+index 0000000..e3db795
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RJpegSettings.java
+@@ -0,0 +1,69 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.hardware.camera2.CaptureRequest;
++import com.particlesdevs.photoncamera.settings.PreferenceKeys;
++import java.util.Locale;
++import java.util.Objects;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/** JPEG development choices sampled together when the photograph is reserved. */
++public final class M10RJpegSettings {
++    public enum Sharpness {
++        LOW(1), STANDARD(0), HIGH(2);
++
++        public final int exifValue;
++        Sharpness(int exifValue) { this.exifValue = exifValue; }
++
++        static Sharpness fromPreference(String step) {
++            if ("0".equals(step)) return LOW;
++            if ("2".equals(step)) return HIGH;
++            return STANDARD;
++        }
++
++        // B2Y STILL HighEdge record 0x0F. Low has enable=0; its stored word is inactive.
++        int activeEdgeWord(int iso) {
++            if (this == LOW) return 0;
++            if (iso <= 160) return this == HIGH ? 256 : 160;
++            if (iso <= 640) return this == HIGH ? 205 : 128;
++            return this == HIGH ? 128 : 80;
++        }
++    }
++
++    static final M10RJpegSettings DEFAULT = new M10RJpegSettings(Sharpness.STANDARD, false, M10RSaturation.STANDARD);
++    public final Sharpness sharpness;
++    public final boolean monochrome;
++    public final M10RSaturation colourSaturation;
++
++    M10RJpegSettings(Sharpness sharpness, boolean monochrome, M10RSaturation saturation) {
++        this.sharpness = Objects.requireNonNull(sharpness);
++        this.monochrome = monochrome;
++        this.colourSaturation = Objects.requireNonNull(saturation);
++    }
++
++    public static M10RJpegSettings current() {
++        return new M10RJpegSettings(Sharpness.fromPreference(PreferenceKeys.getM10RJpegSharpness()),
++                PreferenceKeys.getM10RJpegMonochrome(), M10RSaturation.current());
++    }
++
++    public static M10RSaturation previewSaturation() {
++        return PreferenceKeys.getM10RJpegMonochrome() ? M10RSaturation.STANDARD : M10RSaturation.current();
++    }
++
++    public M10RSaturation effectiveSaturation() {
++        return monochrome ? M10RSaturation.STANDARD : colourSaturation;
++    }
++
++    public static M10RJpegSettings fromRequest(CaptureRequest request) {
++        Object tag = request == null ? null : request.getTag();
++        return tag instanceof M10RExposureReport1C ? ((M10RExposureReport1C) tag).jpegSettings : DEFAULT;
++    }
++
++    JSONObject diagnostics(int iso, boolean edgeApplied) throws JSONException {
++        return new JSONObject().put("sharpness", sharpness.name().toLowerCase(Locale.ROOT))
++                .put("monochrome", monochrome).put("savedColourSaturation", colourSaturation.preferenceValue)
++                .put("saturationControlActive", !monochrome)
++                .put("edgeGainWordApplied", edgeApplied ? sharpness.activeEdgeWord(iso) : 0)
++                .put("monochromeStage", monochrome ? "output_rgb8_q12_luma_after_detail" : "off");
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index d507361..ceef618 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -255,7 +255,8 @@ public final class M10RNativeRenderer {
+         JSONObject d = new JSONObject();
+         final M10RContrast4B.Level contrast4B = M10RContrast4B.fromRequest(captureRequest);
+         M10RContrast4B.append(d, captureRequest);
+-        final M10RSaturation saturation = M10RSaturation.fromRequest(captureRequest);
++        final M10RJpegSettings jpeg = M10RJpegSettings.fromRequest(captureRequest);
++        final M10RSaturation saturation = jpeg.effectiveSaturation();
+         saturation.append(d, captureRequest);
+         d.put("appVersionName", BuildConfig.VERSION_NAME);
+         d.put("appVersionCode", BuildConfig.VERSION_CODE);
+@@ -916,16 +917,30 @@ public final class M10RNativeRenderer {
+             final boolean detail4ARequested = BuildConfig.M10R_DETAIL3D && BuildConfig.M10R_DETAIL4A;
+             final double[] detail4AOptions = M10RDetail4A.defaultOptions();
+             final double[] detail4AStats = M10RDetail4A.newStats();
+-            M10RDetail3D.Result detail3D = M10RDetail3D.run(BuildConfig.M10R_DETAIL3D,
+-                    captureResult.get(CaptureResult.SENSOR_SENSITIVITY),
+-                    iso -> detail4ARequested
+-                            ? nativeDetailPass4A(detailBitmap, iso, detail4AOptions, detail4AStats)
+-                            : nativeEdgePass(detailBitmap, iso));
++            boolean standard = jpeg.sharpness == M10RJpegSettings.Sharpness.STANDARD;
++            boolean requestDetail = BuildConfig.M10R_DETAIL3D || jpeg.sharpness == M10RJpegSettings.Sharpness.HIGH;
++            if (!detail4ARequested) {
++                detail4AOptions[M10RDetail4A.OPT_NOISE_REDUCTION] = 0;
++                detail4AOptions[M10RDetail4A.OPT_ADAPTIVE_CORING] = 0;
++            }
++            M10RDetail3D.Result detail3D = M10RDetail3D.run(requestDetail,
++                    captureResult.get(CaptureResult.SENSOR_SENSITIVITY), iso -> {
++                        if (!standard) return M10RJpegNative.detail(detailBitmap, iso,
++                                jpeg.sharpness.activeEdgeWord(iso), detail4AOptions, detail4AStats);
++                        return detail4ARequested ? nativeDetailPass4A(detailBitmap, iso, detail4AOptions, detail4AStats)
++                                : nativeEdgePass(detailBitmap, iso);
++                    });
+             int edgeIso = detail3D.iso;
+-            boolean edgeExecuted = detail3D.executed;
+-            boolean detail4AExecuted = detail4ARequested && edgeExecuted;
++            boolean edgeExecuted = detail3D.executed && jpeg.sharpness != M10RJpegSettings.Sharpness.LOW;
++            boolean detail4AExecuted = detail4ARequested && detail3D.executed;
+             long edgeAffectedPixels = detail3D.affectedPixels;
+             double edgeElapsedMs = detail3D.elapsedMs;
++            if (jpeg.monochrome) {
++                timing3E.next("jpegMonochrome");
++                int status = M10RJpegNative.monochrome(detailBitmap);
++                if (status != 0) throw new IllegalStateException("JPEG monochrome conversion failed: " + status);
++            }
++            d.put("jpegSettings", jpeg.diagnostics(edgeIso, edgeExecuted));
+             timing3E.next("outputMetadata");
+             // GUARDOFF3L: the trial has no execution path, including for upgrades
+             // with its old preference still set. Keep explicit diagnostic status.
+@@ -948,7 +963,9 @@ public final class M10RNativeRenderer {
+                     + (edgeExecuted ? "_DETAIL3D_EXPERIMENTAL" : "_EDGE0A")
+                     + (detail4AExecuted ? "_DETAIL4A" : "")
+                     + (renderedColor.applied ? "_RENDEREDCC1A" : "")
+-                    + "_CONTRAST4B_" + contrast4B.firmwareToneName);
++                    + "_CONTRAST4B_" + contrast4B.firmwareToneName
++                    + (standard ? "" : "_SHARPNESS_" + jpeg.sharpness.name())
++                    + (jpeg.monochrome ? "_MONOCHROME" : ""));
+             d.put("colorRecon1A", new JSONObject()
+                     .put("enabled", false)
+                     .put("bypassedBy", "YA_TOPOLOGY1A")
+@@ -1070,12 +1087,13 @@ public final class M10RNativeRenderer {
+             d.put("edgeExperiment", edgeExecuted ? "DETAIL3D_BITMAP_DOMAIN_TRIAL" : "EDGE0A_BYPASS_ONLY");
+             d.put("edgeCallExecuted", edgeExecuted);
+             d.put("edgeNativeImplementationRetained", true);
+-            d.put("edgeBypassReason", edgeExecuted ? JSONObject.NULL : "domain_provisional_isolation_before_clean_native_output");
++            d.put("edgeBypassReason", edgeExecuted ? JSONObject.NULL : (jpeg.sharpness == M10RJpegSettings.Sharpness.LOW
++                    ? "low_sharpness_firmware_edge_disabled" : "detail_build_disabled"));
+             d.put("detail3DExperimental", edgeExecuted);
+             d.put("detail3DDefaultBuildEnabled", false);
+             d.put("detail3DOnlyPhotographicVariableVsSourceAudit3C", edgeExecuted);
+             d.put("detail3DPreviewApplied", false);
+-            d.put("detail3DNativeParametersChanged", false);
++            d.put("detail3DNativeParametersChanged", !standard);
+             d.put("detail3DNewReferenceHoldouts", false);
+             d.put("edgeSrgbDecodeEncodeApplied", edgeExecuted);
+             d.put("edgeInputDomainExactFirmwareParityClaimed", false);
+@@ -1083,13 +1101,14 @@ public final class M10RNativeRenderer {
+             d.put("edge0aOnlyPhotographicVariable", false);
+             d.put("oetfRetainedForTransferControl", true);
+             d.put("transfer1aInverseRetainedForControl", true);
+-            d.put("edgeSource", "M10R_B2Y_STILL_SHARPNESS_MEDIUM_HIGH_FREQ_PLUS_EDGE_SYNTHESIS_ISO_GAIN");
++            d.put("edgeSource", "M10R_B2Y_STILL_SHARPNESS_" + (standard ? "MEDIUM" : jpeg.sharpness.name())
++                    + "_HIGH_FREQ_PLUS_EDGE_SYNTHESIS_ISO_GAIN");
+             d.put("edgeKernelGeometry", "5x5_D4_symmetric_zero_DC");
+             d.put("edgeKernelOrbitCoefficients", "316,-46,-4,-20,-3,-3");
+             d.put("edgeKernelWeightedSum", 0);
+             d.put("edgeKernelShiftCandidate", 8);
+             d.put("edgeCoringCandidate", 450);
+-            d.put("edgeCoringAdaptive", detail4AExecuted);
++            d.put("edgeCoringAdaptive", edgeExecuted && detail4AExecuted);
+             d.put("detail4A", M10RDetail4A.diagnostics(detail4ARequested, detail4AExecuted,
+                     detail4AOptions, detail4AStats));
+             d.put("edgeLimitCandidate", 1001);
+@@ -1109,7 +1128,9 @@ public final class M10RNativeRenderer {
+             d.put("edgeScaleNormalization", "scale_u10_over_1023_EXPERIMENTAL");
+             d.put("edgeHfRecordGainApplied", edgeExecuted);
+             d.put("edgeHfRecordGainSource", "B2Y_record_0x0F_offset_0x118_10bit");
+-            d.put("edgeHfRecordGainValues", "ISO100_160=160,ISO200_640=128,ISO800plus=80");
++            d.put("edgeHfRecordGainValues", "ISO100_160=" + jpeg.sharpness.activeEdgeWord(100)
++                    + ",ISO200_640=" + jpeg.sharpness.activeEdgeWord(200)
++                    + ",ISO800plus=" + jpeg.sharpness.activeEdgeWord(800));
+             d.put("edgeHfRecordGainNormalization", "value_over_256_Q8_GAIN_CANDIDATE");
+             d.put("edgeHfRecordGainSemanticExactFirmwareParityClaimed", false);
+             d.put("edgeHfRecordMaxField0x11c", 1023);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
+index 81e4cfa..7350214 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
+@@ -12,7 +12,7 @@ import com.particlesdevs.photoncamera.control.GyroBurst;
+ import com.particlesdevs.photoncamera.processing.processor.HdrxProcessor;
+ import com.particlesdevs.photoncamera.processing.processor.UnlimitedProcessor;
+ import com.particlesdevs.photoncamera.m10r.M10RNativeRenderer;
+-import com.particlesdevs.photoncamera.m10r.M10RSaturation;
++import com.particlesdevs.photoncamera.m10r.M10RJpegSettings;
+ import com.particlesdevs.photoncamera.m10r.M10RStageTiming3E;
+ import com.particlesdevs.photoncamera.m10r.M10RPhotoPipeline;
+ import java.nio.file.Path;
+@@ -185,7 +185,9 @@ public class DefaultSaver extends SaverImplementation {
+                     ParseExif.ExifData jpegExif = singlePhotograph
+                             ? ParseExif.parseM10rStill(captureResult, cameraRotation, captureMillis)
+                             : ParseExif.parseM10rStill(captureResult);
+-                    jpegExif.SATURATION = Integer.toString(M10RSaturation.fromRequest(captureRequest).exifValue);
++                    M10RJpegSettings jpegSettings = M10RJpegSettings.fromRequest(captureRequest);
++                    jpegExif.SHARPNESS = Integer.toString(jpegSettings.sharpness.exifValue);
++                    jpegExif.SATURATION = jpegSettings.monochrome ? null : Integer.toString(jpegSettings.colourSaturation.exifValue);
+                     jpegSaved = ImageSaver.Util.saveBitmapAsJPGM10R(
+                             capture1Jpeg, capture1b.bitmap, 95,
+                             jpegExif);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+index d86a399..7043ea0 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+@@ -55,2 +55,4 @@ public class PreferenceKeys {
+         COMMON_KEYS.add(Key.KEY_M10R_SATURATION.mValue);
++        COMMON_KEYS.add(Key.KEY_M10R_JPEG_SHARPNESS.mValue);
++        COMMON_KEYS.add(Key.KEY_M10R_JPEG_MONOCHROME.mValue);
+         COMMON_KEYS.add(Key.KEY_ZOOM_LOCK.mValue);
+@@ -93,2 +95,4 @@ public class PreferenceKeys {
+         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_M10R_CONTRAST, resources.getString(R.string.pref_m10r_contrast_default));
++        settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_M10R_JPEG_SHARPNESS, "1");
++        settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_M10R_JPEG_MONOCHROME, false);
+         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_M10R_SATURATION, resources.getString(R.string.pref_m10r_contrast_default));
+@@ -150,5 +154,5 @@ public class PreferenceKeys {
+                 com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.clear(null);
+-            } else if (key.equals(Key.KEY_M10R_SATURATION.mValue)) {
++            } else if (key.equals(Key.KEY_M10R_SATURATION.mValue) || key.equals(Key.KEY_M10R_JPEG_MONOCHROME.mValue)) {
+                 com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.selectSaturation(
+-                        com.particlesdevs.photoncamera.m10r.M10RSaturation.current());
++                        com.particlesdevs.photoncamera.m10r.M10RJpegSettings.previewSaturation());
+             }
+@@ -469,2 +473,20 @@ public class PreferenceKeys {
+
++    public static String getM10RJpegSharpness() {
++        if (preferenceKeys == null) return "1";
++        try {
++            return preferenceKeys.settingsManager.getString(SCOPE_GLOBAL, Key.KEY_M10R_JPEG_SHARPNESS, "1");
++        } catch (ClassCastException invalidRestoredPreference) {
++            return "1";
++        }
++    }
++
++    public static boolean getM10RJpegMonochrome() {
++        if (preferenceKeys == null) return false;
++        try {
++            return preferenceKeys.settingsManager.getBoolean(SCOPE_GLOBAL, Key.KEY_M10R_JPEG_MONOCHROME, false);
++        } catch (ClassCastException | NumberFormatException invalidRestoredPreference) {
++            return false;
++        }
++    }
++
+     public static int getAlignMethodValue() {
+@@ -812,2 +834,4 @@ public class PreferenceKeys {
+         KEY_M10R_CONTRAST(R.string.pref_m10r_contrast_key),
++        KEY_M10R_JPEG_SHARPNESS(R.string.pref_m10r_jpeg_sharpness_key),
++        KEY_M10R_JPEG_MONOCHROME(R.string.pref_m10r_jpeg_monochrome_key),
+         KEY_M10R_SATURATION(R.string.pref_m10r_saturation_key),
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MainRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MainRenderer.java
+index 9a9751f..8961033 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MainRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/MainRenderer.java
+@@ -1,6 +1,8 @@
+ package com.particlesdevs.photoncamera.ui.camera.views.viewfinder;
+
+ import com.particlesdevs.photoncamera.m10r.M10RLiveView161;
++import com.particlesdevs.photoncamera.api.CameraMode;
++import com.particlesdevs.photoncamera.settings.PreferenceKeys;
+
+ import android.graphics.Color;
+ import android.graphics.Rect;
+@@ -187,6 +189,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
+     private float mRoundCornerRadiusPx = 40f;
+
+     private int mSharpProgram;
++    private int monochromeLocation;
++    private int blurMonochromeLocation;
+     private int mBlurOesProgram;
+     private int mBlur2dProgram;
+     private int mPanelBlurProgram;
+@@ -298,6 +302,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
+         // The blurred backdrop is drawn whenever the option is on: it fills the
+         // letterbox areas and shows through the rounded-corner cutouts.
+         boolean edgeBlur = mEdgeBlurEnabled;
++        boolean monochrome = CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)
++                && PreferenceKeys.getM10RJpegMonochrome();
+
+         // Blur first: both the panel backdrops and the edge backdrop sample it.
+         List<PanelBlurSpec> blur = mPanelBlurSpecs;
+@@ -307,7 +313,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
+                 && mBlurOesProgram != 0 && mBlur2dProgram != 0
+                 && ensureBlurTargets()) {
+             float blurRadius = hasPanels ? blur.get(0).blurRadius : mEdgeBlurRadiusPx;
+-            blurReady = runBlurPasses(blurRadius, sharpLeft, sharpBottom, sharpWidth, sharpHeight);
++            blurReady = runBlurPasses(blurRadius, sharpLeft, sharpBottom, sharpWidth, sharpHeight, monochrome);
+         }
+
+         // Every frame starts from black: the sharp pass is the only
+@@ -349,6 +355,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
+         // The blur passes bind 2D textures to unit 0; re-bind the camera texture.
+         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, hTex[0]);
++        GLES20.glUniform1i(monochromeLocation, monochrome ? 1 : 0);
+         m10rPreviewGl1A.bind(mSharpProgram,mSTexture.getTimestamp());
+         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+         m10rPreviewGl1A.drawn();
+@@ -397,7 +404,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
+      * {@code mBlurTexB}. Runs entirely on the GL thread.
+      */
+     private boolean runBlurPasses(float blurRadius, int sharpLeft, int sharpBottom,
+-                                  int sharpWidth, int sharpHeight) {
++                                  int sharpWidth, int sharpHeight, boolean monochrome) {
+         // Screen-space kernel: the camera pass offsets in view pixels, the FBO
+         // passes in FBO pixels. The blurred copy is letterboxed into the sharp
+         // rect exactly like the sharp pass, so the offsets stay the plain
+@@ -420,6 +427,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
+                 Math.round(sharpWidth * fboScaleX), Math.round(sharpHeight * fboScaleY),
+                 mBlurW, mBlurH);
+         GLES20.glUseProgram(mBlurOesProgram);
++        GLES20.glUniform1i(blurMonochromeLocation, monochrome ? 1 : 0);
+         GLES20.glUniform2f(GLES20.glGetUniformLocation(mBlurOesProgram, "uViewSize"), mViewW, mViewH);
+         GLES20.glUniform2f(GLES20.glGetUniformLocation(mBlurOesProgram, "uFboSize"), mBlurW, mBlurH);
+         GLES20.glUniform2f(GLES20.glGetUniformLocation(mBlurOesProgram, "uOffsetPx"), blurRadius, 0f);
+@@ -587,6 +595,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
+             mSharpProgram = loadShader(vss_default, fss_default);
+             if (mSharpProgram != 0) {
+                 GLES20.glUseProgram(mSharpProgram);
++                monochromeLocation = GLES20.glGetUniformLocation(mSharpProgram, "m10rMonochrome");
+                 uTexRotateMatrix = GLES20.glGetUniformLocation(mSharpProgram, "uTexRotateMatrix");
+                 GLES20.glUniformMatrix4fv(uTexRotateMatrix, 1, false, mTexRotateMatrix, 0);
+                 vPosition = GLES20.glGetAttribLocation(mSharpProgram, "vPosition");
+@@ -610,6 +619,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
+             String vss_quad = loadAsset("shaders/preview/quad_vs.glsl");
+             if (mBlurOesProgram == 0) {
+                 mBlurOesProgram = loadShader(vss_quad, loadAsset("shaders/preview/blur_oes_fs.glsl"));
++                if (mBlurOesProgram != 0)
++                    blurMonochromeLocation = GLES20.glGetUniformLocation(mBlurOesProgram, "m10rMonochrome");
+             }
+             if (mBlur2dProgram == 0) {
+                 mBlur2dProgram = loadShader(vss_quad, loadAsset("shaders/preview/blur2d_fs.glsl"));
+@@ -809,6 +820,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
+             GLES20.glUniform1i(GLES20.glGetUniformLocation(mSharpProgram,"m10rLut"),1);
+             GLES20.glUniform1i(GLES20.glGetUniformLocation(mSharpProgram,"m10rInverse"),2);
+             GLES20.glUniform1i(GLES20.glGetUniformLocation(mSharpProgram,"m10rEnabled"),0);
++            GLES20.glUniform1i(monochromeLocation, 0);
+             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, hTex[0]);
+             GLES20.glUniform1f(uCornerRadius, 0f);
+diff --git a/app/src/main/res/values/m10r_contrast4b.xml b/app/src/main/res/values/m10r_contrast4b.xml
+index ab111c0..1ed831b 100644
+--- a/app/src/main/res/values/m10r_contrast4b.xml
++++ b/app/src/main/res/values/m10r_contrast4b.xml
+@@ -3,6 +3,18 @@
+     <string name="pref_m10r_saturation_key" translatable="false">pref_m10r_saturation</string>
+     <string name="pref_m10r_contrast_key" translatable="false">pref_m10r_contrast</string>
+     <string name="pref_m10r_contrast_default" translatable="false">standard</string>
++    <string name="pref_m10r_jpeg_sharpness_key" translatable="false">pref_m10r_jpeg_sharpness</string>
++    <string name="pref_m10r_jpeg_monochrome_key" translatable="false">pref_m10r_jpeg_monochrome</string>
++    <string name="m10r_jpeg_sharpness">JPEG sharpness</string>
++    <string name="m10r_jpeg_sharpness_dialog">M10-R sharpness — saved JPEG</string>
++    <!-- Preserve the string values already stored by the 1.70 three-position slider. -->
++    <string-array name="m10r_jpeg_sharpness_values" translatable="false">
++        <item>0</item>
++        <item>1</item>
++        <item>2</item>
++    </string-array>
++    <string name="m10r_jpeg_monochrome">Monochrome</string>
++    <string name="m10r_jpeg_monochrome_summary">Black-and-white preview and JPEG. DNG keeps its colour.</string>
+     <string name="m10r_photo_settings">M10-R photo settings</string>
+     <string name="m10r_contrast">Contrast</string>
+     <string-array name="m10r_contrast_entries">
+diff --git a/app/src/main/res/xml/preferences.xml b/app/src/main/res/xml/preferences.xml
+index 320b887..23d0421 100644
+--- a/app/src/main/res/xml/preferences.xml
++++ b/app/src/main/res/xml/preferences.xml
+@@ -162,6 +162,26 @@
+                 android:defaultValue="@string/pref_m10r_contrast_default"/>
+         <ListPreference
+                 android:layout="@layout/preference_with_margin"
++                android:key="@string/pref_m10r_jpeg_sharpness_key"
++                android:title="@string/m10r_jpeg_sharpness"
++                android:dialogTitle="@string/m10r_jpeg_sharpness_dialog"
++                android:icon="@drawable/ic_grain_black_24dp"
++                android:entries="@array/m10r_contrast_entries"
++                android:entryValues="@array/m10r_jpeg_sharpness_values"
++                android:defaultValue="1"
++                android:negativeButtonText="@android:string/cancel"
++                app:useSimpleSummaryProvider="true"/>
++        <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference
++                android:layout="@layout/preference_with_margin"
++                android:key="@string/pref_m10r_jpeg_monochrome_key"
++                android:title="@string/m10r_jpeg_monochrome"
++                android:summary="@string/m10r_jpeg_monochrome_summary"
++                android:icon="@drawable/ic_saturation"
++                android:disableDependentsState="true"
++                android:defaultValue="false"/>
++        <ListPreference
++                android:layout="@layout/preference_with_margin"
++                android:dependency="@string/pref_m10r_jpeg_monochrome_key"
+                 android:key="@string/pref_m10r_saturation_key"
+                 android:title="@string/saturation"
+                 app:useSimpleSummaryProvider="true"
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RJpegSettingsTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RJpegSettingsTest.java
+new file mode 100644
+index 0000000..5cec386
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RJpegSettingsTest.java
+@@ -0,0 +1,61 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.hardware.camera2.CaptureRequest;
++import org.json.JSONObject;
++import org.junit.Test;
++import static com.particlesdevs.photoncamera.m10r.M10RJpegSettings.Sharpness.*;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++public class M10RJpegSettingsTest {
++    @Test public void absentOrRestoredPreferencesUseTheShippedColourStandard() {
++        for (String value : new String[]{null, "", "1", "99", "0.20"}) assertSame(STANDARD, fromPreference(value));
++        assertSame(LOW, fromPreference("0"));
++        assertSame(HIGH, fromPreference("2"));
++        var legacy = M10RJpegSettings.fromRequest(null);
++        assertSame(STANDARD, legacy.sharpness);
++        assertFalse(legacy.monochrome);
++        assertSame(M10RSaturation.STANDARD, legacy.effectiveSaturation());
++        var unrelated = mock(CaptureRequest.class);
++        when(unrelated.getTag()).thenReturn("old tag");
++        assertSame(legacy, M10RJpegSettings.fromRequest(unrelated));
++    }
++
++    @Test public void activeFirmwareWordsUseDeliveredSensitivityAtTheBandBoundaries() {
++        int[] iso = {100, 160, 161, 640, 641, 12500};
++        int[] standard = {160, 160, 128, 128, 80, 80};
++        int[] high = {256, 256, 205, 205, 128, 128};
++        for (int i = 0; i < iso.length; i++) {
++            assertEquals(0, LOW.activeEdgeWord(iso[i]));
++            assertEquals(standard[i], STANDARD.activeEdgeWord(iso[i]));
++            assertEquals(high[i], HIGH.activeEdgeWord(iso[i]));
++        }
++        assertEquals(1, LOW.exifValue);
++        assertEquals(0, STANDARD.exifValue);
++        assertEquals(2, HIGH.exifValue);
++    }
++
++    @Test public void twoRequestsRetainTheirOwnJpegSelectionsThroughRawAndTimingBinding() throws Exception {
++        var base = new M10RExposureReport1C(new JSONObject().put("meter", 17), M10RContrast4B.Level.HIGH);
++        var first = new M10RJpegSettings(LOW, true, M10RSaturation.HIGH);
++        var second = new M10RJpegSettings(HIGH, false, M10RSaturation.HIGH);
++        var firstRequest = mock(CaptureRequest.class);
++        var secondRequest = mock(CaptureRequest.class);
++        var tag = base.withJpegSettings(first).withTiming(new M10RShutterTiming(1, 2)).withRawContext4A(null);
++        when(firstRequest.getTag()).thenReturn(tag);
++        when(secondRequest.getTag()).thenReturn(base.withJpegSettings(second));
++        assertSame(first, M10RJpegSettings.fromRequest(firstRequest));
++        assertSame(second, M10RJpegSettings.fromRequest(secondRequest));
++        assertSame(M10RSaturation.STANDARD, M10RSaturation.fromRequest(firstRequest));
++        assertSame(M10RSaturation.HIGH, M10RSaturation.fromRequest(secondRequest));
++        assertSame(M10RSaturation.HIGH, first.colourSaturation);
++        assertSame(M10RContrast4B.Level.HIGH, tag.contrast4B);
++        assertEquals(base.json, tag.json);
++        JSONObject mono = first.diagnostics(400, false);
++        assertTrue(mono.getBoolean("monochrome"));
++        assertFalse(mono.getBoolean("saturationControlActive"));
++        assertEquals("high", mono.getString("savedColourSaturation"));
++        assertEquals(0, mono.getInt("edgeGainWordApplied"));
++        assertEquals(205, second.diagnostics(400, true).getInt("edgeGainWordApplied"));
++    }
++}
