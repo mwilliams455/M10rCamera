@@ -1,6 +1,6 @@
 # M10rCamera
 
-The current M10-R shutter and live-view build is **1.69.11** (29039). A verified shutter speed and ISO are captured at the press, and a second verified shot can be submitted while the preceding RAW is arriving. Exposure consistency on the Xiaomi 15 Ultra is the open handset issue. [Rebuild, verification and handset test](experiments/shutter-16911/README.md)
+The current M10-R shutter and live-view build is **1.69.13** (29041). An ordinary Auto shot uses the exposure available at the press. The viewfinder follows the newest scene reading during a pan and uses the phone’s physical exposure with highlight protection when at least 4% of the metered area clips. Handset shutter latency and exposure repeatability are awaiting measurement on the Xiaomi 15 Ultra. [Rebuild, verification and handset test](experiments/shutter-16913/README.md)
 
 The 1.69 live-view baseline is **1.69-m10r-shutter-transition-test** (29028). A press while the view is still adjusting takes the fresh shutter measurement, within 1/3 stop. [1.69 build and handset check](experiments/live-view-169/README.md)
 

@@ -1,0 +1,271 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 6085a86..06f0fb8 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29039
++        versionCode 29040
+         // WBGUARD160: Leica Auto WB temperature (capped) with the phone white's tint.
+         buildConfigField 'boolean', 'M10R_WB_TINT_GUARD160',
+                 providers.gradleProperty('m10rWbTintGuard160').getOrElse('true')
+@@ -83,7 +83,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.69.11-m10r-live-shutter-test'
++        versionName '1.69.12-m10r-preview-shutter-test'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 78d81c4..70b1737 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -5549,7 +5549,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             } else {
+                 captureBuilder.addTarget(mImageReaderRaw.getSurface());
+                 CameraMode selectedMode = PhotonCamera.getSettings().selectedMode;
+-                if(frametime > 0.06 && !isDualSession || selectedMode == CameraMode.RAWVIDEO || selectedMode == CameraMode.UNLIMITED || (!IsoExpoSelector.HDR)) {
++                // The M10-R still has its own manual exposure and result callback. Sending it
++                // to the live surface would give GL a texture with no matching preview result.
++                if (!singlePhoto1G && (frametime > 0.06 || selectedMode == CameraMode.RAWVIDEO
++                        || selectedMode == CameraMode.UNLIMITED || !IsoExpoSelector.HDR)) {
+                     captureBuilder.addTarget(surface);
+                 }
+             }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java
+index 2199187..c354ca1 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162.java
+@@ -409,7 +409,11 @@ final class M10RLiveMeterTiming162 {
+      * frame's exposure. Smoothing the multiplier itself would show the phone's AE pumping. */
+     double displayScale(double delivered,double desired,String kind,long now) {
+         double wanted=log2(desired);
+-        if (Double.isNaN(startEv) || now<startNs) {
++        // Until a photographic meter reading is available the requested scale is
++        // just user compensation. Following the previous exposure here would undo
++        // the phone's own AE correction on the next frame during camera startup.
++        boolean openingReference = "camera_reference".equals(kind) && !Double.isFinite(offsetEv);
++        if (openingReference || Double.isNaN(startEv) || now<startNs) {
+             startEv=targetEv=wanted;startNs=now;fallbackAtNs=now;
+         } else if ("guarded_RAW".equals(kind) || "highlight_RAW".equals(kind) || !source.equals(kind)
+                 || now-fallbackAtNs>=PERIOD_NS) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
+index 44d27e0..76e5734 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RLiveView161.java
+@@ -20,6 +20,7 @@ public final class M10RLiveView161 {
+     static final long MAX_SAMPLE_AGE_NS = 300_000_000L;
+     private static Sample lastSample;
+     private static Sample meterDraw, verifiedDraw;
++    private static M10ROpeningPreview openingPreview;
+     private static boolean lastDrawAvailable;
+     private static M10RPreviewState1A.Display verifiedScene;
+     private static JSONObject verifiedView;
+@@ -114,7 +115,13 @@ public final class M10RLiveView161 {
+             this.values = values;
+         }
+     }
+-    static synchronized void publish(Sample sample) { lastSample = sample; }
++    static synchronized void publish(Sample sample) {
++        lastSample = sample;
++        if (!sample.values.has("meanLinearY")) return;
++        if (openingPreview == null || sample.identityEpoch != openingPreview.epoch)
++            openingPreview = new M10ROpeningPreview(sample.identityEpoch, sample.drawnNs);
++        openingPreview.record(sample);
++    }
+     static synchronized void clearSample() {
+         lastSample = null;
+         clearMeter();
+@@ -180,17 +187,21 @@ public final class M10RLiveView161 {
+         public final M10RPreviewPlan1A plan;
+         public final JSONObject preview, meter;
+         public final M10RExposureCapture1B.Selection selected;
++        private final M10ROpeningPreview opening;
+         Tap(long atNs, Object session, String key, String controls, M10RPreviewState1A.Display display,
+                 M10RPreviewPlan1A plan, JSONObject preview, JSONObject meter, String source,
+-                M10RExposureCapture1B.Selection selected) {
++                M10RExposureCapture1B.Selection selected, M10ROpeningPreview opening) {
+             this.atNs=atNs; this.session=session; cameraKey=key; this.controls=controls;
+             this.display=display; this.plan=plan; this.preview=preview; this.meter=meter;
+             this.source=source; this.selected=selected;
++            this.opening=opening;
+         }
+         public JSONObject diagnostic() throws JSONException {
+             JSONObject d = new JSONObject().put("source",source).put("latched",selected != null);
++            if (opening != null) d.put("openingPreview16912", opening.through(atNs));
+             var frame = meter.optJSONObject("frame");
+             if (frame != null) d.put("meterTextureTimestampNs",frame.optLong("textureTimestampNs"))
++                    .put("drawMetadataTimestampNs",frame.optLong("metadataTimestampNs"))
+                     .put("drawAgeAtTapMs",meter.opt("ageMs"))
+                     .put("metadataTimestampNs",shutterReference(meter).optLong("metadataTimestampNs"));
+             if (selected != null) d.put("exposureNs",selected.exposureNs).put("iso",selected.iso);
+@@ -241,7 +252,10 @@ public final class M10RLiveView161 {
+                 selected = allocateAtTap(plan,meter,shown,limits,now);
+             }
+         }
+-        return new Tap(now,session,key,controls,display,plan,preview,meter,source,selected);
++        var observed = M10RPreviewState1A.latestObservation();
++        var opening = openingPreview != null && observed != null && observed.owner == session
++                && openingPreview.epoch == M10RPreviewState1A.identityEpoch161() ? openingPreview : null;
++        return new Tap(now,session,key,controls,display,plan,preview,meter,source,selected,opening);
+     }
+
+     private static boolean compatibleThroughGap(Sample sample, long now) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10ROpeningPreview.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10ROpeningPreview.java
+new file mode 100644
+index 0000000..656cafa
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10ROpeningPreview.java
+@@ -0,0 +1,53 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/** Bounded samples of the opening view, using the existing framebuffer measurement. */
++final class M10ROpeningPreview {
++    private static final long PERIOD_NS = 250_000_000L;
++    private static final long DURATION_NS = 6_000_000_000L;
++    final long epoch;
++    private final long firstNs;
++    private final JSONArray samples = new JSONArray();
++    private long nextNs;
++
++    M10ROpeningPreview(long epoch, long firstNs) {
++        this.epoch = epoch;
++        this.firstNs = firstNs;
++        nextNs = firstNs;
++    }
++
++    synchronized void record(M10RLiveView161.Sample sample) {
++        long time = sample.drawnNs;
++        if (sample.identityEpoch != epoch || time < nextNs || time-firstNs > DURATION_NS) return;
++        JSONObject frame = sample.values;
++        try {
++            JSONObject row = new JSONObject().put("fromFirstSampleMs", (time-firstNs)/1e6)
++                    .put("textureNs",frame.getLong("textureTimestampNs")).put("metadataNs",sample.observation.timestamp)
++                    .put("exposureNs",sample.observation.exposureNs).put("iso",sample.observation.iso)
++                    .put("status",frame.getString("status")).put("displayScale",frame.getDouble("scale"))
++                    .put("centreLinearY",frame.getDouble("meanLinearY"))
++                    .put("centreClippedFraction",frame.getDouble("anyClippedFraction"));
++            JSONObject meter = frame.optJSONObject("meterTiming162");
++            if (meter != null) row.put("meterSource",meter.optString("source"))
++                    .put("alignedPlan",meter.optLong("alignedPlanId")).put("meterClippedShare",meter.opt("clippedShare"));
++            samples.put(row);
++            nextNs = time + PERIOD_NS;
++        } catch (JSONException ignored) {
++            // A missing diagnostic cannot interfere with drawing or metering.
++        }
++    }
++
++    synchronized JSONArray through(long atNs) throws JSONException {
++        JSONArray result = new JSONArray();
++        double elapsed = (atNs-firstNs)/1e6;
++        for (int i=0;i<samples.length();i++) {
++            JSONObject row = samples.getJSONObject(i);
++            if (row.getDouble("fromFirstSampleMs") > elapsed) break;
++            result.put(row);
++        }
++        return result;
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLateShutterPairTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLateShutterPairTest.java
+index 1719f83..5afb00a 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLateShutterPairTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLateShutterPairTest.java
+@@ -44,6 +44,22 @@ public class M10RLateShutterPairTest {
+         return M10RLiveView161.freeze(owner, KEY, controls, DRAW+95*MS);
+     }
+
++    @Test public void openingDiagnosticsUseExistingDrawsAndStopAtThePressOrSixSeconds() throws Exception {
++        var frame = draw().put("meanLinearY",.84).put("anyClippedFraction",.73).put("scale",1.0);
++        var o = M10RPreviewState1A.latestObservation();
++        for (int i=0;i<=25;i++)
++            M10RLiveView161.publish(new M10RLiveView161.Sample(o,DRAW+i*250*MS,frame));
++        var early = M10RLiveView161.atTap(owner,KEY,controls,DRAW+800*MS,null);
++        var later = M10RLiveView161.atTap(owner,KEY,controls,DRAW+8_000*MS,null);
++        var rows = early.diagnostic().getJSONArray("openingPreview16912");
++        assertEquals(4,rows.length());
++        assertEquals(.73,rows.getJSONObject(0).getDouble("centreClippedFraction"),0);
++        assertEquals(META,rows.getJSONObject(0).getLong("metadataNs"));
++        assertEquals(25,later.diagnostic().getJSONArray("openingPreview16912").length());
++        assertFalse(M10RLiveView161.atTap(new Object(),KEY,controls,DRAW+8_000*MS,null)
++                .diagnostic().has("openingPreview16912"));
++    }
++
+     @After public void reset() {
+         M10RLiveView161.clearSample();
+         M10RLiveView161.setTimingEnabled(true);
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162Test.java
+index 34f888b..6d09686 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RLiveMeterTiming162Test.java
+@@ -17,6 +17,18 @@ public class M10RLiveMeterTiming162Test {
+     private final M10RPreviewPlan1ATest fixture=new M10RPreviewPlan1ATest();
+     private final M10RPreviewColourRecovery1JTest colours=new M10RPreviewColourRecovery1JTest();
+     private final M10RMetering1U.Config multi=new M10RMetering1U.Config(M10RMetering1U.Mode.MULTI_FIELD);
++    @Test public void openingPhoneAeCanCutFourStopsWithoutTheDisplayPuttingThemBack() {
++        double[] delivered = {1600, 800, 400, 200, 100};
++        for (int i=0;i<delivered.length;i++) {
++            long now = WALL + i*33*MS;
++            double target = meter.followPlan(null,false,delivered[i],2,now);
++            assertEquals("camera_reference",meter.followSource());
++            assertEquals(2,meter.displayScale(delivered[i],target,meter.followSource(),now),1e-10);
++        }
++        long handoff = WALL + 5*33*MS;
++        assertEquals(2,meter.displayScale(100,400,"guarded_RAW",handoff),1e-10);
++        assertEquals(4,meter.displayScale(100,400,"guarded_RAW",handoff+TICK),1e-10);
++    }
+     private static double[] flat(double luma) {
+         double[] grid=new double[22*16];Arrays.fill(grid,luma);return grid;
+     }
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RShutterMerge169Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RShutterMerge169Test.java
+index 45ac784..acdc65f 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RShutterMerge169Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RShutterMerge169Test.java
+@@ -630,6 +630,7 @@ public class M10RShutterMerge169Test {
+     // Run the normal shutter entry point and the actual Camera2 callbacks. The two RAWs
+     // intentionally arrive in reverse order on the same reader.
+     private void simultaneousRawDelivery(boolean loseFirst) throws Exception {
++        boolean previousHdr = IsoExpoSelector.HDR;
+         try (var f = new M10RCaptureMeterReference1ITest.Fixture(0);
+              var sensors = mockStatic(SensorConfigInjector.class); var expo = mockStatic(IsoExpoSelector.class);
+              var frames = mockStatic(FrameNumberSelector.class); var fixes = mockStatic(Camera2ApiAutoFix.class);
+@@ -642,8 +643,13 @@ public class M10RShutterMerge169Test {
+             f.app.when(PhotonCamera::getGravity).thenReturn(gravity);
+             f.app.when(PhotonCamera::getGyro).thenReturn(gyro);
+             frames.when(FrameNumberSelector::getFrames).thenReturn(1);
++            IsoExpoSelector.HDR = loseFirst;
+             expo.when(() -> IsoExpoSelector.GenerateExpoPair(-1,f.controller))
+-                    .thenReturn(new IsoExpoSelector.ExpoPair(20*MS,1000,1000*MS,125,50,6400,3200));
++                    .thenReturn(new IsoExpoSelector.ExpoPair((loseFirst?100:20)*MS,1000,1000*MS,125,50,6400,3200));
++            var view = mock(android.view.Surface.class);
++            var rawSurface = mock(android.view.Surface.class);
++            f.set("surface",view);
++            when(f.reader.getSurface()).thenReturn(rawSurface);
+             var handler = mock(Handler.class);
+             var posts = new ArrayDeque<Runnable>();
+             when(handler.post(any())).thenAnswer(i -> posts.add(i.getArgument(0)));
+@@ -689,6 +695,8 @@ public class M10RShutterMerge169Test {
+             while (!posts.isEmpty()) posts.remove().run();
+             assertTrue(f.gate.hasReadout());
+             assertEquals(reports.toString(),2,callbacks.size());
++            verify(f.meter,times(2)).addTarget(rawSurface);
++            verify(f.meter,never()).addTarget(view);
+             var older = savers.constructed().get(0);
+             var younger = savers.constructed().get(1);
+             verify(older,never()).initOwnedRaw1C(any(),any());
+@@ -723,7 +731,7 @@ public class M10RShutterMerge169Test {
+             } else verify(younger).runPhotograph(same(f.chars),same(r2),same(still),any(),anyInt(),any(),any());
+             verify(older).discardRaw1H(); verify(younger).discardRaw1H();
+             verify(f.exposure,never()).start(any());
+-        }
++        } finally { IsoExpoSelector.HDR = previousHdr; }
+     }
+     @Test public void secondStillReachesCamera2BeforeFirstRawAndReverseDeliverySavesInOrder() throws Exception {
+         simultaneousRawDelivery(false);
