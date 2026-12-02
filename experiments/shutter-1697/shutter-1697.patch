@@ -1,0 +1,1924 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index a542fd8b0594556d8b2bceed6a81e5c8e694fa60..ac097dc0cbc074fdfbfcee8815f6dbd66a3749f3 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29034
++        versionCode 29035
+         // WBGUARD160: Leica Auto WB temperature (capped) with the phone white's tint.
+         buildConfigField 'boolean', 'M10R_WB_TINT_GUARD160',
+                 providers.gradleProperty('m10rWbTintGuard160').getOrElse('true')
+@@ -83,7 +83,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.69.6-m10r-shutter-test'
++        versionName '1.69.7-m10r-shutter-test'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/api/ParseExif.java b/app/src/main/java/com/particlesdevs/photoncamera/api/ParseExif.java
+index 6f7409a63ec0f81fa74b758f9e0df9658215868d..4c2c9b4db71e991d3720ab357c90b28f8ab71d34 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/api/ParseExif.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/api/ParseExif.java
+@@ -52,26 +52,27 @@ public class ParseExif {
+     public static ExifData parse(CaptureResult result, CaptureRequest request) {
+         Integer sensorIso = result.get(SENSOR_SENSITIVITY);
+         int iso = sensorIso == null ? 100 : (int) (sensorIso * IsoExpoSelector.getMPY());
+-        return parseWithSensitivity(result, iso);
++        return parseWithSensitivity(result, iso, PhotonCamera.getCaptureController().cameraRotation, System.currentTimeMillis());
+     }
+
+     /** The M10-R JPEG and its sibling DNG describe the same single RAW exposure. */
+     public static ExifData parseM10rStill(CaptureResult result) {
++        return parseM10rStill(result, PhotonCamera.getCaptureController().cameraRotation, System.currentTimeMillis());
++    }
++
++    public static ExifData parseM10rStill(CaptureResult result, int rotation, long captureMillis) {
+         Integer sensorIso = result.get(SENSOR_SENSITIVITY);
+-        if (sensorIso == null || sensorIso <= 0) return parseWithSensitivity(result, null);
+-        ExifData data = parseWithSensitivity(result, sensorIso);
++        if (sensorIso == null || sensorIso <= 0) return parseWithSensitivity(result, null, rotation, captureMillis);
++        ExifData data = parseWithSensitivity(result, sensorIso, rotation, captureMillis);
+         // PhotographicSensitivity is an unsigned short. Preserve high ISO in the long tag.
+         if (sensorIso >= 65535) data.ISO_SPEED = sensorIso.toString();
+         return data;
+     }
+
+-    private static ExifData parseWithSensitivity(CaptureResult result, Integer iso) {
++    private static ExifData parseWithSensitivity(CaptureResult result, Integer iso, int rotation, long captureMillis) {
+         ExifData data = new ExifData();
+
+-        int rotation = PhotonCamera.getCaptureController().cameraRotation;
+         String TAG = "ParseExif";
+-        Log.d(TAG, "Gravity rotation:" + PhotonCamera.getGravity().getRotation());
+-        Log.d(TAG, "Sensor rotation:" + PhotonCamera.getCaptureController().mSensorOrientation);
+         int orientation = ORIENTATION_NORMAL;
+         switch (rotation) {
+             case 90:
+@@ -109,7 +110,7 @@ public class ParseExif {
+         if (awbMode != null) {
+             data.WHITE_BALANCE = (awbMode == CONTROL_AWB_MODE_AUTO) ? "0" : "1";
+         }
+-        data.DATETIME = sFormatter.format(new Date(System.currentTimeMillis()));
++        synchronized (sFormatter) { data.DATETIME = sFormatter.format(new Date(captureMillis)); }
+         data.COMPRESSION = "97";
+         data.COLOR_SPACE = "sRGB";
+         data.EXIF_VERSION = "0231";
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index aa1eafb363713b5434c9e319a5a4c8d7933a7409..08a908eca392cca776b9615c0e9918570ef1b1b6 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -553,8 +553,16 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     private File vid = null;
+     public int mMeasuredFrameCnt;
+     public static volatile boolean isProcessing;
++    private static final java.util.concurrent.Semaphore photoSlots = new java.util.concurrent.Semaphore(
++            com.particlesdevs.photoncamera.m10r.M10RCaptureLifecycle1G.CAPACITY);
++    private static final java.util.concurrent.ThreadPoolExecutor photoWriter = new java.util.concurrent.ThreadPoolExecutor(
++            1, 1, 30, java.util.concurrent.TimeUnit.SECONDS, new java.util.concurrent.ArrayBlockingQueue<>(com.particlesdevs.photoncamera.m10r.M10RCaptureLifecycle1G.CAPACITY),
++            task -> new Thread(task, "M10R-photo-save"));
++    static { photoWriter.allowCoreThreadTimeOut(true); }
++    private volatile boolean m10rReturningToPreview;
++    private long lastFullNoticeNs;
+     private final com.particlesdevs.photoncamera.m10r.M10RCaptureLifecycle1G m10rShot1G =
+-            new com.particlesdevs.photoncamera.m10r.M10RCaptureLifecycle1G();
++            new com.particlesdevs.photoncamera.m10r.M10RCaptureLifecycle1G(photoSlots);
+     private static final class M10RShotContrast4B {
+         final long ticket; final M10RContrast4B.Level level;
+         final M10RSaturation saturation;
+@@ -569,6 +577,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         com.particlesdevs.photoncamera.m10r.M10RExposureCamera1C.Input backgroundAtDecision;
+         Integer settledAfMode;
+         boolean waitedForDisplay;
++        boolean continuingPreview;
+         final com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.Display displayed;
+         M10RShotContrast4B(long ticket, M10RContrast4B.Level level, M10RSaturation saturation,
+                 org.json.JSONObject liveView, com.particlesdevs.photoncamera.m10r.M10RPreviewState1A.Display displayed,
+@@ -595,8 +604,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     private Runnable m10rAcquisitionTimeout1H;
+     private Handler m10rTimeoutHandler1H;
+
+-    public String m10rCaptureStatus1G() { return "1L " + m10rShot1G.status(); }
+-    public boolean m10rCaptureBusy1G() { return m10rShot1G.busy(); }
++    public String m10rCaptureStatus1G() { return m10rShot1G.status(); }
++    public boolean m10rCaptureBusy1G() { return m10rShot1G.outstanding() != 0; }
+     /**
+      * An {@link AutoFitPreviewView} for camera preview.
+      */
+@@ -2390,6 +2399,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+      */
+     public void onPreviewSessionFailed(int token) {
+         if (token != openToken.get()) return;
++        m10rPreviewUnavailable();
+         if (lensSwitchScheduler.isActive()) {
+             onPreviewConfigureFailed(token);
+         } else {
+@@ -2910,6 +2920,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         if (mCameraDevice == null) {
+             // The device is gone (error or disconnect). Recovery reopens it and
+             // rebuilds the session; continuing here would only NPE.
++            m10rPreviewUnavailable();
+             Log.w(TAG, "createCameraPreviewSession: no camera device, skipping");
+             return;
+         }
+@@ -3132,6 +3143,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     // A configured session completes the current switch cycle;
+                     // a newer pending target (if any) starts from here.
+                     onPreviewConfigured(sessionToken);
++                    if (!isBurstSession && m10rReturningToPreview && mCaptureSession == cameraCaptureSession) {
++                        m10rReturningToPreview = false;
++                        m10rPostNextPress();
++                    }
+                     if (mIsRecordingVideo)
+                         activity.runOnUiThread(() -> {
+                             // Start recording
+@@ -3149,6 +3164,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 public void onConfigureFailed(
+                         @NonNull CameraCaptureSession cameraCaptureSession) {
+                     Log.d(TAG, "CameraCaptureSession onConfigureFailed()");
++                    if (!isBurstSession && sessionToken == openToken.get()) m10rPreviewUnavailable();
+                     onPreviewConfigureFailed(sessionToken);
+                 }
+             };
+@@ -3756,10 +3772,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         if(CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)&&mBackgroundHandler!=null&&Looper.myLooper()!=mBackgroundHandler.getLooper()){
+             mBackgroundHandler.post(()->takePicture(exposureLock,actionNs));return;
+         }
+-        if (m10rShot1G.busy()) {
+-            Log.d(TAG, "M10R shutter busy: " + m10rShot1G.status());
+-            return;
+-        }
+         if (CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode) && !isZslMode()) {
+             // A spot operation owns acquisition through its UI commit. Never queue
+             // a photograph behind an unknown spot RAW or admit it on that reader.
+@@ -3769,34 +3781,85 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 showToast("White balance busy; please retry");
+                 return;
+             }
+-            final long admittedTicket4B;
+-            if (isProcessing || burst || (admittedTicket4B=m10rShot1G.begin()) == 0) {
+-                Log.d(TAG, "M10R shutter busy: " + m10rShot1G.status());
++            if (!m10rShot1G.busy() && (isProcessing || burst)) return;
++            final CameraCaptureSession session = mCaptureSession;
++            final CameraDevice device = mCameraDevice;
++            final ImageReader reader = mImageReaderRaw;
++            final String physical = physicalID;
++            final CameraMode captureMode = PhotonCamera.getSettings().selectedMode;
++            final M10RContrast4B.Level contrast = M10RContrast4B.current();
++            final M10RSaturation saturation = M10RSaturation.current();
++            final String controls = m10rControls1C(contrast);
++            final M10RShutterTiming timing = new M10RShutterTiming(actionNs, SystemClock.elapsedRealtimeNanos());
++            long ticket = m10rShot1G.reserve(id -> {
++                if (device != mCameraDevice || reader != mImageReaderRaw || (!isDualSession && session != mCaptureSession)
++                        || !Objects.equals(physical, physicalID) || captureMode != PhotonCamera.getSettings().selectedMode
++                        || isZslMode() || !controls.equals(m10rControls1C(contrast))) {
++                    m10rFinishShot1G(id, "Queued photo cancelled because the camera or controls changed");
++                    return;
++                }
++                timing.cameraAvailable(id, SystemClock.elapsedRealtimeNanos());
++                m10rStartReservedPhoto(id, exposureLock, contrast, saturation, controls, timing);
++            });
++            if (ticket == 0) {
++                Log.d(TAG, "M10R shutter full: " + m10rShot1G.status());
++                long now = SystemClock.elapsedRealtimeNanos();
++                if (lastFullNoticeNs == 0 || now - lastFullNoticeNs >= 2_000_000_000L) {
++                    lastFullNoticeNs = now;
++                    showToast("Photo buffer full. Try again when a photo finishes saving.");
++                }
+                 return;
+             }
+-            // Freeze before waiting for a background probe or autofocus. A later
+-            // settings change applies to preview and the next admitted photograph.
+-            M10RContrast4B.Level contrast=M10RContrast4B.current();
+-            String controls=m10rControls1C(contrast);
+-            IsoExpoSelector.ExpoPair manual=null;
+-            if (paramController!=null && paramController.getCurrentExposureValue()>0 && mPreviewRequestBuilder!=null
+-                    && mCameraCharacteristics!=null && mPreviewExposureTime>0 && mPreviewIso>0)
+-                manual=IsoExpoSelector.manualViewfinderPair(this);
+-            long viewFrozenNs=System.nanoTime();
+-            var displayAtShutter=M10RPreviewState1A.display();
+-            var allocationPlan=M10RPreviewState1A.plan();
+-            org.json.JSONObject view=M10RLiveView161.freeze(mCaptureSession,mImageReaderRaw==null || mCameraCharacteristics==null ? null : m10rCameraKey1A(),
+-                    controls,viewFrozenNs,displayAtShutter);
+-            var timing = new M10RShutterTiming(actionNs, SystemClock.elapsedRealtimeNanos());
+-            var meter = m10rBackgroundInput1A;
+-            if (allocationPlan == null && manual == null && exposureLock == null) {
+-                timing.openingMeter(meter == null ? 0 : meter.id, meter == null ? 0 : meter.matchedSensorNs(),
+-                        realtimeSensorClock(mCameraCharacteristics), meter == null ? "no_pending_meter" : "pending_at_press");
+-            }
+-            m10rShotContrast4B=new M10RShotContrast4B(admittedTicket4B,contrast,M10RSaturation.current(),
+-                    view,displayAtShutter,exposureLock,controls,manual,timing,
+-                    meter==null ? 0 : meter.id,viewFrozenNs,allocationPlan);
++            m10rDrainPresses();
++            return;
+         }
++        if (!m10rShot1G.cameraRequested()) takePictureAdmitted1G();
++    }
++
++    private void m10rPreviewUnavailable() {
++        if (!m10rReturningToPreview) return;
++        m10rReturningToPreview = false;
++        if (m10rShot1G.cancelWaiting() > 0) {
++            cameraEventsListener.onProcessingError("Queued photos cancelled. Camera preview unavailable.");
++        }
++    }
++
++    private void m10rDrainPresses() {
++        if (m10rReturningToPreview) return;
++        Runnable start = m10rShot1G.next();
++        if (start != null) {
++            long ticket = m10rShot1G.active();
++            try { start.run(); }
++            catch (RuntimeException e) { m10rFinishShot1G(ticket, "Could not start photograph: " + e.getMessage()); }
++        }
++    }
++
++    private void m10rPostNextPress() {
++        Handler handler = mBackgroundHandler;
++        if (handler != null) handler.post(this::m10rDrainPresses);
++    }
++
++    private void m10rStartReservedPhoto(long admittedTicket4B, M10RLiveView161.Lock exposureLock,
++            M10RContrast4B.Level contrast, M10RSaturation saturation, String controls, M10RShutterTiming timing) {
++        // Sample live exposure when this press owns the camera. Keep its original action time,
++        // explicit exposure lock and rendering controls while earlier exposures finish.
++        IsoExpoSelector.ExpoPair manual=null;
++        if (paramController!=null && paramController.getCurrentExposureValue()>0 && mPreviewRequestBuilder!=null
++                && mCameraCharacteristics!=null && mPreviewExposureTime>0 && mPreviewIso>0)
++            manual=IsoExpoSelector.manualViewfinderPair(this);
++        long viewFrozenNs=System.nanoTime();
++        var displayAtShutter=M10RPreviewState1A.display();
++        var allocationPlan=M10RPreviewState1A.plan();
++        org.json.JSONObject view=M10RLiveView161.freeze(mCaptureSession,mImageReaderRaw==null || mCameraCharacteristics==null ? null : m10rCameraKey1A(),
++                controls,viewFrozenNs,displayAtShutter);
++        var meter = m10rBackgroundInput1A;
++        if (allocationPlan == null && manual == null && exposureLock == null) {
++            timing.openingMeter(meter == null ? 0 : meter.id, meter == null ? 0 : meter.matchedSensorNs(),
++                    realtimeSensorClock(mCameraCharacteristics), meter == null ? "no_pending_meter" : "pending_at_press");
++        }
++        m10rShotContrast4B=new M10RShotContrast4B(admittedTicket4B,contrast,saturation,
++                view,displayAtShutter,exposureLock,controls,manual,timing,
++                meter==null ? 0 : meter.id,viewFrozenNs,allocationPlan);
+         takePictureAdmitted1G();
+     }
+
+@@ -3855,21 +3918,21 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     }
+
+     private void m10rFinishShot1G(long ticket, String error) {
+-        if (!m10rShot1G.owns(ticket)) return;
+-        m10rCancelTimeout1H();
+-        var raw = m10rPhotoRaw1H;
+-        if (raw != null) raw.seal();
+-        m10rPhotoRaw1H = null;
+-        if (!m10rShot1G.finish(ticket)) return;
+-        isProcessing = false;
++        synchronized (m10rShot1G) {
++            if (!m10rShot1G.owns(ticket)) return;
++            m10rCancelTimeout1H();
++            var raw = m10rPhotoRaw1H;
++            if (raw != null) raw.seal();
++            m10rPhotoRaw1H = null;
++            if (!m10rShot1G.finish(ticket)) return;
++            isProcessing = false;
++            if (error != null) { burst = false; mState = STATE_PREVIEW; }
++        }
+         Log.d(TAG, com.particlesdevs.photoncamera.m10r.M10RPhotoRaw1H.REVISION
+                 + " finished #" + ticket + " error=" + error);
+         if (error == null) cameraEventsListener.onProcessingFinished("M10-R capture complete");
+-        else {
+-            burst = false;
+-            mState = STATE_PREVIEW;
+-            cameraEventsListener.onProcessingError("M10-R: " + error);
+-        }
++        else cameraEventsListener.onProcessingError("M10-R: " + error);
++        m10rPostNextPress();
+     }
+
+     private void m10rCancelTimeout1H() {
+@@ -3890,7 +3953,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     private void m10rRestorePreview1H(CameraCaptureSession session) {
+         if (session == null || mCaptureSession != session) return;
+         if (!isDualSession) unlockFocus();
+-        else createCameraPreviewSession(false);
++        else {
++            m10rReturningToPreview = true;
++            createCameraPreviewSession(false);
++        }
+     }
+
+     private void m10rPostRestorePreview1H(CameraCaptureSession session) {
+@@ -3911,6 +3977,62 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         } finally { m10rFinishShot1G(ticket, reason); }
+     }
+
++    private void m10rDispatchReady(com.particlesdevs.photoncamera.m10r.M10RPhotoRaw1H raw) {
++        Runnable ready = raw.takeReadySave();
++        if (ready != null) ready.run();
++    }
++
++    private void m10rQueuePhotograph(long ticket, com.particlesdevs.photoncamera.m10r.M10RPhotoRaw1H raw,
++            CameraCaptureSession session, M10RShutterTiming timing, Runnable render) {
++        synchronized (m10rShot1G) {
++            if (m10rPhotoRaw1H != raw || !m10rShot1G.processing(ticket)) return;
++            m10rCancelTimeout1H();
++            m10rPhotoRaw1H = null;
++            m10rShot1G.detach(ticket);
++        }
++        M10RShotContrast4B shot = m10rShotContrast4B;
++        boolean continuingPreview = shot != null && shot.ticket == ticket && shot.continuingPreview;
++        timing.rawReady(SystemClock.elapsedRealtimeNanos(), continuingPreview);
++        try { cameraEventsListener.onProcessingStarted("M10-R"); }
++        catch (RuntimeException e) { Log.w(TAG, "Save notification unavailable", e); }
++        try {
++            photoWriter.execute(() -> {
++                String error = null;
++                try {
++                    timing.renderStarted(SystemClock.elapsedRealtimeNanos());
++                    render.run();
++                } catch (Throwable e) {
++                    error = e.toString();
++                    Log.e(TAG, "M10R save #" + ticket, e);
++                } finally { m10rReleasePhotograph(ticket, raw, error); }
++            });
++        } catch (RuntimeException e) {
++            m10rReleasePhotograph(ticket, raw, "Could not start image saving: " + e.getMessage());
++        } finally {
++            m10rResumeAfterPhoto(session, continuingPreview);
++            m10rPostNextPress();
++        }
++    }
++
++    private void m10rResumeAfterPhoto(CameraCaptureSession session, boolean continuingPreview) {
++        if (session == null || session != mCaptureSession) return;
++        // A single request submitted over an uninterrupted continuous-AF preview never locked
++        // focus. Let that repeating stream keep following its subject between photographs.
++        if (continuingPreview && !isDualSession) mState = STATE_PREVIEW;
++        else m10rRestorePreview1H(session);
++    }
++
++    private void m10rReleasePhotograph(long ticket, com.particlesdevs.photoncamera.m10r.M10RPhotoRaw1H raw,
++            String error) {
++        try { raw.discard(); }
++        finally {
++            m10rShot1G.saved(ticket);
++            Log.d(TAG, "M10R save finished #" + ticket + " " + m10rShot1G.status());
++            if (error != null) cameraEventsListener.onProcessingError("M10-R photo #" + ticket + ": " + error);
++            else if (m10rShot1G.outstanding() == 0) cameraEventsListener.onProcessingFinished("M10-R capture complete");
++        }
++    }
++
+     private void m10rWatchAcquisition1H(long ticket,
+             com.particlesdevs.photoncamera.m10r.M10RPhotoRaw1H raw, CaptureRequest request) {
+         m10rCancelTimeout1H();
+@@ -4341,7 +4463,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     }
+     private void m10rBackgroundPreview1A(){
+         long now=System.nanoTime();
+-        if(!m10rAuto1C()||mState!=STATE_PREVIEW||burst||isProcessing||m10rShot1G.busy()||isZslMode()||isDualSession
++        if(!m10rAuto1C()||mState!=STATE_PREVIEW||burst||isProcessing||m10rShot1G.cameraRequested()||isZslMode()||isDualSession
+                 ||mPendingRawMeteringCallback!=null||m10rQueuedShutter1A
+                 ||m10rMeasuredRaw3N.busy()||m10rMeasuredAdmission3P.pending()||mImageReaderRaw==m10rRejectedRawReader1C
+                 ||m10rPendingInput1C!=null||m10rExposure1C.busy()||mImageReaderRaw==null)return;
+@@ -4524,20 +4646,27 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     private void m10rRetireForSession1H(boolean isBurstSession) {
+         // A device's deliberate preview -> still session transition is part of
+         // the admitted photo, not a camera cancellation.
+-        if (isBurstSession && isDualSession && m10rPhotoRaw1H != null
+-                && m10rShot1G.acquiring(m10rShot1G.active())) m10rRetireMeter1H();
++        if (isDualSession && (isBurstSession && m10rPhotoRaw1H != null
++                && m10rShot1G.acquiring(m10rShot1G.active()) || !isBurstSession && m10rReturningToPreview))
++            m10rRetireMeter1H();
+         else m10rRetire1C();
+     }
+     private void m10rRetire1C(){
+-        boolean cancelAcquisition1G = m10rShot1G.acquiring(m10rShot1G.active());
+-        m10rCancelTimeout1H();
+-        var raw = m10rPhotoRaw1H;
+-        if (raw != null) {
+-            raw.retireCamera();
+-            if (cancelAcquisition1G) { raw.discard(); m10rPhotoRaw1H = null; }
++        int cancelled;
++        synchronized (m10rShot1G) {
++            m10rReturningToPreview = false;
++            cancelled = m10rShot1G.cancelWaiting();
++            boolean acquiring = m10rShot1G.acquiring(m10rShot1G.active());
++            m10rCancelTimeout1H();
++            var raw = m10rPhotoRaw1H;
++            if (raw != null) {
++                raw.retireCamera();
++                if (acquiring) { raw.discard(); m10rPhotoRaw1H = null; }
++            }
++            m10rShot1G.retireCamera();
++            if (acquiring) { burst = false; mState = STATE_PREVIEW; }
+         }
+-        m10rShot1G.retireCamera();
+-        if (cancelAcquisition1G) { burst = false; mState = STATE_PREVIEW; }
++        if (cancelled > 0) showToast("Queued photos cancelled because the camera closed.");
+         m10rRetireMeter1H();
+     }
+     private void m10rRetireMeter1H() {
+@@ -4565,7 +4694,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     && in.previewBuilder == mPreviewRequestBuilder
+                     && Objects.equals(in.physicalId, physicalID)
+                     && mCameraCharacteristicsMap.get(in.physicalId) == in.characteristics
+-                    && !m10rShot1G.busy() && !isProcessing && !burst;
++                    && !m10rShot1G.cameraRequested() && !isProcessing && !burst;
+         }
+         public void forward(ImageReader reader, Image image) { m10rDispatchRaw1C(reader, image); }
+         public void failed(M10RMeasuredRaw3N.Input in, String reason, boolean retireReader) {
+@@ -4824,6 +4953,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             if (raw == null || !m10rShot1G.owns(ticket)) { image.close(); return; }
+             raw.image(reader, image);
+             if (raw.failure() != null) m10rFailShot1H(ticket, raw, mCaptureSession, raw.failure());
++            else m10rDispatchReady(raw);
+             return;
+         }
+         final ImageSaver owner=mImageSaver;
+@@ -5344,7 +5474,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             } catch (RuntimeException | LinkageError | OutOfMemoryError ignored) { /* diagnostic only */ }
+             BurstShakiness = new ArrayList<>();
+             mExposures = new HashMap<>();
+-            SaverImplementation.IMAGE_BUFFER.clear();
++            if (!singlePhoto1G) SaverImplementation.IMAGE_BUFFER.clear();
+
+             int frameCount = FrameNumberSelector.getFrames();
+             //if (frameCount == 1) frameCount++;
+@@ -5412,22 +5542,24 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     captures.add(captureBuilder.build());
+                     mCaptureRequest = captureBuilder.build();
+                 }
+-                PhotonCamera.getGyro().PrepareGyroBurst(times, BurstShakiness);
++                if (!singlePhoto1G) PhotonCamera.getGyro().PrepareGyroBurst(times, BurstShakiness);
+             }
+
+             //img
+             Log.d(TAG, "FrameCount:" + frameCount);
+-            mImageSaver = new ImageSaver(cameraEventsListener);
++            mImageSaver = new ImageSaver(cameraEventsListener, singlePhoto1G);
+             mImageSaver.setFrameCount(frameCount);
+             final ImageSaver shotSaver1G = mImageSaver;
+             final com.particlesdevs.photoncamera.m10r.M10RPhotoRaw1H shotRaw1H = singlePhoto1G
+                     ? new com.particlesdevs.photoncamera.m10r.M10RPhotoRaw1H(mImageReaderRaw, shotSaver1G) : null;
+             if (singlePhoto1G) m10rPhotoRaw1H = shotRaw1H;
+             final CameraCharacteristics shotCharacteristics1G = shotCharacteristics3O;
++            final String shotPhysicalId = physicalID;
+             final CameraCharacteristics deviceClockCharacteristics = singlePhoto1G
+                     ? mCameraCharacteristicsMap.get(mCameraDevice.getId()) : null;
+             final CaptureRequest shotRequest1G = mCaptureRequest;
+             final int shotRotation1G = cameraRotation;
++            final M10RShutterTiming shotTiming = singlePhoto1G ? m10rShotContrast4B.latency : null;
+             final ArrayList<GyroBurst> shotShakiness1G = BurstShakiness;
+             final HashMap<Long, Double> shotExposures1G = mExposures;
+             final CaptureResult[] shotResult1G = {null};
+@@ -5455,6 +5587,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     if (singlePhoto1G && !m10rShot1G.owns(shotTicket1G)) return;
+
+                     if (singlePhoto1G) {
++                        shotSaver1G.photographStarted(System.currentTimeMillis());
+                         stampShutterStarted(request,timestamp,deviceClockCharacteristics);
+                         shotRaw1H.started(timestamp);
+                         if (shotRaw1H.failure() != null) {
+@@ -5464,13 +5597,13 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     }
+                     if (baseFrameNumber[0] == 0) {
+                         baseFrameNumber[0] = frameNumber;
+-                        if (maxFrameCount[0] != -1) PhotonCamera.getGyro().CaptureGyroBurst();
++                        if (!singlePhoto1G && maxFrameCount[0] != -1) PhotonCamera.getGyro().CaptureGyroBurst();
+                         Log.v("BurstCounter", "CaptureStarted with FirstFrameNumber:" + frameNumber);
+                     } else {
+                         Log.v("BurstCounter", "CaptureStarted:" + frameNumber);
+                     }
+                     cameraEventsListener.onFrameCaptureStarted(null);
+-                    //if (maxFrameCount[0] != -1) PhotonCamera.getGyro().CaptureGyroBurst();
++                    //if (!singlePhoto1G && maxFrameCount[0] != -1) PhotonCamera.getGyro().CaptureGyroBurst();
+                 }
+
+                 @Override
+@@ -5494,6 +5627,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     if (singlePhoto1G) {
+                         Long timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP);
+                         if (timestamp != null) shotRaw1H.started(timestamp);
++                        if (shotRaw1H.failure() != null) {
++                            m10rFailShot1H(shotTicket1G, shotRaw1H, session, shotRaw1H.failure());
++                            return;
++                        }
+                     }
+
+                     int frameCount = (int) (result.getFrameNumber() - baseFrameNumber[0]);
+@@ -5533,7 +5670,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     if (onUnlimited) mImageSaver.videoCaptureResult(result);
+                     //if(frameCount == 0)
+                         mCaptureResult = result;
+-                    if (maxFrameCount[0] != -1) PhotonCamera.getGyro().CaptureGyroBurst();
++                    if (!singlePhoto1G && maxFrameCount[0] != -1) PhotonCamera.getGyro().CaptureGyroBurst();
+                 }
+
+                 @Override
+@@ -5541,85 +5678,49 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                                                        int sequenceId,
+                                                        long lastFrameNumber) {
+
+-                    if (singlePhoto1G && !m10rShot1G.processing(shotTicket1G)) return;
+-                    if (singlePhoto1G) { isProcessing = true; m10rCancelTimeout1H(); }
+-
++                    if (singlePhoto1G && !m10rShot1G.owns(shotTicket1G)) return;
+                     int finalFrameCount = singlePhoto1G ? 1 : (int) (lastFrameNumber - baseFrameNumber[0]) + 1;
+-                    Log.v("BurstCounter", "CaptureSequenceCompleted! FrameCount:" + finalFrameCount);
+-                    Log.d("DefaultSaver", "CaptureSequenceCompleted! FrameCount:" + finalFrameCount);
+-                    Log.v("BurstCounter", "CaptureSequenceCompleted! LastFrameNumber:" + lastFrameNumber);
+-                    Log.d(TAG, "SequenceCompleted");
+                     mMeasuredFrameCnt = finalFrameCount;
+-                    if (!singlePhoto1G) cameraEventsListener.onCaptureSequenceCompleted(null);
+                     burst = false;
+-                    //unlockFocus();
+-                    //Surface texture related
+-                    //activity.runOnUiThread(() -> UpdateCameraCharacteristics(PhotonCamera.getSettings().mCameraID));
+-                    if (singlePhoto1G || (PhotonCamera.getSettings().selectedMode != CameraMode.UNLIMITED && PhotonCamera.getSettings().selectedMode != CameraMode.RAWVIDEO)) {
++                    cameraEventsListener.onCaptureSequenceCompleted(null);
++                    if (singlePhoto1G) {
++                        CaptureResult result = shotResult1G[0];
++                        if (result == null || result.get(CaptureResult.SENSOR_TIMESTAMP) == null) {
++                            m10rFailShot1H(shotTicket1G, shotRaw1H, session, "Missing photographic sensor timestamp");
++                            return;
++                        }
++                        shotRaw1H.sequenceComplete(() -> {
++                            shotSaver1G.freezeDngInputs(shotCharacteristics1G, shotPhysicalId);
++                            m10rQueuePhotograph(shotTicket1G, shotRaw1H, session, shotTiming,
++                                    () -> shotSaver1G.runRaw(shotCharacteristics1G, result, shotRequest1G,
++                                            shotShakiness1G, shotRotation1G, shotExposures1G));
++                        });
++                        m10rDispatchReady(shotRaw1H);
++                        return;
++                    }
++                    if (PhotonCamera.getSettings().selectedMode != CameraMode.UNLIMITED && PhotonCamera.getSettings().selectedMode != CameraMode.RAWVIDEO) {
+                         try {
+-                            if (singlePhoto1G) {
+-                                cameraEventsListener.onCaptureSequenceCompleted(null);
+-                                cameraEventsListener.onProcessingStarted("M10-R");
+-                            }
+                             processExecutor.execute(() -> {
+-                                String failure1G = null;
+-                                boolean previewRestored1H = false;
+                                 try {
+                                     int cnt = 0;
+-                                    while (singlePhoto1G
+-                                            ? shotRaw1H.failure() == null && (!shotRaw1H.ready()
+-                                                || PhotonCamera.getGyro().capturingNumber < finalFrameCount)
+-                                            : PhotonCamera.getGyro().capturingNumber < finalFrameCount
+-                                                || shotSaver1G.bufferSize() < finalFrameCount) {
++                                    while (PhotonCamera.getGyro().capturingNumber < finalFrameCount
++                                            || shotSaver1G.bufferSize() < finalFrameCount) {
+                                         if (++cnt > 1000) break;
+                                         Thread.sleep(1);
+                                     }
+                                     PhotonCamera.getGyro().CompleteSequence();
+                                     m10rPostRestorePreview1H(session);
+-                                    previewRestored1H = true;
+-                                    if (singlePhoto1G) {
+-                                        shotRaw1H.seal();
+-                                        if (shotRaw1H.failure() != null) throw new IllegalStateException(shotRaw1H.failure());
+-                                        if (!shotRaw1H.ready()) throw new IllegalStateException("No matching photographic RAW received");
+-                                    }
+-                                    if (shotSaver1G.bufferSize() == 0) {
+-                                        throw new IllegalStateException("No RAW frame received");
+-                                    }
+-                                    if (singlePhoto1G && shotResult1G[0] == null) {
+-                                        throw new IllegalStateException("No still capture metadata received");
+-                                    }
++                                    if (shotSaver1G.bufferSize() == 0) throw new IllegalStateException("No RAW frame received");
+                                     shotSaver1G.updateFrameCount(shotSaver1G.bufferSize());
+-                                    shotSaver1G.runRaw(shotCharacteristics1G,
+-                                            singlePhoto1G ? shotResult1G[0] : mCaptureResult,
+-                                            shotRequest1G, new ArrayList<>(shotShakiness1G),
+-                                            shotRotation1G, shotExposures1G);
++                                    shotSaver1G.runRaw(shotCharacteristics1G, mCaptureResult, shotRequest1G,
++                                            new ArrayList<>(shotShakiness1G), shotRotation1G, shotExposures1G);
+                                 } catch (Throwable e) {
+                                     if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+-                                    failure1G = e.getClass().getSimpleName() + ": " + e.getMessage();
+                                     Log.e(TAG, "runRaw:" + Log.getStackTraceString(e));
+-                                    if (!singlePhoto1G) cameraEventsListener.onProcessingError(failure1G);
+-                                } finally {
+-                                    if (singlePhoto1G) {
+-                                        if (!previewRestored1H) m10rPostRestorePreview1H(session);
+-                                        // The owner stays busy through RAW cleanup even if saving or
+-                                        // UI notification throws. Never wait for a gallery refresh.
+-                                        try {
+-                                            shotRaw1H.discard();
+-                                        } finally {
+-                                            m10rFinishShot1G(shotTicket1G, failure1G);
+-                                        }
+-                                    }
++                                    cameraEventsListener.onProcessingError(e.getClass().getSimpleName() + ": " + e.getMessage());
+                                 }
+                             });
+-                        } catch (RuntimeException e) {
+-                            if (singlePhoto1G) {
+-                                try {
+-                                    shotRaw1H.discard();
+-                                    m10rRestorePreview1H(session);
+-                                } finally { m10rFinishShot1G(shotTicket1G, "Could not start image saving"); }
+-                            }
+-                            else cameraEventsListener.onProcessingError(e.getMessage());
+-                        }
++                        } catch (RuntimeException e) { cameraEventsListener.onProcessingError(e.getMessage()); }
+                     }
+                 }
+                 @Override
+@@ -5659,8 +5760,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 mCaptureSession.capture(still,CaptureCallback,mBackgroundHandler);
+                 // Skip obsolete meter computation only after Camera2 has accepted the photograph.
+                 M10RShotContrast4B submitted = m10rShotContrast4B;
+-                if (submitted != null && submitted.ticket == shotTicket1G && submitted.backgroundAtDecision != null)
+-                    m10rExposure1C.photographSubmitted(submitted.backgroundAtDecision);
++                if (submitted != null && submitted.ticket == shotTicket1G) {
++                    submitted.continuingPreview = submitted.settledAfMode != null;
++                    if (submitted.backgroundAtDecision != null) m10rExposure1C.photographSubmitted(submitted.backgroundAtDecision);
++                }
+             } else {
+                 mCaptureSession.stopRepeating();
+                 mCaptureSession.abortCaptures();
+@@ -6682,7 +6785,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     }
+
+     private boolean m10rMeasuredForegroundBusy3P() {
+-        return isProcessing || burst || mZslCapturing || m10rShot1G.busy() || m10rMeasuredRaw3N.busy()
++        return isProcessing || burst || mZslCapturing || m10rShot1G.cameraRequested() || m10rMeasuredRaw3N.busy()
+                 || m10rQueuedShutter1A || mPendingRawMeteringCallback != null
+                 || mImageReaderRaw == m10rRejectedRawReader1C;
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RCaptureLifecycle1G.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RCaptureLifecycle1G.java
+index 36543f327685833e943d0ae6f8a4b5585e737b3f..b4c917506d46cee95b74c5cb24f577652cc19cab 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RCaptureLifecycle1G.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RCaptureLifecycle1G.java
+@@ -1,23 +1,80 @@
+ package com.particlesdevs.photoncamera.m10r;
+
+-/** Owns one photographic RAW from shutter admission through saver cleanup.
+- * Preview metering is independent. Old session callbacks cannot finish a newer shot.
+- */
++import java.util.ArrayDeque;
++import java.util.HashSet;
++import java.util.function.LongConsumer;
++
++/** One camera acquisition at a time, with three slots shared by shutter presses,
++ * the active exposure and photographs already handed to the serial saver. */
+ public final class M10RCaptureLifecycle1G {
+     public static final String REVISION = "M10R_PREVIEW1G_CAPTURE_LIFECYCLE";
++    public static final int CAPACITY = 3;
++    private static final class Press {
++        final long ticket;
++        final Runnable start;
++        Press(long ticket, Runnable start) { this.ticket = ticket; this.start = start; }
++    }
++    private final ArrayDeque<Press> waiting = new ArrayDeque<>();
++    private final java.util.concurrent.Semaphore slots;
++    private final HashSet<Long> saves = new HashSet<>();
+     private long sequence;
+     private long active;
+     private String phase = "idle";
+
++    public M10RCaptureLifecycle1G() { this(new java.util.concurrent.Semaphore(CAPACITY)); }
++    public M10RCaptureLifecycle1G(java.util.concurrent.Semaphore slots) { this.slots = slots; }
++
+     public synchronized long begin() {
+-        if (active != 0) return 0;
++        if (active != 0 || !waiting.isEmpty() || !slots.tryAcquire()) return 0;
+         active = ++sequence;
+         phase = "preparing";
+         return active;
+     }
+
++    /** Reserve before copying a RAW or promising a capture to the UI. */
++    public synchronized long reserve(LongConsumer start) {
++        if (!slots.tryAcquire()) return 0;
++        long ticket = ++sequence;
++        waiting.addLast(new Press(ticket, () -> start.accept(ticket)));
++        return ticket;
++    }
++
++    /** Called on the camera handler. Run the returned action outside this monitor. */
++    public synchronized Runnable next() {
++        if (active != 0 || waiting.isEmpty()) return null;
++        Press press = waiting.removeFirst();
++        active = press.ticket;
++        phase = "preparing";
++        return press.start;
++    }
++
++    public synchronized int outstanding() {
++        return waiting.size() + saves.size() + (active == 0 ? 0 : 1);
++    }
++
++    public synchronized boolean detach(long ticket) {
++        if (!owns(ticket) || !"saving".equals(phase)) return false;
++        saves.add(ticket);
++        clearActive();
++        return true;
++    }
++
++    public synchronized boolean saved(long ticket) {
++        if (!saves.remove(ticket)) return false;
++        slots.release();
++        return true;
++    }
++
++    public synchronized int cancelWaiting() {
++        int cancelled = waiting.size();
++        waiting.clear();
++        slots.release(cancelled);
++        return cancelled;
++    }
++
+     public synchronized long active() { return active; }
+     public synchronized boolean busy() { return active != 0; }
++    public synchronized boolean cameraRequested() { return active != 0 || !waiting.isEmpty(); }
+     public synchronized boolean preparing() { return "preparing".equals(phase); }
+     public synchronized boolean owns(long ticket) { return ticket != 0 && active == ticket; }
+     public synchronized boolean acquiring(long ticket) {
+@@ -38,16 +95,23 @@ public final class M10RCaptureLifecycle1G {
+
+     public synchronized boolean finish(long ticket) {
+         if (!owns(ticket)) return false;
++        clearActive();
++        slots.release();
++        return true;
++    }
++
++    private void clearActive() {
+         active = 0;
+         phase = "idle";
+-        return true;
+     }
+
+     /** A camera restart may cancel acquisition, but must not admit another RAW
+-     * while an already dispatched worker still owns the shared saver buffer. */
++     * until a completed capture has transferred ownership to its saver. */
+     public synchronized void retireCamera() {
++        cancelWaiting();
+         if (!"saving".equals(phase)) finish(active);
+     }
+
+-    public synchronized String status() { return phase + " #" + active; }
++    public synchronized String status() { return phase + " #" + active + " | queued " + waiting.size()
++                + " | saving " + saves.size() + (slots.availablePermits() == 0 ? " | full" : ""); }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index aed5fe83ed2f48cd8db4930456ee9bb5a5da1630..654a54d95cc0e88f731e7b2f85a0a9a94a2367d9 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -139,6 +139,15 @@ public final class M10RNativeRenderer {
+
+     private M10RNativeRenderer() {}
+
++    /** Frozen before another photograph can replace the process-wide preview diagnostics. */
++    public static final class MeterSnapshots {
++        final M10RAe1BState.Snapshot exposure = M10RAe1BState.snapshot();
++        final M10RMfm1BState.Snapshot multifield = M10RMfm1BState.snapshot();
++        final M10RMfm1DSourceState.Snapshot source = M10RMfm1DSourceState.snapshot();
++        final M10RLiveMeterState.Snapshot preview = M10RLiveMeterState.frozenSnapshot();
++        final boolean tapMeter = com.particlesdevs.photoncamera.settings.PreferenceKeys.getAeMeteringStd() == 2;
++    }
++
+     public static final class Result {
+         public final Bitmap bitmap;
+         public final JSONObject diagnostics;
+@@ -1111,7 +1120,7 @@ public final class M10RNativeRenderer {
+             }
+             timing3E.next("exposureStateDiagnostic");
+             try {
+-                appendAe1BState(d, captureRequest);
++                appendAe1BState(d, captureRequest, frame.meterAtCapture);
+             } catch (Throwable ae1bError) {
+                 d.put("m10rAe1B", new JSONObject()
+                         .put("enabled", true).put("activeCapture", true)
+@@ -1119,7 +1128,7 @@ public final class M10RNativeRenderer {
+             }
+             timing3E.next("previewMeterDiagnostic");
+             try {
+-                appendMeter1A(d);
++                appendMeter1A(d, frame.meterAtCapture);
+             } catch (Throwable meter1aError) {
+                 d.put("m10rMeter1A", new JSONObject()
+                         .put("enabled", true).put("diagnosticOnly", true)
+@@ -1127,7 +1136,7 @@ public final class M10RNativeRenderer {
+             }
+             timing3E.next("firmwareMeterDiagnostic");
+             try {
+-                appendMfm1B(d);
++                appendMfm1B(d, frame.meterAtCapture);
+             } catch (Throwable mfm1bError) {
+                 d.put("m10rMfm1B", new JSONObject()
+                         .put("enabled", true).put("activeCapture", true)
+@@ -1478,9 +1487,9 @@ public final class M10RNativeRenderer {
+         return o;
+     }
+
+-    private static void appendMfm1B(JSONObject d) throws Exception {
+-        M10RMfm1BState.Snapshot s = M10RMfm1BState.snapshot();
+-        M10RMfm1DSourceState.Snapshot sourceProxy = M10RMfm1DSourceState.snapshot();
++    private static void appendMfm1B(JSONObject d, MeterSnapshots meters) throws Exception {
++        M10RMfm1BState.Snapshot s = meters == null ? M10RMfm1BState.snapshot() : meters.multifield;
++        M10RMfm1DSourceState.Snapshot sourceProxy = meters == null ? M10RMfm1DSourceState.snapshot() : meters.source;
+         M10RMfm1B.Decision raw = mfm1bRawCounterfactual(d);
+         JSONObject o = new JSONObject()
+                 .put("enabled", true)
+@@ -1554,8 +1563,8 @@ public final class M10RNativeRenderer {
+         d.put("m10rMfm1D", o);
+     }
+
+-    private static void appendMeter1A(JSONObject d) throws Exception {
+-        M10RLiveMeterState.Snapshot s = M10RLiveMeterState.frozenSnapshot();
++    private static void appendMeter1A(JSONObject d, MeterSnapshots meters) throws Exception {
++        M10RLiveMeterState.Snapshot s = meters == null ? M10RLiveMeterState.frozenSnapshot() : meters.preview;
+         JSONObject o = new JSONObject()
+                 .put("enabled", true)
+                 .put("diagnosticOnly", true)
+@@ -1611,14 +1620,14 @@ public final class M10RNativeRenderer {
+         d.put("m10rMeter1A", o);
+     }
+
+-    private static void appendAe1BState(JSONObject d, CaptureRequest captureRequest) throws Exception {
+-        M10RAe1BState.Snapshot s = M10RAe1BState.snapshot();
++    private static void appendAe1BState(JSONObject d, CaptureRequest captureRequest, MeterSnapshots meters) throws Exception {
++        M10RAe1BState.Snapshot s = meters == null ? M10RAe1BState.snapshot() : meters.exposure;
+         JSONObject o = new JSONObject()
+                 .put("enabled", true)
+                 .put("activeCapture", true)
+                 .put("rendererPixelsChanged", false)
+                 .put("centerWeightedPreviewMeterForced", true)
+-                .put("tapChangesAeMetering", com.particlesdevs.photoncamera.settings.PreferenceKeys.getAeMeteringStd()==2)
++                .put("tapChangesAeMetering", meters == null ? com.particlesdevs.photoncamera.settings.PreferenceKeys.getAeMeteringStd()==2 : meters.tapMeter)
+                 .put("meterSource", "Camera2_preview_AE_center_weighted_phone_proxy")
+                 .put("allocator", "recovered_M10R_production_A_mode_Q8_8")
+                 .put("autoIsoPolicy", "1_over_f_35mm_width_equivalent_half_stop")
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhotoRaw1H.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhotoRaw1H.java
+index 722470c2a2dffddeff72b1fea5aaea93e09a7b87..d4c45403ec5a87f994d579fb2e99af1c8a524aba 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhotoRaw1H.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhotoRaw1H.java
+@@ -17,6 +17,19 @@ public final class M10RPhotoRaw1H {
+     private long expectedTimestamp;
+     private boolean copied;
+     private boolean sealed;
++    private Runnable sequenceComplete;
++
++    /** Image and Camera2 sequence callbacks can arrive in either order. */
++    public synchronized void sequenceComplete(Runnable action) {
++        if (!sealed && sequenceComplete == null) sequenceComplete = action;
++    }
++
++    public synchronized Runnable takeReadySave() {
++        if (sealed || !copied || failure != null || sequenceComplete == null) return null;
++        Runnable action = sequenceComplete;
++        seal();
++        return action;
++    }
+     private String failure;
+
+     public M10RPhotoRaw1H(ImageReader reader, ImageSaver saver) {
+@@ -25,7 +38,12 @@ public final class M10RPhotoRaw1H {
+     }
+
+     public synchronized void started(long timestamp) {
+-        if (sealed || copied || timestamp <= 0 || expectedTimestamp != 0) return;
++        if (sealed || timestamp <= 0) return;
++        if (expectedTimestamp != 0 && expectedTimestamp != timestamp) {
++            fail("Photographic result and capture-start timestamps differ");
++            return;
++        }
++        if (copied || expectedTimestamp != 0) return;
+         expectedTimestamp = timestamp;
+         if (pending != null) {
+             Image image = pending; pending = null;
+@@ -67,6 +85,7 @@ public final class M10RPhotoRaw1H {
+
+     public synchronized void seal() {
+         sealed = true;
++        sequenceComplete = null;
+         if (pending != null) { pending.close(); pending = null; }
+     }
+
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RShutterTiming.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RShutterTiming.java
+index 3d0abf93b1d6ab9cf7ded5bb88f4438d1b9cf20d..044432ca633cbe1c478a5c4e017e27e1c4d35b14 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RShutterTiming.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RShutterTiming.java
+@@ -9,7 +9,15 @@ public final class M10RShutterTiming {
+     public final long actionNs;
+     private final long admittedNs;
+     private long focusReadyNs, foregroundMeterNs, submittedNs, callbackNs, exposureNs;
+-    private boolean realtimeSensor;
++    private boolean realtimeSensor, continuingPreview;
++    private long cameraAvailableNs, rawReadyNs, renderStartNs, ticket;
++
++    public synchronized void cameraAvailable(long id, long now) { ticket = id; cameraAvailableNs = now; }
++    public synchronized void rawReady(long now, boolean continuing) {
++        rawReadyNs = now;
++        continuingPreview = continuing;
++    }
++    public synchronized void renderStarted(long now) { renderStartNs = now; }
+     private String steadyDecision = "not_evaluated";
+
+     private String openingMeterStatus;
+@@ -52,6 +60,9 @@ public final class M10RShutterTiming {
+     public synchronized JSONObject json() throws JSONException {
+         JSONObject result = new JSONObject().put("origin", "capture_action_after_optional_countdown")
+                 .put("actionToAdmissionMs", milliseconds(admittedNs))
++                .put("continuedContinuousAfPreview", continuingPreview)
++                .put("captureTicket", ticket).put("actionToCameraAvailableMs", milliseconds(cameraAvailableNs))
++                .put("actionToRawReadyMs", milliseconds(rawReadyNs)).put("actionToRenderStartMs", milliseconds(renderStartNs))
+                 .put("actionToFocusReadyMs", milliseconds(focusReadyNs))
+                 .put("actionToForegroundMeterMs", milliseconds(foregroundMeterNs))
+                 .put("actionToRequestMs", milliseconds(submittedNs))
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
+index 632242b376b9673310d1ccf0399f1b0e68b1931f..25c116be83f575dc972ae5f6e3cabfd84353d982 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
+@@ -24,17 +24,60 @@ public class DefaultSaver extends SaverImplementation {
+     // Bind renderer choice to this saver, not a tab selected during its save.
+     private final com.particlesdevs.photoncamera.api.CameraMode captureMode;
+     private final boolean m10rStillCapture;
++    private final boolean singlePhotograph;
++    private long captureMillis;
++    private ImageFrame photograph;
++
++    void photographStarted(long millis) { captureMillis = millis; }
++
++    void copyPhotograph(android.media.Image image) {
++        if (photograph != null) throw new IllegalStateException("RAW already copied");
++        photograph = getFrame(image);
++        if (photograph == null) throw new IllegalStateException("Invalid photographic RAW");
++        if (captureMillis == 0) captureMillis = System.currentTimeMillis();
++        try { photograph.meterAtCapture = new M10RNativeRenderer.MeterSnapshots(); }
++        catch (RuntimeException | LinkageError e) { Log.w(TAG, "Meter diagnostics unavailable at capture", e); }
++    }
++
++    void freezeDngInputs(CameraCharacteristics characteristics, String physicalId) {
++        try {
++            photograph.dngInputs = new com.particlesdevs.photoncamera.processing.render.M10RQueuedDngInputs(
++                    characteristics, physicalId, captureMillis);
++        } catch (RuntimeException e) {
++            Log.e(TAG, "Could not freeze DNG calibration for the captured lens", e);
++        }
++    }
++
++    int photographCount() { return photograph == null ? 0 : 1; }
++
++    void releasePhotograph() {
++        ImageFrame frame = photograph;
++        photograph = null;
++        if (frame != null) frame.close();
++    }
++
++    private void notifyPhotographicFile(boolean saved, Path path) {
++        if (!singlePhotograph) { processingEventsListener.notifyImageSavedStatus(saved, path); return; }
++        try { processingEventsListener.notifyImageSavedStatus(saved, path); }
++        catch (RuntimeException e) { Log.w(TAG, "Gallery notification unavailable for " + path, e); }
++    }
++
+     final UnlimitedProcessor mUnlimitedProcessor;
+     final RawVideoProcessor mRawVideoProcessor;
+     final HdrxProcessor hdrxProcessor;
+
+     public DefaultSaver(ProcessingEventsListener processingEventsListener) {
++        this(processingEventsListener, false);
++    }
++
++    DefaultSaver(ProcessingEventsListener processingEventsListener, boolean singlePhotograph) {
+         super(processingEventsListener);
++        this.singlePhotograph = singlePhotograph;
+         captureMode = PhotonCamera.getSettings().selectedMode;
+-        m10rStillCapture = com.particlesdevs.photoncamera.api.CameraMode.usesM10RStillPipeline(captureMode);
+-        this.hdrxProcessor = new HdrxProcessor(processingEventsListener);
+-        this.mUnlimitedProcessor = new UnlimitedProcessor(processingEventsListener);
+-        this.mRawVideoProcessor = new RawVideoProcessor(processingEventsListener);
++        m10rStillCapture = singlePhotograph || com.particlesdevs.photoncamera.api.CameraMode.usesM10RStillPipeline(captureMode);
++        this.hdrxProcessor = singlePhotograph ? null : new HdrxProcessor(processingEventsListener);
++        this.mUnlimitedProcessor = singlePhotograph ? null : new UnlimitedProcessor(processingEventsListener);
++        this.mRawVideoProcessor = singlePhotograph ? null : new RawVideoProcessor(processingEventsListener);
+     }
+
+     public void runRaw(int imageFormat, CameraCharacteristics characteristics, CaptureResult captureResult, CaptureRequest captureRequest, ArrayList<GyroBurst> burstShakiness, int cameraRotation, HashMap<Long, Double> exposures) {
+@@ -42,28 +85,33 @@ public class DefaultSaver extends SaverImplementation {
+         //Wait for one frame at least. Park (not spin): the producers are
+         //camera threads that don't all notify, so wait/notify would risk a
+         //missed wakeup; parking yields the core with identical semantics.
+-        Log.d(TAG, "Acquiring:" + IMAGE_BUFFER.size());
+-        while (bufferLock || IMAGE_BUFFER.isEmpty()) {
+-            LockSupport.parkNanos(100_000);
++        if (!singlePhotograph) {
++            Log.d(TAG, "Acquiring:" + IMAGE_BUFFER.size());
++            while (bufferLock || IMAGE_BUFFER.isEmpty()) {
++                LockSupport.parkNanos(100_000);
++            }
++            Log.d(TAG, "Acquired:" + IMAGE_BUFFER.size());
++            bufferLock = true;
++            Log.d(TAG,"Size:"+IMAGE_BUFFER.size());
+         }
+-        Log.d(TAG, "Acquired:" + IMAGE_BUFFER.size());
+-        bufferLock = true;
+-        Log.d(TAG,"Size:"+IMAGE_BUFFER.size());
+         // M10R CAPTURE1B: one RAW frame -> untouched DNG + Cobalt-free native-source M10-R C JPEG.
+         if (m10rStillCapture) {
+             long saveStartNs3E = System.nanoTime();
+             M10RStageTiming3E saveTiming3E = new M10RStageTiming3E("savePathSetup", saveStartNs3E);
+-            Path capture1Dng = ImagePath.newDNGFilePath();
++            Path capture1Dng = singlePhotograph
++                    ? ImagePath.photographPath(com.particlesdevs.photoncamera.util.FileManager.sPHOTON_RAW_DIR.toPath(), captureMillis)
++                    : ImagePath.newDNGFilePath();
+             String capture1DngName = capture1Dng.getFileName().toString();
+             String capture1Stem = capture1DngName.toLowerCase(java.util.Locale.US).endsWith(".dng")
+                     ? capture1DngName.substring(0, capture1DngName.length() - 4)
+                     : capture1DngName;
+             // JPEGSAVE1: same proven-writable directory + same stem + explicit MIME suffix.
+             Path capture1Jpeg = capture1Dng.resolveSibling(capture1Stem + ".jpg");
+-            ImageFrame capture1Frame = IMAGE_BUFFER.get(0);
++            ImageFrame capture1Frame = singlePhotograph ? photograph : IMAGE_BUFFER.get(0);
+             boolean dngSaved = false;
+             boolean jpegSaved = false;
+-            M10RDngSave dng = new M10RDngSave(profile -> ImageSaver.Util.saveSingleRawM10RPhysicalCfa(
++            M10RDngSave dng = new M10RDngSave(profile -> (!singlePhotograph || capture1Frame.dngInputs != null)
++                    && ImageSaver.Util.saveSingleRawM10RPhysicalCfa(
+                     capture1Dng, capture1Frame, characteristics, captureResult, captureRequest, cameraRotation, profile),
+                     task -> new Thread(task, "M10R-DNG").start());
+             M10RNativeRenderer.Result capture1b = null;
+@@ -97,7 +145,9 @@ public class DefaultSaver extends SaverImplementation {
+                     capture1b.diagnostics.put("jpegParent", String.valueOf(capture1Jpeg.getParent()));
+                     Log.d(TAG, "M10-R CAPTURE1B JPEGSAVE1 publishing JPEG: " + capture1Jpeg);
+                     saveTiming3E.next("jpegEncodeWriteAndExif");
+-                    ParseExif.ExifData jpegExif = ParseExif.parseM10rStill(captureResult);
++                    ParseExif.ExifData jpegExif = singlePhotograph
++                            ? ParseExif.parseM10rStill(captureResult, cameraRotation, captureMillis)
++                            : ParseExif.parseM10rStill(captureResult);
+                     jpegExif.SATURATION = Integer.toString(M10RSaturation.fromRequest(captureRequest).exifValue);
+                     jpegSaved = ImageSaver.Util.saveBitmapAsJPGM10R(
+                             capture1Jpeg, capture1b.bitmap, 95,
+@@ -105,7 +155,7 @@ public class DefaultSaver extends SaverImplementation {
+                     saveTiming3E.next("postJpegBookkeeping");
+                     capture1b.diagnostics.put("jpegSaved", jpegSaved);
+                     M10RNativeRenderer.persistBreadcrumb(capture1Dng, jpegSaved ? "after_jpeg_saved" : "after_jpeg_failed");
+-                    processingEventsListener.notifyImageSavedStatus(jpegSaved, capture1Jpeg);
++                    notifyPhotographicFile(jpegSaved, capture1Jpeg);
+                 } catch (Throwable renderError) {
+                     saveTiming3E.next("renderOrJpegFailureHandling");
+                     Log.e(TAG, "M10-R CAPTURE1B DEVICE1 renderer failed; DNG will still be saved", renderError);
+@@ -123,7 +173,7 @@ public class DefaultSaver extends SaverImplementation {
+                 dngSaved = dng.finish(capture1b == null ? null : capture1b.dngProfile);
+                 saveTiming3E.next("postDngBookkeeping");
+                 M10RNativeRenderer.persistBreadcrumb(capture1Dng, dngSaved ? "after_dng_saved" : "after_dng_failed");
+-                processingEventsListener.notifyImageSavedStatus(dngSaved, capture1Dng);
++                notifyPhotographicFile(dngSaved, capture1Dng);
+                 if (capture1b != null) {
+                     try {
+                         capture1b.diagnostics.put("dngSaved", dngSaved);
+@@ -164,14 +214,21 @@ public class DefaultSaver extends SaverImplementation {
+             } finally {
+                 try {
+                     M10RNativeRenderer.persistBreadcrumb(capture1Dng, "capture_finally_release");
+-                    dng.awaitBeforeRawRelease();
+-                    capture1Frame.close();
+                 } finally {
+-                    IMAGE_BUFFER.clear();
+-                    bufferLock = false;
++                    dng.awaitBeforeRawRelease();
++                    if (!singlePhotograph) {
++                        try { capture1Frame.close(); }
++                        finally { IMAGE_BUFFER.clear(); bufferLock = false; }
++                    }
+                 }
+             }
+             Log.d(TAG, "M10R_SAVE_TIMING3E saveBranchThroughReleaseMs=" + (System.nanoTime() - saveStartNs3E) / 1_000_000.0);
++            if (singlePhotograph) {
++                if (!jpegSaved || !dngSaved)
++                    throw new IllegalStateException(!jpegSaved && !dngSaved ? "JPEG and DNG save failed"
++                            : jpegSaved ? "DNG save failed" : "JPEG save failed");
++                return;
++            }
+             // Completion is observable only after the RAW owner has been released.
+             processingEventsListener.onProcessingFinished(
+                     jpegSaved ? "M10-R JPEG saved" : (dngSaved ? "M10-R DNG saved; JPEG failed" : "M10-R save failed"));
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/DngCreator.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/DngCreator.java
+index 03bbdeac3ef495242fb41f00c9ed62557cd93314..ca8aa21b0ed69e224ddec05c2bd05fb7185cc6fe 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/DngCreator.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/DngCreator.java
+@@ -470,7 +470,7 @@ public class DngCreator {
+         setSoftware("PhotonCamera v" + BuildConfig.VERSION_NAME+BuildConfig.VERSION_CODE);
+         
+         // Set current date and time
+-        setDateTime(DATE_FORMAT.get().format(new Date()));
++        setDateTime(DATE_FORMAT.get().format(new Date(parameters.dngCaptureMillis())));
+         
+         // Set noise profile from noise modeler
+         if (parameters.noiseModeler != null && parameters.noiseModeler.baseModel != null) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageFrame.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageFrame.java
+index 9a9abee9e52072ec78a8cd3c625103a1cee243e6..645b7de5132095e22e686bf11975cfa36ec9766a 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageFrame.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageFrame.java
+@@ -16,6 +16,8 @@ public class ImageFrame {
+     public ByteBuffer buffer;
+     /** Immutable delivery/copy evidence; never used to choose or modify photographic pixels. */
+     public com.particlesdevs.photoncamera.m10r.M10RRawBinding4A.ImageEvidence rawBinding4A;
++    public com.particlesdevs.photoncamera.m10r.M10RNativeRenderer.MeterSnapshots meterAtCapture;
++    public com.particlesdevs.photoncamera.processing.render.M10RQueuedDngInputs dngInputs;
+     /** True once {@code buffer} was swapped for the white/black-level
+      * normalized fp16 copy created by Allocator.createF16 (ESD4D does this
+      * on demand); the buffer is same-size half floats either way. */
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImagePath.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImagePath.java
+index 4992966256af33e0142e28e4ef34a13290ad76b4..7524fd0452ec2349c64014db32827c8b7a7af303 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImagePath.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImagePath.java
+@@ -16,6 +16,20 @@ public class ImagePath {
+
+
+
++    /** The single photographic writer selects a free stem for the whole output family. */
++    static Path photographPath(Path directory, long captureMillis) {
++        String stamp = "IMG_" + new SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(new Date(captureMillis));
++        String stem = stamp;
++        int suffix = 0;
++        while (java.nio.file.Files.exists(directory.resolve(stem + ".dng"))
++                || java.nio.file.Files.exists(directory.resolve(stem + ".jpg"))
++                || java.nio.file.Files.exists(directory.resolve(stem + "_M10R_CAPTURE1B.json"))
++                || java.nio.file.Files.exists(directory.resolve(stem + "_M10R_STABILITY1.txt"))) {
++            stem = stamp + "_" + ++suffix;
++        }
++        return directory.resolve(stem + ".dng");
++    }
++
+     public static Path newDNGFilePath() {
+         return getNewImageFilePath("dng");
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java
+index 127d85da9ccfc299487da7af5cf7fe75280bd6ab..087d52a60b53f78bb3cb203e47ad209b39a78b43 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java
+@@ -41,11 +41,20 @@ public class ImageSaver {
+     public static final ImageSaverSettings SETTINGS = new ImageSaverSettings();
+
+     public SaverImplementation implementation;
++    private final DefaultSaver photographicSaver;
+     private int imageFormat;
+     private int frameCounter = 0;
+     private int desiredFrameCount = 0;
+     public boolean newBurst = false;
+
++    public synchronized void freezeDngInputs(CameraCharacteristics characteristics, String physicalId) {
++        if (photographicSaver != null) photographicSaver.freezeDngInputs(characteristics, physicalId);
++    }
++
++    public synchronized void photographStarted(long millis) {
++        if (photographicSaver != null) photographicSaver.photographStarted(millis);
++    }
++
+     public void setFrameCount(int desiredFrameCount){
+         this.desiredFrameCount = desiredFrameCount;
+     }
+@@ -60,12 +69,17 @@ public class ImageSaver {
+     }
+
+     public synchronized int bufferSize(){
+-        return SaverImplementation.IMAGE_BUFFER.size();
++        return photographicSaver == null ? SaverImplementation.IMAGE_BUFFER.size() : photographicSaver.photographCount();
+     }
+
+     public ImageSaver(ProcessingEventsListener processingEventsListener) {
+-        implementation = new DefaultSaver(processingEventsListener);
+-        init(implementation);
++        this(processingEventsListener, false);
++    }
++
++    public ImageSaver(ProcessingEventsListener processingEventsListener, boolean singlePhotograph) {
++        photographicSaver = singlePhotograph ? new DefaultSaver(processingEventsListener, true) : null;
++        implementation = singlePhotograph ? photographicSaver : new DefaultSaver(processingEventsListener);
++        if (!singlePhotograph) init(implementation);
+         TunableInjector.inject(SETTINGS);
+     }
+
+@@ -105,6 +119,18 @@ public class ImageSaver {
+     /** The E1C router has already acquired this frame; ownership transfers to the original saver. */
+     public synchronized void initOwnedRaw1C(ImageReader reader,Image image) {
+         if(image==null)return;
++        if (photographicSaver != null) {
++            try {
++                if (frameCounter == 0 && desiredFrameCount == 1) {
++                    imageFormat = reader.getImageFormat();
++                    photographicSaver.copyPhotograph(image);
++                    frameCounter++;
++                }
++            } finally {
++                image.close();
++            }
++            return;
++        }
+         try {
+             if((frameCounter<desiredFrameCount)||desiredFrameCount==-1){
+                 int format=image.getFormat();imageFormat=reader.getImageFormat();
+@@ -121,6 +147,10 @@ public class ImageSaver {
+
+     /** PHOTO owns the shared buffer until this cleanup completes. */
+     public synchronized void discardRaw1H() {
++        if (photographicSaver != null) {
++            photographicSaver.releasePhotograph();
++            return;
++        }
+         try {
+             for (ImageFrame frame : SaverImplementation.IMAGE_BUFFER) {
+                 if (frame != null) {
+@@ -320,7 +350,7 @@ public class ImageSaver {
+                     return false;
+                 }
+             }
+-            Parameters parameters = new Parameters();
++            Parameters parameters = new Parameters(physicalCfaAuthority ? image.dngInputs : null);
+
+             parameters.FillConstParameters(characteristics, new Point(image.width, image.height));
+             if (physicalCfaAuthority && characteristics != null) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/render/M10RQueuedDngInputs.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/render/M10RQueuedDngInputs.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c8bff15bc101ddbfeb36178221fabf895ebbbdd
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/render/M10RQueuedDngInputs.java
+@@ -0,0 +1,89 @@
++package com.particlesdevs.photoncamera.processing.render;
++
++import android.hardware.camera2.CameraCharacteristics;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.settings.SensorConfigInjector;
++import com.particlesdevs.photoncamera.settings.TunableInjector;
++
++/** Capture-owned DNG calibration and overrides, following the M9 deferred parameter path. */
++public final class M10RQueuedDngInputs {
++    final CameraCharacteristics characteristics;
++    final String cameraId, settingsDescription;
++    final float compressor;
++    final int cfaPattern, colorMethod;
++    final boolean rawColorCorrection, binning;
++    final long captureMillis;
++    private final boolean dynamicBlack, dynamicWhite, disableMirror;
++    private final int whiteOverride;
++    private final float blackOverride;
++    private final SpecificSettingSensor sensor;
++
++    public M10RQueuedDngInputs(CameraCharacteristics characteristics, String physicalId, long captureMillis) {
++        this.characteristics = java.util.Objects.requireNonNull(characteristics);
++        this.captureMillis = captureMillis;
++        var settings = PhotonCamera.getSettings();
++        cameraId = settings.mCameraID;
++        compressor = (float) settings.compressor;
++        cfaPattern = settings.cfaPattern;
++        colorMethod = settings.colorMethod;
++        binning = settings.binning;
++        var specific = PhotonCamera.getSpecific();
++        rawColorCorrection = specific != null && specific.specificSetting != null && specific.specificSetting.isRawColorCorrection;
++        var sensors = PhotonCamera.getSpecificSensor();
++        sensor = copySensor(sensors == null ? null : sensors.selectedSensorSpecifics);
++        Parameters overrides = new Parameters();
++        TunableInjector.inject(overrides);
++        SensorConfigInjector.applyToSensor(physicalId, overrides);
++        dynamicBlack = overrides.useDynamicBlackLevel;
++        dynamicWhite = overrides.useDynamicWhiteLevel;
++        disableMirror = overrides.disableMirror;
++        whiteOverride = overrides.whiteLevelOverride;
++        blackOverride = overrides.blackLevelOverride;
++        settingsDescription = overrides.settingsDescription();
++    }
++
++    void applyOverrides(Parameters p) {
++        p.useDynamicBlackLevel = dynamicBlack;
++        p.useDynamicWhiteLevel = dynamicWhite;
++        p.disableMirror = disableMirror;
++        p.whiteLevelOverride = whiteOverride;
++        p.blackLevelOverride = blackOverride;
++    }
++
++    SpecificSettingSensor sensorCopy() { return copySensor(sensor); }
++
++    // Android ColorSpaceTransform is immutable. Every mutable array is copied,
++    // including nested noise and matrix arrays, before another lens can replace them.
++    private static SpecificSettingSensor copySensor(SpecificSettingSensor s) {
++        if (s == null) return new SpecificSettingSensor();
++        SpecificSettingSensor d = new SpecificSettingSensor();
++        d.id=s.id; d.isRawColorCorrection=s.isRawColorCorrection;
++        d.blackLevel=copy(s.blackLevel); d.captureSharpeningS=s.captureSharpeningS;
++        d.captureSharpeningIntense=s.captureSharpeningIntense; d.aberrationCorrection=copy(s.aberrationCorrection);
++        d.CalibrationTransform1=copy(s.CalibrationTransform1); d.CalibrationTransform2=copy(s.CalibrationTransform2);
++        d.ColorTransform1=copy(s.ColorTransform1); d.ColorTransform2=copy(s.ColorTransform2);
++        d.ForwardMatrix1=copy(s.ForwardMatrix1); d.ForwardMatrix2=copy(s.ForwardMatrix2);
++        d.calibrationTransform1=s.calibrationTransform1; d.calibrationTransform2=s.calibrationTransform2;
++        d.colorTransform1=s.colorTransform1; d.colorTransform2=s.colorTransform2;
++        d.forwardMatrix1=s.forwardMatrix1; d.forwardMatrix2=s.forwardMatrix2;
++        d.CCTExists=s.CCTExists; d.referenceIlluminant1=s.referenceIlluminant1; d.referenceIlluminant2=s.referenceIlluminant2;
++        d.profileHueSatMapDims=copy(s.profileHueSatMapDims); d.profileLookTableDims=copy(s.profileLookTableDims);
++        d.profileHueSatMapData1=copy(s.profileHueSatMapData1); d.profileHueSatMapData2=copy(s.profileHueSatMapData2);
++        d.profileLookTableData=copy(s.profileLookTableData); d.overrideRawColors=s.overrideRawColors;
++        d.NoiseModelerArr=s.NoiseModelerArr == null ? null : new double[s.NoiseModelerArr.length][];
++        if (d.NoiseModelerArr != null) for (int i=0;i<d.NoiseModelerArr.length;i++)
++            d.NoiseModelerArr[i]=s.NoiseModelerArr[i] == null ? null : s.NoiseModelerArr[i].clone();
++        d.ModelerExists=s.ModelerExists; d.preferredResolution=copy(s.preferredResolution);
++        // ISZ is a capture-session configuration and is never read by Parameters.
++        d.iszKey=s.iszKey; d.iszZoomRatio=s.iszZoomRatio; d.hasIsz=s.hasIsz;
++        return d;
++    }
++    private static float[] copy(float[] a) { return a == null ? null : a.clone(); }
++    private static int[] copy(int[] a) { return a == null ? null : a.clone(); }
++    private static float[][] copy(float[][] a) {
++        if (a == null) return null;
++        float[][] b=new float[a.length][];
++        for (int i=0;i<a.length;i++) b[i]=copy(a[i]);
++        return b;
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/render/Parameters.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/render/Parameters.java
+index 6c6420eec92933729b679c594aa972a9118ef6f5..c1e68d68ea24f1721cc33a8b2765e62297714aa6 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/render/Parameters.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/render/Parameters.java
+@@ -99,7 +99,17 @@ public class Parameters {
+     public float[] ForwardTransform2 = new float[9];
+
+     public boolean mirror = false;
+-    public String cameraID = PhotonCamera.getSettings().mCameraID;
++    private final M10RQueuedDngInputs dngInputs;
++    public String cameraID;
++
++    public Parameters() { this(null); }
++
++    public Parameters(M10RQueuedDngInputs inputs) {
++        dngInputs = inputs;
++        cameraID = inputs == null ? PhotonCamera.getSettings().mCameraID : inputs.cameraId;
++    }
++
++    public long dngCaptureMillis() { return dngInputs == null ? System.currentTimeMillis() : dngInputs.captureMillis; }
+     public int physicalID = 0;
+     public int logicalID = 0;
+     /** Wall time from onProcessing start to onProcessing finished (stop before encode), ms. 0 = not measured. */
+@@ -135,8 +145,13 @@ public class Parameters {
+     float blackLevelOverride;
+
+     public void FillConstParameters(CameraCharacteristics characteristics, Point size) {
+-        com.particlesdevs.photoncamera.settings.TunableInjector.inject(this);
+-        cameraID = PhotonCamera.getSettings().mCameraID;
++        if (dngInputs == null) {
++            com.particlesdevs.photoncamera.settings.TunableInjector.inject(this);
++            cameraID = PhotonCamera.getSettings().mCameraID;
++        } else {
++            characteristics = dngInputs.characteristics;
++            dngInputs.applyOverrides(this);
++        }
+         // Split x-y, x - logical, y - physical
+         if(cameraID.contains("-")){
+             String[] ids = cameraID.split("-");
+@@ -147,7 +162,8 @@ public class Parameters {
+             physicalID = Integer.parseInt(cameraID);
+             logicalID = Integer.parseInt(cameraID);
+         }
+-        com.particlesdevs.photoncamera.settings.SensorConfigInjector.applyToSensor(String.valueOf(physicalID), this);
++        if (dngInputs == null)
++            com.particlesdevs.photoncamera.settings.SensorConfigInjector.applyToSensor(String.valueOf(physicalID), this);
+
+         rawSize = size;
+         alignmentSize = new Point((size.x / (tile)) + 1, (size.y / (tile)) + 1);
+@@ -157,11 +173,12 @@ public class Parameters {
+             analogIso = analogue;
+         } else analogIso = 100;
+         for (int i = 0; i < 4; i++) blackLevel[i] = 64;
+-        tonemapStrength = (float) PhotonCamera.getSettings().compressor;
++        tonemapStrength = dngInputs == null ? (float) PhotonCamera.getSettings().compressor : dngInputs.compressor;
+         Object ptr = characteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT);
+         if (ptr != null) cfaPattern = (byte) (int) ptr;
+-        if (PhotonCamera.getSettings().cfaPattern >= 0) {
+-            cfaPattern = (byte) PhotonCamera.getSettings().cfaPattern;
++        int selectedCfa = dngInputs == null ? PhotonCamera.getSettings().cfaPattern : dngInputs.cfaPattern;
++        if (selectedCfa >= 0) {
++            cfaPattern = (byte) selectedCfa;
+         }
+         float[] flen = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+         if (flen == null || flen.length <= 0) {
+@@ -271,7 +288,7 @@ public class Parameters {
+     }
+
+     public void FillDynamicParameters(CaptureResult result, CaptureRequest request, int ISO) {
+-        sensorSpecifics = PhotonCamera.getSpecificSensor().selectedSensorSpecifics;
++        sensorSpecifics = dngInputs == null ? PhotonCamera.getSpecificSensor().selectedSensorSpecifics : dngInputs.sensorCopy();
+         Integer sensivity = result.get(CaptureResult.SENSOR_SENSITIVITY);
+         if (sensivity == null) {
+             sensivity = request.get(CaptureRequest.SENSOR_SENSITIVITY);
+@@ -291,7 +308,8 @@ public class Parameters {
+         exposureTime = ExposureIndex.time2sec(exposure);
+
+         int[] blarr = new int[4];
+-        BlackLevelPattern level = CaptureController.mCameraCharacteristics.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN);
++        CameraCharacteristics captureCamera = dngInputs == null ? CaptureController.mCameraCharacteristics : dngInputs.characteristics;
++        BlackLevelPattern level = captureCamera.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN);
+         if (result != null) {
+             boolean isHuawei = Build.BRAND.equals("Huawei");
+
+@@ -392,7 +410,7 @@ public class Parameters {
+         }
+         this.focalLength = focalLength;
+
+-        if (Allocator.binning) {
++        if (dngInputs == null ? Allocator.binning : dngInputs.binning) {
+             for (int i = 0; i < blackLevel.length; i++) {
+                 blackLevel[i] = Math.min(blackLevel[i] * 4f, 65535f);
+             }
+@@ -404,7 +422,7 @@ public class Parameters {
+     public float[] customNeutral;
+
+     public void ReCalcColor(boolean customNeutr, CaptureResult result) {
+-        CameraCharacteristics characteristics = CaptureController.mCameraCharacteristics;
++        CameraCharacteristics characteristics = dngInputs == null ? CaptureController.mCameraCharacteristics : dngInputs.characteristics;
+         Rational[] neutralR = result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
+         if (!customNeutr) {
+             for (int i = 0; i < neutralR.length; i++) {
+@@ -566,10 +584,11 @@ public class Parameters {
+                         forwardt1.getElement(2, 2).floatValue() == forwardt2.getElement(2, 2).floatValue() &&
+                         forwardt1.getElement(1, 2).floatValue() == forwardt2.getElement(1, 2).floatValue();
+         Rational[] rat = new Rational[9];
+-        if (PhotonCamera.getSettings().colorMethod == 1){
++        int colorMethod = dngInputs == null ? PhotonCamera.getSettings().colorMethod : dngInputs.colorMethod;
++        if (colorMethod == 1){
+             wrongCalibration = false;
+         }
+-        if (PhotonCamera.getSettings().colorMethod == 2){
++        if (colorMethod == 2){
+             wrongCalibration = true;
+         }
+         if (CST != null) {
+@@ -581,7 +600,7 @@ public class Parameters {
+             if (cnt <= 4) wrongCalibration = false;
+         } else wrongCalibration = false;
+         if (sensorSpecifics.CCTExists) wrongCalibration = false;
+-        if (PhotonCamera.getSpecific().specificSetting.isRawColorCorrection)
++        if (dngInputs == null ? PhotonCamera.getSpecific().specificSetting.isRawColorCorrection : dngInputs.rawColorCorrection)
+             wrongCalibration = false;
+         if (wrongCalibration && !customCCT.exists()) {
+             sensorToProPhoto[0] = 1.0f / whitePoint[0];
+@@ -599,7 +618,7 @@ public class Parameters {
+         } else {
+             Log.d(TAG, "Using calculated color correction transform");
+         }
+-        Log.d(TAG, Arrays.toString(sensorToProPhoto) + PhotonCamera.getSettings().colorMethod);
++        Log.d(TAG, Arrays.toString(sensorToProPhoto) + colorMethod);
+         Converter.multiply(Converter.sXYZtoSRGB, Converter.sProPhotoToXYZ, /*out*/proPhotoToSRGB);
+         if (CST != null && wrongCalibration && !customCCT.exists()) {
+             Rational[] temp = new Rational[9];
+@@ -689,9 +708,20 @@ public class Parameters {
+     public String toString() {
+         return "parameters:\n" +
+                 "\n hasGainMap=" + hasGainMap +
+-                "\n FrameCount=" + FrameNumberSelector.frameCount +
++                "\n FrameCount=" + (dngInputs == null ? FrameNumberSelector.frameCount : 1) +
+                 "\n CameraID=" + cameraID +
+-                "\n DenoiseOn=" + PhotonCamera.getSettings().hdrxNR +
++                (dngInputs == null ? settingsDescription() : dngInputs.settingsDescription) +
++                "\n FocalL=" + FltFormat(focalLength) +
++                "\n TotalProcessingTime=" + totalProcessingTimeMs + "ms" +
++                (PhotonCamera.DEBUG
++                        ? "\n PeakVram=" + peakVramMB + "MB"
++                        + "\n PeakMemory=" + peakMemoryMB + "MB"
++                        : "") +
++                "\n Version=" + PhotonCamera.getVersion();
++    }
++
++    String settingsDescription() {
++        return "\n DenoiseOn=" + PhotonCamera.getSettings().hdrxNR +
+                 "\n Sharp=" + FltFormat(PreferenceKeys.getSharpnessValue()) +
+                 "\n Sat=" + FltFormat(PreferenceKeys.getSaturationValue()) +
+                 "\n Contrast=" + FltFormat(PreferenceKeys.getContrastValue()) +
+@@ -702,14 +732,7 @@ public class Parameters {
+                 "\n Compressor=" + FltFormat(PhotonCamera.getSettings().compressor) +
+                 "\n Align=" + PhotonCamera.getSettings().alignAlgorithm +
+                 "\n Color=" + PhotonCamera.getSettings().colorMethod +
+-                "\n PreviewFormat=" + PhotonCamera.getSettings().previewFormat +
+-                "\n FocalL=" + FltFormat(focalLength) +
+-                "\n TotalProcessingTime=" + totalProcessingTimeMs + "ms" +
+-                (PhotonCamera.DEBUG
+-                        ? "\n PeakVram=" + peakVramMB + "MB"
+-                        + "\n PeakMemory=" + peakMemoryMB + "MB"
+-                        : "") +
+-                "\n Version=" + PhotonCamera.getVersion();
++                "\n PreviewFormat=" + PhotonCamera.getSettings().previewFormat;
+     }
+
+     @SuppressLint("DefaultLocale")
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+index dae605d833aaf3560f7ef6af79aa8ee788653a69..f5aa3c66563887552c561e2e7177aa84fbc81276 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+@@ -1846,6 +1846,7 @@ public class CameraFragment extends Fragment {
+         @Override
+         public void onProcessingFinished(Object obj) {
+             logD("onProcessingFinished: " + obj);
++            if (captureController != null && captureController.m10rCaptureBusy1G()) return;
+             mCameraUIView.setProcessingProgressBarIndeterminate(false);
+             mCameraUIView.activateShutterButton(true);
+             mCameraUIView.lockUIForBurst(false);
+@@ -1873,7 +1874,6 @@ public class CameraFragment extends Fragment {
+         public void onProcessingError(Object obj) {
+             if (obj instanceof String)
+                 showToast((String) obj);
+-            mCameraUIView.lockUIForBurst(false);
+             onProcessingFinished("Processing Finished Unexpectedly!!");
+         }
+
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RConsecutiveCaptureTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RConsecutiveCaptureTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..acecb3de2f42e99de53281e6ea7140062b663b9e
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RConsecutiveCaptureTest.java
+@@ -0,0 +1,174 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.hardware.camera2.CameraCaptureSession;
++import android.media.Image;
++import android.media.ImageReader;
++import com.particlesdevs.photoncamera.api.CameraEventsListener;
++import com.particlesdevs.photoncamera.capture.CaptureController;
++import com.particlesdevs.photoncamera.processing.ImageSaver;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.List;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.Semaphore;
++import java.util.concurrent.TimeUnit;
++import org.junit.Test;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++public class M10RConsecutiveCaptureTest {
++    @org.junit.BeforeClass public static void cameraKeys() throws Exception {
++        M10RContrastLifecycle4BTest.initializePreferenceResources();
++        M10RCaptureMeterReference1ITest.keys();
++    }
++
++    @org.junit.AfterClass public static void restoreKeys() throws Exception {
++        M10RCaptureMeterReference1ITest.restoreKeys();
++    }
++
++    @Test public void eightPressesWhilePreparingReserveTwoFollowupsInOrder() throws Exception {
++        try (var f = new M10RCaptureMeterReference1ITest.Fixture(0)) {
++            f.set("mBackgroundHandler", null);
++            long first = f.gate.active();
++            for (int i = 0; i < 8; i++) f.controller.takePicture();
++            assertEquals(3, f.gate.outstanding());
++            assertNull(f.gate.next());
++            assertTrue(f.gate.submitted(first));
++            assertTrue(f.gate.processing(first));
++            assertTrue(f.gate.detach(first));
++            assertFalse(f.gate.busy());
++            assertTrue(f.gate.cameraRequested());
++            assertNotNull(f.gate.next());
++            assertEquals(first + 1, f.gate.active());
++            assertTrue(f.gate.saved(first));
++            assertTrue(f.gate.owns(first + 1));
++            assertTrue(f.gate.finish(first + 1));
++            assertNotNull(f.gate.next());
++            assertEquals(first + 2, f.gate.active());
++            assertTrue(f.gate.finish(first + 2));
++            assertEquals(0, f.gate.outstanding());
++        }
++    }
++
++    @Test public void cameraRestartCancelsPressesAndPreservesTheOldSaversCapacity() {
++        var pool = new Semaphore(3);
++        var old = new M10RCaptureLifecycle1G(pool);
++        long writer = old.begin();
++        old.submitted(writer); old.processing(writer); old.detach(writer);
++        long acquiring = old.begin();
++        old.reserve(id -> fail("retired camera dispatched a press"));
++        assertEquals(0, pool.availablePermits());
++        old.retireCamera();
++        assertEquals(1, old.outstanding());
++        assertEquals(2, pool.availablePermits());
++        var reopened = new M10RCaptureLifecycle1G(pool);
++        long next = reopened.begin();
++        reopened.reserve(id -> {});
++        assertEquals(0, reopened.reserve(id -> {}));
++        assertFalse(old.finish(acquiring));
++        assertTrue(old.saved(writer));
++        assertFalse(old.saved(writer));
++        assertTrue(reopened.owns(next));
++        assertTrue(reopened.reserve(id -> {}) > 0);
++        reopened.retireCamera();
++        assertEquals(3, pool.availablePermits());
++    }
++
++    @Test public void rawAndSequenceCanArriveInEitherOrderAndDispatchExactlyOnce() {
++        for (boolean rawFirst : new boolean[]{true, false}) {
++            ImageReader reader = mock(ImageReader.class);
++            ImageSaver saver = mock(ImageSaver.class);
++            when(saver.bufferSize()).thenReturn(1);
++            var raw = new M10RPhotoRaw1H(reader, saver);
++            Image image = mock(Image.class);
++            when(image.getTimestamp()).thenReturn(42L);
++            raw.started(42);
++            Runnable render = mock(Runnable.class);
++            if (rawFirst) raw.image(reader, image); else raw.sequenceComplete(render);
++            assertNull(raw.takeReadySave());
++            if (rawFirst) raw.sequenceComplete(render); else raw.image(reader, image);
++            assertSame(render, raw.takeReadySave());
++            raw.sequenceComplete(render);
++            assertNull(raw.takeReadySave());
++        }
++    }
++
++    @Test public void mismatchedResultOrClosedCameraCannotDispatchCopiedPixels() {
++        var reader = mock(ImageReader.class);
++        var saver = mock(ImageSaver.class);
++        when(saver.bufferSize()).thenReturn(1);
++        for (boolean mismatched : new boolean[]{false, true}) {
++            var raw = new M10RPhotoRaw1H(reader, saver);
++            var image = mock(Image.class);
++            when(image.getTimestamp()).thenReturn(10L);
++            raw.started(10);
++            raw.image(reader, image);
++            if (mismatched) raw.started(11); else raw.retireCamera();
++            raw.sequenceComplete(() -> fail("invalid job"));
++            assertNull(raw.takeReadySave());
++            if (mismatched) assertNotNull(raw.failure());
++        }
++    }
++
++    @Test public void continuingPreviewKeepsContinuousFocusAndExplicitLockStillRestores() throws Exception {
++        try (var f = new M10RCaptureMeterReference1ITest.Fixture(0)) {
++            Class<?>[] params = {CameraCaptureSession.class, boolean.class};
++            f.call("m10rResumeAfterPhoto", params, f.session, true);
++            verify(f.controller, never()).unlockFocus();
++            f.call("m10rResumeAfterPhoto", params, mock(CameraCaptureSession.class), false);
++            verify(f.controller, never()).unlockFocus();
++            f.call("m10rResumeAfterPhoto", params, f.session, false);
++            verify(f.controller).unlockFocus();
++        }
++    }
++
++    @Test public void anotherExposureCanCompleteWhileFirstSaveIsBlockedAndAFailedSaveDoesNotStallThird() throws Exception {
++        CaptureController controller = mock(CaptureController.class, CALLS_REAL_METHODS);
++        var gate = new M10RCaptureLifecycle1G();
++        var events = mock(CameraEventsListener.class);
++        M10RCaptureAdmission1GTest.field(controller, "m10rShot1G", gate);
++        M10RCaptureAdmission1GTest.field(controller, "cameraEventsListener", events);
++        var handoff = CaptureController.class.getDeclaredMethod("m10rQueuePhotograph", long.class,
++                M10RPhotoRaw1H.class, CameraCaptureSession.class, M10RShutterTiming.class, Runnable.class);
++        handoff.setAccessible(true);
++        List<Long> started = Collections.synchronizedList(new ArrayList<>());
++        var firstStarted = new CountDownLatch(1);
++        var permitWrite = new CountDownLatch(1);
++        var finished = new CountDownLatch(1);
++        doAnswer(invocation -> { finished.countDown(); return null; }).when(events).onProcessingFinished(any());
++        List<M10RPhotoRaw1H> owners = new ArrayList<>();
++        try {
++            for (int i = 1; i <= 3; i++) {
++                long ticket = gate.begin();
++                assertEquals(i, ticket);
++                assertTrue(gate.submitted(ticket));
++                var raw = mock(M10RPhotoRaw1H.class);
++                owners.add(raw);
++                M10RCaptureAdmission1GTest.field(controller, "m10rPhotoRaw1H", raw);
++                Runnable render = () -> {
++                    started.add(ticket);
++                    if (ticket == 1) {
++                        firstStarted.countDown();
++                        try { assertTrue(permitWrite.await(10, TimeUnit.SECONDS)); }
++                        catch (InterruptedException e) { throw new AssertionError(e); }
++                    }
++                    if (ticket == 2) throw new IllegalStateException("injected JPEG failure");
++                };
++                handoff.invoke(controller, ticket, raw, null, new M10RShutterTiming(1, 2), render);
++                if (i == 1) assertTrue(firstStarted.await(5, TimeUnit.SECONDS));
++            }
++            assertEquals(List.of(1L), started);
++            assertEquals(0, gate.begin());
++            assertEquals(3, gate.outstanding());
++            assertFalse(gate.busy());
++            assertFalse(gate.cameraRequested());
++        } finally { permitWrite.countDown(); }
++        assertTrue(finished.await(5, TimeUnit.SECONDS));
++        assertEquals(List.of(1L, 2L, 3L), started);
++        assertEquals(0, gate.outstanding());
++        for (var owner : owners) verify(owner).discard();
++        verify(events).onProcessingError(contains("injected JPEG failure"));
++        verify(events, times(1)).onProcessingFinished(any());
++        assertTrue(gate.begin() > 3);
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/processing/M10RQueuedFilesTest.java b/app/src/test/java/com/particlesdevs/photoncamera/processing/M10RQueuedFilesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8b028e1f78a25c10ef8f3d9fe01fa7864b21c9dc
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/processing/M10RQueuedFilesTest.java
+@@ -0,0 +1,128 @@
++package com.particlesdevs.photoncamera.processing;
++
++import android.graphics.Bitmap;
++import android.graphics.ImageFormat;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureResult;
++import android.hardware.camera2.CaptureRequest;
++import com.particlesdevs.photoncamera.api.CameraMode;
++import com.particlesdevs.photoncamera.api.ParseExif;
++import com.particlesdevs.photoncamera.api.Settings;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.m10r.M10RNativeRenderer;
++import com.particlesdevs.photoncamera.m10r.M10RPhotoDngProfile;
++import com.particlesdevs.photoncamera.util.FileManager;
++import java.nio.ByteBuffer;
++import java.util.ArrayList;
++import java.util.HashMap;
++import org.json.JSONObject;
++import android.media.Image;
++import android.media.ImageReader;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import org.junit.Rule;
++import org.junit.Test;
++import org.junit.rules.TemporaryFolder;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++public class M10RQueuedFilesTest {
++    @Rule public TemporaryFolder folder = new TemporaryFolder();
++
++    @Test public void identicalCaptureTimesDoNotOverwriteEvenAPartiallySavedPair() throws Exception {
++        Path dir = folder.getRoot().toPath();
++        long sameMillisecond = 123456789L;
++        Path first = ImagePath.photographPath(dir, sameMillisecond);
++        String stem = first.getFileName().toString().replace(".dng", "");
++        Files.write(dir.resolve(stem + ".jpg"), new byte[]{1});
++        Path second = ImagePath.photographPath(dir, sameMillisecond);
++        assertNotEquals(first, second);
++        Files.createFile(second);
++        Path third = ImagePath.photographPath(dir, sameMillisecond);
++        assertNotEquals(first, third);
++        assertNotEquals(second, third);
++        assertArrayEquals(new byte[]{1}, Files.readAllBytes(dir.resolve(stem + ".jpg")));
++    }
++
++    @Test public void queuedPhotoPublishesItsOwnFrameExposureRotationAndFilenameAfterTheModeChanges() throws Exception {
++        var directory = folder.getRoot();
++        var previousFolder = FileManager.sPHOTON_RAW_DIR;
++        try (var app = mockStatic(PhotonCamera.class);
++             var renderer = mockStatic(M10RNativeRenderer.class);
++             var writes = mockStatic(ImageSaver.Util.class);
++             var exif = mockStatic(ParseExif.class)) {
++            FileManager.sPHOTON_RAW_DIR = directory;
++            var settings = mock(Settings.class);
++            settings.selectedMode = CameraMode.PHOTO;
++            app.when(PhotonCamera::getSettings).thenReturn(settings);
++            var events = mock(ProcessingEventsListener.class);
++            var single = spy(new DefaultSaver(events, true));
++            var image = mock(Image.class);
++            var frame = mock(ImageFrame.class);
++            frame.buffer = ByteBuffer.allocate(32);
++            frame.dngInputs = mock(com.particlesdevs.photoncamera.processing.render.M10RQueuedDngInputs.class);
++            doReturn(frame).when(single).getFrame(image);
++            long captureMillis = 123456789L;
++            single.photographStarted(captureMillis);
++            single.copyPhotograph(image);
++            settings.selectedMode = CameraMode.VIDEO;
++
++            var chars = mock(CameraCharacteristics.class);
++            var result = mock(CaptureResult.class);
++            var request = mock(CaptureRequest.class);
++            var bitmap = mock(Bitmap.class);
++            var jpegExif = mock(ParseExif.ExifData.class);
++            var constructor = M10RNativeRenderer.Result.class.getDeclaredConstructor(Bitmap.class, JSONObject.class, M10RPhotoDngProfile.class);
++            constructor.setAccessible(true);
++            var output = constructor.newInstance(bitmap, new JSONObject(), null);
++            Path dng = ImagePath.photographPath(directory.toPath(), captureMillis);
++            Path jpg = dng.resolveSibling(dng.getFileName().toString().replace(".dng", ".jpg"));
++            renderer.when(() -> M10RNativeRenderer.render(frame, chars, result, request, 90))
++                    .thenReturn(output);
++            exif.when(() -> ParseExif.parseM10rStill(result, 90, captureMillis)).thenReturn(jpegExif);
++            writes.when(() -> ImageSaver.Util.saveBitmapAsJPGM10R(jpg, bitmap, 95, jpegExif)).thenReturn(true);
++            writes.when(() -> ImageSaver.Util.saveSingleRawM10RPhysicalCfa(dng, frame, chars, result, request, 90, null))
++                    .thenReturn(true);
++            single.runRaw(ImageFormat.RAW_SENSOR, chars, result, request,
++                    new ArrayList<>(), 90, new HashMap<>());
++            verify(events).notifyImageSavedStatus(true, jpg);
++            verify(events).notifyImageSavedStatus(true, dng);
++            assertEquals("PHOTO", output.diagnostics.getJSONObject("stillModes3A").getString("captureMode"));
++            assertEquals(1, single.photographCount());
++            verify(frame, never()).close();
++            single.releasePhotograph();
++            verify(frame).close();
++        } finally { FileManager.sPHOTON_RAW_DIR = previousFolder; }
++    }
++
++    @Test public void twoAcquisitionsOwnTheirFramesAndCleanupCannotReachTheNextOrLegacyFrame() throws Exception {
++        var reader = mock(ImageReader.class);
++        var legacy = mock(ImageFrame.class);
++        SaverImplementation.IMAGE_BUFFER.add(legacy);
++        ImageSaver[] savers = new ImageSaver[2];
++        ImageFrame[] frames = new ImageFrame[2];
++        try {
++            for (int i = 0; i < savers.length; i++) {
++                var image = mock(Image.class);
++                frames[i] = mock(ImageFrame.class);
++                var single = mock(DefaultSaver.class, CALLS_REAL_METHODS);
++                doReturn(frames[i]).when(single).getFrame(image);
++                savers[i] = mock(ImageSaver.class, CALLS_REAL_METHODS);
++                var field = ImageSaver.class.getDeclaredField("photographicSaver");
++                field.setAccessible(true); field.set(savers[i], single);
++                savers[i].setFrameCount(1);
++                savers[i].initOwnedRaw1C(reader, image);
++                verify(image).close();
++                assertEquals(1, savers[i].bufferSize());
++            }
++            savers[0].discardRaw1H(); savers[0].discardRaw1H();
++            verify(frames[0], times(1)).close();
++            verify(frames[1], never()).close();
++            assertEquals(0, savers[0].bufferSize());
++            assertEquals(1, savers[1].bufferSize());
++            savers[1].discardRaw1H(); verify(frames[1]).close();
++            assertTrue(SaverImplementation.IMAGE_BUFFER.contains(legacy));
++            verify(legacy, never()).close();
++        } finally { SaverImplementation.IMAGE_BUFFER.remove(legacy); }
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/processing/render/M10RQueuedDngInputsTest.java b/app/src/test/java/com/particlesdevs/photoncamera/processing/render/M10RQueuedDngInputsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5bf0fdf4ec71a401f0698be343d40544fa04329
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/processing/render/M10RQueuedDngInputsTest.java
+@@ -0,0 +1,77 @@
++package com.particlesdevs.photoncamera.processing.render;
++
++import android.graphics.Point;
++import android.hardware.camera2.CameraCharacteristics;
++import android.util.SizeF;
++import com.particlesdevs.photoncamera.api.Settings;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.m10r.M10RCaptureMeterReference1ITest;
++import com.particlesdevs.photoncamera.pro.SensorSpecifics;
++import com.particlesdevs.photoncamera.settings.PreferenceKeys;
++import com.particlesdevs.photoncamera.settings.SensorConfigInjector;
++import com.particlesdevs.photoncamera.settings.TunableInjector;
++import org.junit.AfterClass;
++import org.junit.BeforeClass;
++import org.junit.Test;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++public class M10RQueuedDngInputsTest {
++    @BeforeClass public static void cameraKeys() throws Exception {
++        com.particlesdevs.photoncamera.m10r.M10RContrastLifecycle4BTest.initializePreferenceResources();
++        M10RCaptureMeterReference1ITest.keys();
++    }
++    @AfterClass public static void restoreKeys() throws Exception { M10RCaptureMeterReference1ITest.restoreKeys(); }
++
++    @Test public void deferredParametersStillUseOriginalPhysicalCameraAndIndependentSensorArrays() {
++        try (var app = mockStatic(PhotonCamera.class); var prefs = mockStatic(PreferenceKeys.class);
++             var overrides = mockStatic(SensorConfigInjector.class); var tunables = mockStatic(TunableInjector.class)) {
++            Settings settings = mock(Settings.class);
++            settings.mCameraID = "0-2";
++            settings.cfaPattern = -1;
++            settings.compressor = 0.75;
++            settings.binning = false;
++            app.when(PhotonCamera::getSettings).thenReturn(settings);
++            SensorSpecifics sensors = mock(SensorSpecifics.class);
++            var original = new SpecificSettingSensor();
++            original.profileLookTableData = new float[]{1, 2, 3};
++            original.NoiseModelerArr[0][0] = 12;
++            sensors.selectedSensorSpecifics = original;
++            app.when(PhotonCamera::getSpecificSensor).thenReturn(sensors);
++            var chars = mock(CameraCharacteristics.class);
++            var next = mock(CameraCharacteristics.class);
++            var sensorSize = mock(SizeF.class);
++            when(sensorSize.getWidth()).thenReturn(13f);
++            when(sensorSize.getHeight()).thenReturn(10f);
++            when(chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)).thenReturn(sensorSize);
++            when(chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)).thenReturn(2);
++            when(chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)).thenReturn(4095);
++            var snapshot = new M10RQueuedDngInputs(chars, "2", 12345);
++            overrides.verify(() -> SensorConfigInjector.applyToSensor(eq("2"), any(Parameters.class)));
++            settings.mCameraID = "0-4";
++            settings.cfaPattern = 0;
++            settings.compressor = 0.1;
++            settings.binning = true;
++            original.profileLookTableData[0] = 99;
++            original.NoiseModelerArr[0][0] = 91;
++            sensors.selectedSensorSpecifics = new SpecificSettingSensor();
++
++            var parameters = new Parameters(snapshot);
++            var size = new Point(); size.x = 4096; size.y = 3072;
++            parameters.FillConstParameters(next, size);
++            assertEquals("0-2", parameters.cameraID);
++            assertEquals(2, parameters.physicalID);
++            assertEquals(2, parameters.cfaPattern);
++            assertEquals(4095, parameters.whiteLevel);
++            assertEquals(0.75, parameters.tonemapStrength, 0.00001);
++            assertEquals(12345, parameters.dngCaptureMillis());
++            assertFalse(snapshot.binning);
++            assertTrue(parameters.toString().contains("CameraID=0-2"));
++            assertEquals(1, snapshot.sensorCopy().profileLookTableData[0], 0);
++            assertEquals(12, snapshot.sensorCopy().NoiseModelerArr[0][0], 0);
++            snapshot.sensorCopy().profileLookTableData[0] = 15;
++            assertEquals(1, snapshot.sensorCopy().profileLookTableData[0], 0);
++            verifyNoInteractions(next);
++        }
++    }
++}
