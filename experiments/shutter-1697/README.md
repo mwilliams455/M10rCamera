@@ -22,4 +22,10 @@ The handset check is three quick presses at 1× on the Xiaomi 15 Ultra, followed
 python3 experiments/shutter-1697/prepare.py "$INPUT_APK" "$NEW_ANDROID_PROJECT" --ndk "$ANDROID_NDK_HOME"
 ```
 
+## Larger capture buffer
+
+Use the three-shot handset run as the baseline. Six and eight outstanding photographs are candidates for the 12 MP path. Compare the time from each tap to its sensor exposure, the number of completed JPEG/DNG pairs, and peak memory while the writer drains a full buffer. This shows whether extra slots let the camera capture more moments promptly or just queue taps for later exposure.
+
+One tightly packed 4096 × 3072 RAW16 frame occupies 24 MiB. Six copied frames would use 144 MiB and eight would use 192 MiB before preview, reconstruction and encoding. Use the delivered buffer size and measured memory headroom to choose a capacity for each stream and device.
+
 [Verification results](verification.json) · [Previous repeat shutter build](../shutter-1696/README.md)
