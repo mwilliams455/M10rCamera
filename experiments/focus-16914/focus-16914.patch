@@ -1,0 +1,893 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 94f1e40..1fc18a9 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29041
++        versionCode 29042
+         // WBGUARD160: Leica Auto WB temperature (capped) with the phone white's tint.
+         buildConfigField 'boolean', 'M10R_WB_TINT_GUARD160',
+                 providers.gradleProperty('m10rWbTintGuard160').getOrElse('true')
+@@ -83,7 +83,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.69.13-m10r-live-meter-test'
++        versionName '1.69.14-m10r-focus-test'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 9524d24..ee17785 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -6,6 +6,7 @@ import com.particlesdevs.photoncamera.m10r.M10RPreviewState1A;
+ import com.particlesdevs.photoncamera.m10r.M10RPhotoBuffer;
+ import com.particlesdevs.photoncamera.m10r.M10RPhotoPipeline;
+ import com.particlesdevs.photoncamera.m10r.M10RShutterTiming;
++import com.particlesdevs.photoncamera.m10r.M10RPhotoFocus;
+ /*
+  * Copyright 2020 The Android Open Source Project
+  *
+@@ -548,6 +549,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     };
+     private Range<Integer> FpsRangeAuto;
+     private int[] mCameraAfModes;
++    // Only the shutter that sent START owns a later CANCEL. A tap has its own trigger sequence.
++    private CameraCaptureSession m10rShutterAfSession;
++    private CameraCaptureSession m10rFocusPreviewSession;
++    private TotalCaptureResult m10rFocusPreview;
++    private long m10rFocusPreviewNs;
+     private int mPreviewWidth;
+     private int mPreviewHeight;
+     private ArrayList<CaptureRequest> captures;
+@@ -574,7 +580,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         final long pendingMeterId, viewFrozenNs;
+         final M10RPreviewPlan1A allocationPlan;
+         com.particlesdevs.photoncamera.m10r.M10RExposureCamera1C.Input backgroundAtDecision;
+-        Integer settledAfMode;
++        boolean reuseContinuousFocus;
+         boolean waitedForDisplay;
+         boolean continuingPreview;
+         M10RLiveView161.Tap tap;
+@@ -717,6 +723,21 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         }
+
+         private void waitingLockProcess(CaptureResult result) {
++            M10RShotContrast4B shot = m10rShotContrast4B;
++            if (shot != null && m10rShot1G.preparing() && ordinaryM10RShutter() && shot.latency.photoFocus != null) {
++                M10RPhotoFocus focus = shot.latency.photoFocus;
++                // Partial results can omit AF entirely or belong to an earlier target.
++                // Evaluate the selected physical camera on its complete result.
++                if (!(result instanceof TotalCaptureResult)) return;
++                CaptureResult exact = focus.afterTrigger(result)
++                        ? photoFocusResult((TotalCaptureResult) result, physicalID, mCameraDevice) : null;
++                String outcome = focus.lockOutcome(exact, hitTimeoutLocked());
++                if (outcome == null) return;
++                focus.release = outcome;
++                mState = STATE_PICTURE_TAKEN;
++                captureStillPicture();
++                return;
++            }
+             //Log.v(TAG, "WAITING_LOCK");
+             Integer afState = result.get(CaptureResult.CONTROL_AF_STATE);
+             // If we haven't finished the pre-capture sequence but have hit our maximum
+@@ -781,6 +802,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         public void onCaptureCompleted(@NonNull CameraCaptureSession session,
+                                        @NonNull CaptureRequest request,
+                                        @NonNull TotalCaptureResult result) {
++            if (session != mCaptureSession && CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)) return;
+             Object exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+             Object iso = result.get(CaptureResult.SENSOR_SENSITIVITY);
+             Object focus = result.get(CaptureResult.LENS_FOCUS_DISTANCE);
+@@ -798,6 +820,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             Integer state = result.get(CaptureResult.FLASH_STATE);
+             mFlashed = state != null && state == CaptureResult.FLASH_STATE_PARTIAL || state == CaptureResult.FLASH_STATE_FIRED;
+             mPreviewCaptureResult = result;
++            m10rFocusPreviewSession = session;
++            m10rFocusPreview = result;
++            m10rFocusPreviewNs = System.nanoTime();
+             m10rObservePreview1C(session,request,result);
+             mPreviewCaptureRequest = request;
+ // METERAREA1A_INSERT_BEGIN
+@@ -835,7 +860,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 mTouchFocus.onCaptureResult(result);
+             }
+             cameraEventsListener.onPreviewCaptureCompleted(result);
+-            if(PreferenceKeys.getAfMode() == CaptureRequest.CONTROL_AF_MODE_AUTO && !burst && (mTouchFocus == null || !mTouchFocus.isTouchFocus)
++            if(!CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)
++                    && PreferenceKeys.getAfMode() == CaptureRequest.CONTROL_AF_MODE_AUTO && !burst && (mTouchFocus == null || !mTouchFocus.isTouchFocus)
+                     && PhotonCamera.getSettings().selectedMode != CameraMode.VIDEO) {
+                 mPreviewRequestBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
+                 rebuildPreviewBuilderOneShot();
+@@ -1591,7 +1617,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             // The crop region uses the DIGITAL zoom (always >= 1.0); the effective
+             // zoom is a combination of the physical lens and this digital crop.
+             builder.set(CaptureRequest.SCALER_CROP_REGION, zoomController.computeSensorCrop(activeArray));
+-            if(builder==mPreviewRequestBuilder)applyAeMeteringRegions(builder);
++            if (builder == mPreviewRequestBuilder) {
++                applyAeMeteringRegions(builder);
++                updatePhotoFocusRegion(builder, chars);
++            }
+             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                 builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomController.getDigitalZoom());
+             }
+@@ -2580,6 +2609,20 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         }
+     }
+
++    private void startPhotoFocusWait(M10RShotContrast4B shot) {
++        startTimerLocked();
++        mState = STATE_WAITING_LOCK;
++        CameraCaptureSession session = mCaptureSession;
++        if (shot == null || mBackgroundHandler == null) return;
++        mBackgroundHandler.postDelayed(() -> {
++            if (session != mCaptureSession || shot != m10rShotContrast4B || !m10rShot1G.preparing()
++                    || mState != STATE_WAITING_LOCK) return;
++            if (shot.latency.photoFocus != null) shot.latency.photoFocus.release = "focus_wait_expired";
++            mState = STATE_PICTURE_TAKEN;
++            captureStillPicture();
++        }, PRECAPTURE_TIMEOUT_MS);
++    }
++
+     /**
+      * Lock the focus as the first step for a still image capture.
+      */
+@@ -2590,6 +2633,26 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             m10rCancelPreparing1G("Camera not ready; please try again");
+             return;
+         }
++        if (m10rShot1G.preparing() && ordinaryM10RShutter()) {
++            M10RShotContrast4B shot = m10rShotContrast4B;
++            startPhotoFocusWait(shot);
++            CaptureRequest.Builder preview = mPreviewRequestBuilder;
++            try {
++                CaptureRequest pulse;
++                preview.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START);
++                try {
++                    pulse = preview.build();
++                } finally {
++                    preview.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE);
++                }
++                if (shot != null && shot.latency.photoFocus != null) shot.latency.photoFocus.expectTrigger(pulse);
++                mCaptureSession.capture(pulse, mCaptureCallback, mBackgroundHandler);
++                m10rShutterAfSession = mCaptureSession;
++            } catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) {
++                m10rCancelPreparing1G("Could not start autofocus");
++            }
++            return;
++        }
+         startTimerLocked();
+         // This is how to tell the camera to lock focus.
+         mPreviewRequestBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER,
+@@ -3802,14 +3865,16 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     && mPreviewExposureTime > 0 && mPreviewIso > 0)
+                 manual = IsoExpoSelector.manualViewfinderPair(this);
+         }
+-        takePicture(exposureLock, actionNs, tap, manual, meter == null ? 0 : meter.id);
++        M10RPhotoFocus focus = tap == null || mPreviewRequestBuilder == null ? null
++                : new M10RPhotoFocus(mPreviewRequestBuilder, photoTapOwnsFocus());
++        takePicture(exposureLock, actionNs, tap, manual, meter == null ? 0 : meter.id, focus);
+     }
+     private void takePicture(M10RLiveView161.Lock exposureLock, long actionNs,
+-            M10RLiveView161.Tap tap, IsoExpoSelector.ExpoPair manual, long meterAtTap) {
++            M10RLiveView161.Tap tap, IsoExpoSelector.ExpoPair manual, long meterAtTap, M10RPhotoFocus focus) {
+         // Serialize shutter admission with background-meter completion. Otherwise a UI
+         // press can set the queued flag immediately after completion has drained it.
+         if(CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)&&mBackgroundHandler!=null&&Looper.myLooper()!=mBackgroundHandler.getLooper()){
+-            mBackgroundHandler.post(()->takePicture(exposureLock,actionNs,tap,manual,meterAtTap));return;
++            mBackgroundHandler.post(()->takePicture(exposureLock,actionNs,tap,manual,meterAtTap,focus));return;
+         }
+         if (CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode) && !isZslMode()) {
+             // A spot operation owns acquisition through its UI commit. Never queue
+@@ -3836,9 +3901,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             }
+             boolean ready = tap != null && tap.selected != null && ordinaryM10RShutter()
+                     && mPendingRawMeteringCallback == null && tap.session == session && controls.equals(tap.controls);
++            timing.photoFocus = focus;
+             long ticket = m10rShot1G.reserve(bufferDepth, ready, id -> {
+                 if (device != mCameraDevice || reader != mImageReaderRaw || (!isDualSession && session != mCaptureSession)
+                         || !Objects.equals(physical, physicalID) || captureMode != PhotonCamera.getSettings().selectedMode
++                        || focus != null && !focus.matches(mPreviewRequestBuilder)
+                         || isZslMode() || !controls.equals(m10rControls1C(contrast))
+                         || tap != null && tap.session != null && (tap.session != session
+                             || !controls.equals(tap.controls) || !M10RPreviewState1A.currentIdentity(tap.display))) {
+@@ -3864,6 +3931,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     }
+
+     private void m10rPreviewUnavailable() {
++        m10rFocusPreviewSession = null;
++        m10rFocusPreview = null;
++        m10rShutterAfSession = null;
+         if (!m10rReturningToPreview) return;
+         m10rReturningToPreview = false;
+         if (m10rShot1G.cancelWaiting() > 0) {
+@@ -3923,17 +3993,39 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         }
+         M10RShotContrast4B shot=m10rShotContrast4B;
+         if (m10rShot1G.preparing() && ordinaryM10RShutter() && shot!=null) {
+-            M10RPreview1C preview=m10rMeterReference1I();
+-            if (preview!=null) {
+-                Integer mode=mPreviewRequestBuilder.get(CaptureRequest.CONTROL_AF_MODE);
+-                if (M10RShutterTiming.settledContinuousFocus(mode, preview.result.get(CaptureResult.CONTROL_AF_MODE),
+-                        preview.result.get(CaptureResult.CONTROL_AF_STATE),System.nanoTime()-preview.observed)) {
+-                    shot.settledAfMode=mode;
+-                    mState=STATE_PICTURE_TAKEN;
+-                    captureStillPicture();
+-                    return;
++            M10RPhotoFocus focus = shot.latency.photoFocus;
++            if (focus == null) {
++                focus = new M10RPhotoFocus(mPreviewRequestBuilder, photoTapOwnsFocus());
++                shot.latency.photoFocus = focus;
++            }
++            // Focus evidence is available even with manual exposure or an unconfirmed light meter.
++            CaptureResult result = m10rFocusPreviewSession == mCaptureSession && m10rFocusPreview != null
++                    ? photoFocusResult(m10rFocusPreview, physicalID, mCameraDevice) : null;
++            long observedNs = m10rFocusPreviewNs;
++            if (result == null) {
++                M10RPreview1C preview = m10rMeterReference1I();
++                if (preview != null) {
++                    result = preview.result;
++                    observedNs = preview.observed;
+                 }
+             }
++            long age = result == null ? -1 : System.nanoTime() - observedNs;
++            focus.observePreview(result, age);
++            Float nearest = mCameraCharacteristics == null ? null
++                    : mCameraCharacteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
++            boolean direct = focus.directLens() || (nearest != null && nearest == 0f);
++            if (direct || focus.passiveReady(result, age)) {
++                focus.release = direct ? "lens_setting" : "preview_focused";
++                shot.reuseContinuousFocus = !direct && focus.isContinuous();
++                mState = STATE_PICTURE_TAKEN;
++                captureStillPicture();
++                return;
++            }
++            // A tap already owns acquisition. Its repeating result can finish the bounded shutter wait.
++            if (focus.tapped && photoTapOwnsFocus()) {
++                startPhotoFocusWait(shot);
++                return;
++            }
+         }
+         if (mCameraAfModes!=null && mCameraAfModes.length>1) lockFocus();
+         else if (m10rShot1G.preparing() && ordinaryM10RShutter()) {
+@@ -4174,6 +4266,23 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             return;
+         }
+         try {
++            if (CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode) && ordinaryM10RShutter()) {
++                boolean tapped = photoTapOwnsFocus();
++                if (m10rShutterAfSession == mCaptureSession && !tapped) {
++                    mPreviewRequestBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL);
++                    rebuildPreviewBuilderOneShot();
++                }
++                m10rShutterAfSession = null;
++                mPreviewRequestBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE);
++                setAEMode(mPreviewRequestBuilder, PreferenceKeys.getAeMode());
++                if (!tapped && (paramController == null || paramController.FOCUS == -1)) {
++                    mPreviewRequestBuilder.set(CONTROL_AF_MODE, mPreviewAFMode);
++                }
++                if (paramController != null) paramController.setupPreview();
++                mState = STATE_PREVIEW;
++                rebuildPreviewBuilder();
++                return;
++            }
+             // Reset the auto-focus trigger
+             //mCaptureSession.stopRepeating();
+             //mCaptureSession.abortCaptures();
+@@ -4560,6 +4669,14 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         return physicalID+":"+mImageReaderRaw.getWidth()+"x"+mImageReaderRaw.getHeight()+":"
+                 +mCameraCharacteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT);
+     }
++    private static CaptureResult photoFocusResult(TotalCaptureResult result, String physical, CameraDevice device) {
++        if (device == null) return null;
++        try {
++            return com.particlesdevs.photoncamera.m10r.M10RExposureCamera1C.physical(result, physical, device.getId());
++        } catch (RuntimeException unavailable) {
++            return null;
++        }
++    }
+     private boolean ordinaryM10RShutter() {
+         if (isDualSession || mFlashed || mPreviewRequestBuilder==null) return false;
+         Integer flash=mPreviewRequestBuilder.get(CaptureRequest.FLASH_MODE);
+@@ -5569,12 +5686,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             //int rotation = Interface.getGravity().getCameraRotation();//activity.getWindowManager().getDefaultDisplay().getRotation();
+             captureBuilder.set(CaptureRequest.JPEG_ORIENTATION, PhotonCamera.getGravity().getCameraRotation(mSensorOrientation));
+             applyZoom(captureBuilder, false);
+-            if (mTouchFocus != null && mTouchFocus.isTouchFocus) {
+-                // AE1B: a focus tap moves AF only. Still AE remains M10-R center-weighted.
+-                applyAeMeteringRegions(captureBuilder);
+-                captureBuilder.set(CaptureRequest.CONTROL_AF_REGIONS, mPreviewRequestBuilder.get(CaptureRequest.CONTROL_AF_REGIONS));
+-            } else {
+-                applyAeMeteringRegions(captureBuilder);
++            applyAeMeteringRegions(captureBuilder);
++            boolean ownedPhotoFocus = singlePhoto1G && ordinaryM10RShutter() && m10rShotContrast4B.latency.photoFocus != null;
++            if (!ownedPhotoFocus && mTouchFocus != null && mTouchFocus.isTouchFocus) {
++                captureBuilder.set(CONTROL_AF_REGIONS, mPreviewRequestBuilder.get(CONTROL_AF_REGIONS));
+             }
+             VendorTagUtils.builderSessionApply(captureBuilder, true, useMaximumResolutionKey, physicalID);
+             // The selected WB owns the final logical and supported physical keys.
+@@ -5614,9 +5729,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             //IsoExpoSelector.HDR = (PhotonCamera.getSettings().alignAlgorithm == 1);
+             Log.d(TAG, "HDR:" + IsoExpoSelector.HDR);
+             Object mode = mPreviewRequestBuilder.get(CONTROL_AF_MODE);
+-            if (singlePhoto1G && m10rShotContrast4B.settledAfMode!=null) {
+-                captureBuilder.set(CaptureRequest.CONTROL_AF_MODE,m10rShotContrast4B.settledAfMode);
+-                captureBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER,CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
++            if (ownedPhotoFocus) {
++                m10rShotContrast4B.latency.photoFocus.apply(captureBuilder);
+             } else if(mode != null && (int) mode != CaptureRequest.CONTROL_AF_MODE_AUTO || PreferenceKeys.getAfMode() == CaptureRequest.CONTROL_AF_MODE_AUTO && !PhotonCamera.getSettings().selectedMode.equals(CameraMode.RAWVIDEO)) {
+                 captureBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO);
+                 captureBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
+@@ -5685,6 +5799,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             if (singlePhoto1G) m10rPhotoRaw1H = shotRaw1H;
+             final CameraCharacteristics shotCharacteristics1G = shotCharacteristics3O;
+             final String shotPhysicalId = physicalID;
++            final CameraDevice shotDevice = mCameraDevice;
+             final CameraCharacteristics deviceClockCharacteristics = singlePhoto1G
+                     ? mCameraCharacteristicsMap.get(mCameraDevice.getId()) : null;
+             final CaptureRequest shotRequest1G = mCaptureRequest;
+@@ -5758,6 +5873,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     if (singlePhoto1G && !m10rShot1G.receiving(shotTicket1G)) return;
+                     boolean inputsReady = false;
+                     shotResult1G[0] = result;
++                    if (shotTiming != null && shotTiming.photoFocus != null) {
++                        shotTiming.photoFocus.recordDelivery(photoFocusResult(result, shotPhysicalId, shotDevice));
++                    }
+                     if (singlePhoto1G) {
+                         Long timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP);
+                         if (timestamp != null) {
+@@ -5902,7 +6020,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 // Skip obsolete meter computation only after Camera2 has accepted the photograph.
+                 M10RShotContrast4B submitted = m10rShotContrast4B;
+                 if (submitted != null && submitted.ticket == shotTicket1G) {
+-                    submitted.continuingPreview = submitted.settledAfMode != null;
++                    submitted.continuingPreview = submitted.reuseContinuousFocus;
+                     if (submitted.backgroundAtDecision != null) m10rExposure1C.photographSubmitted(submitted.backgroundAtDecision);
+                 }
+             } else {
+@@ -6008,6 +6126,23 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         rebuildPreviewBuilder();
+     }
+
++    private boolean photoTapOwnsFocus() {
++        return mTouchFocus != null && mTouchFocus.ownsFocus(mPreviewRequestBuilder);
++    }
++
++    private void updatePhotoFocusRegion(CaptureRequest.Builder preview, CameraCharacteristics camera) {
++        if (!CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)) return;
++        Integer maxRegions = camera.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF);
++        Float minFocusDistance = camera.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
++        if (maxRegions == null || maxRegions < 1 || (minFocusDistance != null && minFocusDistance <= 0)) return;
++        MeteringRectangle target = TouchFocus.centerPhotoTarget(preview.get(CaptureRequest.SCALER_CROP_REGION));
++        if (target == null) return;
++        mPreviewMeteringAF = new MeteringRectangle[]{target};
++        if (!photoTapOwnsFocus()) {
++            preview.set(CONTROL_AF_REGIONS, mPreviewMeteringAF);
++        }
++    }
++
+     private void applyAeMeteringRegions(CaptureRequest.Builder builder) {
+         int requestedMode = PreferenceKeys.getAeMeteringStd();
+         // Live View uses one full-field phone AE anchor. Spatial mode weighting is
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/control/TouchFocus.java b/app/src/main/java/com/particlesdevs/photoncamera/control/TouchFocus.java
+index a8d15ec..5788f2e 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/control/TouchFocus.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/control/TouchFocus.java
+@@ -125,6 +125,11 @@ public class TouchFocus {
+     // Read and replaced only on the UI thread.
+     private Runnable hideSpotWbRunnable;
+     public volatile boolean isTouchFocus = false;
++    private volatile CaptureRequest.Builder tapOwner;
++
++    public boolean ownsFocus(CaptureRequest.Builder preview) {
++        return preview != null && preview == tapOwner && isTouchFocus;
++    }
+
+     public TouchFocus(CaptureController captureController, View focusCircle, View spotWbIndicator, View viewfinderFrame) {
+         this.captureController = captureController;
+@@ -486,6 +491,16 @@ public class TouchFocus {
+         return new int[]{x, y, side};
+     }
+
++    /** The default photo target uses the same geometry as a tap at the centre of the live crop. */
++    @Nullable
++    public static MeteringRectangle centerPhotoTarget(Rect crop) {
++        if (crop == null || crop.width() < 2 || crop.height() < 2) return null;
++        int[] region = mapTapToCrop(0.5f, 0.5f, 1, 1, crop.left, crop.top, crop.width(), crop.height(),
++                0, 0, false);
++        return new MeteringRectangle(region[0], region[1], region[2], region[2],
++                MeteringRectangle.METERING_WEIGHT_MAX);
++    }
++
+     // ------------------------------------------------------------------ sequence
+
+     private void startFocusSequence(MeteringRectangle region) {
+@@ -533,6 +548,7 @@ public class TouchFocus {
+             lastTapRegion = region;
+
+             activeAfMode = afMode;
++            tapOwner = builder;
+             isTouchFocus = true;
+             // M10R AE1B: a tap remains an AF operation. Do not replace the
+             // continuously center-weighted preview AE region with the small tap box.
+@@ -650,6 +666,10 @@ public class TouchFocus {
+                 abortSequenceLocked();
+                 return;
+             }
++            if (!ownsFocus(captureController.mPreviewRequestBuilder)) {
++                abortSequenceLocked();
++                return;
++            }
+             boolean regionLive = isRegionLiveIn(result.getRequest());
+             logSeqStateChange(afState, regionLive);
+             switch (seqState) {
+@@ -828,11 +848,14 @@ public class TouchFocus {
+         synchronized (seqLock) {
+             seqGeneration++;
+             abortSequenceLocked();
++            boolean held = ownsFocus(captureController.mPreviewRequestBuilder);
+             isTouchFocus = false;
++            tapOwner = null;
+             if (CaptureController.burst) return;
+             CaptureRequest.Builder builder = captureController.mPreviewRequestBuilder;
+             CameraCharacteristics characteristics = CaptureController.mCameraCharacteristics;
+             if (builder == null || characteristics == null) return;
++            if (!held && captureController.usesM10RLiveViewMetering()) return;
+             // Cancel any in-flight trigger as a discrete one-shot, old regions riding on it.
+             builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL);
+             captureController.rebuildPreviewBuilderOneShot();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhotoFocus.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhotoFocus.java
+new file mode 100644
+index 0000000..536a0c0
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhotoFocus.java
+@@ -0,0 +1,168 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.hardware.camera2.CameraMetadata;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import android.hardware.camera2.params.MeteringRectangle;
++
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++import java.util.Arrays;
++import java.util.Objects;
++
++/** The focus controls selected for one shutter action and the camera's evidence for that photograph. */
++public final class M10RPhotoFocus {
++    public final Integer mode;
++    public final boolean tapped;
++    private final MeteringRectangle[] regions;
++    private final Float manualDistance;
++    private CaptureRequest expectedTrigger;
++    private long triggerFrame = -1;
++    private Object preview = JSONObject.NULL;
++    private long previewAgeNs = -1;
++    public volatile String release = "unconfirmed";
++    private volatile Object delivered = JSONObject.NULL;
++
++    public M10RPhotoFocus(CaptureRequest.Builder builder, boolean tapped) {
++        this.tapped = tapped;
++        mode = builder.get(CaptureRequest.CONTROL_AF_MODE);
++        MeteringRectangle[] requested = builder.get(CaptureRequest.CONTROL_AF_REGIONS);
++        regions = requested == null ? null : requested.clone();
++        manualDistance = Integer.valueOf(CameraMetadata.CONTROL_AF_MODE_OFF).equals(mode)
++                ? builder.get(CaptureRequest.LENS_FOCUS_DISTANCE) : null;
++    }
++
++    public boolean matches(CaptureRequest.Builder builder) {
++        return builder != null && Objects.equals(mode, builder.get(CaptureRequest.CONTROL_AF_MODE))
++                && Arrays.equals(regions, builder.get(CaptureRequest.CONTROL_AF_REGIONS))
++                && (manualDistance == null || manualDistance.equals(builder.get(CaptureRequest.LENS_FOCUS_DISTANCE)));
++    }
++
++    public void apply(CaptureRequest.Builder still) {
++        if (mode != null) still.set(CaptureRequest.CONTROL_AF_MODE, mode);
++        if (regions != null && regions.length > 0) still.set(CaptureRequest.CONTROL_AF_REGIONS, regions);
++        if (manualDistance != null) still.set(CaptureRequest.LENS_FOCUS_DISTANCE, manualDistance);
++        still.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE);
++    }
++
++    public boolean isContinuous() {
++        return mode != null && (mode == CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
++                || mode == CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
++    }
++
++    public boolean directLens() {
++        return mode != null && (mode == CameraMetadata.CONTROL_AF_MODE_OFF || mode == CameraMetadata.CONTROL_AF_MODE_EDOF);
++    }
++
++    public void observePreview(CaptureResult result, long age) {
++        preview = metadata(result);
++        previewAgeNs = age;
++    }
++
++    public void recordDelivery(CaptureResult result) {
++        delivered = metadata(result);
++    }
++
++    public void expectTrigger(CaptureRequest request) {
++        expectedTrigger = request;
++    }
++
++    public boolean afterTrigger(CaptureResult frame) {
++        if (expectedTrigger != null) {
++            if (!expectedTrigger.equals(frame.getRequest())) return false;
++            triggerFrame = frame.getFrameNumber();
++            expectedTrigger = null;
++        }
++        return frame.getFrameNumber() >= triggerFrame;
++    }
++
++    private boolean sameTarget(CaptureResult result) {
++        if (result == null || mode == null || !mode.equals(result.get(CaptureResult.CONTROL_AF_MODE))) return false;
++        boolean specified = false;
++        if (regions != null) for (MeteringRectangle region : regions) {
++            if (region != null && region.getMeteringWeight() > 0) specified = true;
++        }
++        if (!specified) return true;
++        CaptureRequest request = result.getRequest();
++        MeteringRectangle[] sent = request == null ? null : request.get(CaptureRequest.CONTROL_AF_REGIONS);
++        if (sent != null && !Arrays.equals(regions, sent)) return false;
++        MeteringRectangle[] reported = result.get(CaptureResult.CONTROL_AF_REGIONS);
++        if (reported == null) return sent != null;
++        // The HAL may clip/round a region or normalize its weight. A zero-weight or disjoint
++        // region cannot confirm a requested subject. A device-default region carries no target.
++        for (MeteringRectangle desired : regions) {
++            if (desired == null || desired.getMeteringWeight() <= 0) continue;
++            boolean matched = false;
++            for (MeteringRectangle actual : reported) {
++                if (actual != null && actual.getMeteringWeight() > 0 && sameArea(desired, actual)) {
++                    matched = true;
++                    break;
++                }
++            }
++            if (!matched) return false;
++        }
++        return true;
++    }
++
++    private static boolean sameArea(MeteringRectangle a, MeteringRectangle b) {
++        int xTolerance = Math.max(2, a.getWidth() / 10);
++        int yTolerance = Math.max(2, a.getHeight() / 10);
++        return Math.abs(a.getX() - b.getX()) <= xTolerance && Math.abs(a.getY() - b.getY()) <= yTolerance
++                && Math.abs(a.getWidth() - b.getWidth()) <= xTolerance && Math.abs(a.getHeight() - b.getHeight()) <= yTolerance;
++    }
++
++    public boolean passiveReady(CaptureResult result, long ageNs) {
++        if (!sameTarget(result) || Integer.valueOf(CameraMetadata.LENS_STATE_MOVING).equals(result.get(CaptureResult.LENS_STATE))) return false;
++        Integer state = result.get(CaptureResult.CONTROL_AF_STATE);
++        if (M10RShutterTiming.settledContinuousFocus(mode, mode, state, ageNs)) return true;
++        return tapped && mode == CameraMetadata.CONTROL_AF_MODE_AUTO && ageNs >= 0 && ageNs <= 250_000_000L
++                && Integer.valueOf(CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED).equals(state);
++    }
++
++    public String lockOutcome(CaptureResult result, boolean timeout) {
++        if (sameTarget(result)) {
++            Integer state = result.get(CaptureResult.CONTROL_AF_STATE);
++            if (Integer.valueOf(CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED).equals(state)
++                    && !Integer.valueOf(CameraMetadata.LENS_STATE_MOVING).equals(result.get(CaptureResult.LENS_STATE))) return "focused_lock";
++            if (tapped && passiveReady(result, 0)) return "preview_focused";
++            if (Integer.valueOf(CameraMetadata.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED).equals(state)) return "unfocused_lock";
++        }
++        return timeout ? "focus_wait_expired" : null;
++    }
++
++    private static Object regionJson(MeteringRectangle[] regions) throws JSONException {
++        if (regions == null) return JSONObject.NULL;
++        JSONArray entries = new JSONArray();
++        for (MeteringRectangle r : regions) {
++            if (r != null) entries.put(new JSONObject().put("x", r.getX()).put("y", r.getY())
++                    .put("width", r.getWidth()).put("height", r.getHeight()).put("weight", r.getMeteringWeight()));
++        }
++        return entries;
++    }
++
++    private static Object value(Object v) { return v == null ? JSONObject.NULL : v; }
++
++    private static Object metadata(CaptureResult result) {
++        if (result == null) return JSONObject.NULL;
++        try {
++            Float distance = result.get(CaptureResult.LENS_FOCUS_DISTANCE);
++            return new JSONObject().put("sensorTimestampNs", value(result.get(CaptureResult.SENSOR_TIMESTAMP)))
++                .put("mode", value(result.get(CaptureResult.CONTROL_AF_MODE)))
++                .put("afState", value(result.get(CaptureResult.CONTROL_AF_STATE)))
++                .put("lensState", value(result.get(CaptureResult.LENS_STATE)))
++                .put("distanceDiopters", distance != null && Float.isFinite(distance) ? distance : JSONObject.NULL)
++                .put("regions", regionJson(result.get(CaptureResult.CONTROL_AF_REGIONS)));
++        } catch (JSONException | RuntimeException unavailable) {
++            return JSONObject.NULL;
++        }
++    }
++
++    JSONObject json() throws JSONException {
++        return new JSONObject().put("requestedMode", value(mode)).put("requestedRegions", regionJson(regions))
++                .put("tapTarget", tapped).put("release", release)
++                .put("previewAgeMs", previewAgeNs < 0 ? JSONObject.NULL : previewAgeNs / 1e6)
++                .put("preview", preview).put("photograph", delivered);
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RShutterTiming.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RShutterTiming.java
+index ef2b82a..3aaccab 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RShutterTiming.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RShutterTiming.java
+@@ -7,6 +7,7 @@ import org.json.JSONObject;
+ /** One accepted shutter action. All host times use elapsedRealtimeNanos. */
+ public final class M10RShutterTiming {
+     public final long actionNs;
++    public volatile M10RPhotoFocus photoFocus;
+     private final long admittedNs;
+     private long focusReadyNs, foregroundMeterNs, submittedNs, callbackNs, exposureNs;
+     private boolean realtimeSensor, continuingPreview;
+@@ -86,6 +87,8 @@ public final class M10RShutterTiming {
+                 .put("previousRawInFlightAtRequest", previousRawInFlight)
+                 .put("realtimeSensorClock", realtimeSensor)
+                 .put("steadyDecision1693", steadyDecision);
++        M10RPhotoFocus focus = photoFocus;
++        if (focus != null) result.put("photoFocus", focus.json());
+         if (openingMeterStatus != null) {
+             result.put("openingMeter1694", new JSONObject().put("id", openingMeterId)
+                     .put("status", openingMeterStatus)
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhotoFocusTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhotoFocusTest.java
+new file mode 100644
+index 0000000..bb1a277
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RPhotoFocusTest.java
+@@ -0,0 +1,180 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.graphics.Rect;
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CameraMetadata;
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++import android.hardware.camera2.params.MeteringRectangle;
++
++import com.particlesdevs.photoncamera.control.TouchFocus;
++
++import org.junit.AfterClass;
++import org.junit.BeforeClass;
++import org.junit.Test;
++import org.mockito.ArgumentCaptor;
++
++import java.util.ArrayList;
++import java.util.List;
++
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++public class M10RPhotoFocusTest {
++    @BeforeClass public static void keys() throws Exception { M10RCaptureMeterReference1ITest.keys(); }
++    @AfterClass public static void restore() throws Exception { M10RCaptureMeterReference1ITest.restoreKeys(); }
++
++    private MeteringRectangle region(int x, int weight) {
++        MeteringRectangle rect = mock(MeteringRectangle.class);
++        when(rect.getX()).thenReturn(x);
++        when(rect.getY()).thenReturn(795);
++        when(rect.getWidth()).thenReturn(376);
++        when(rect.getHeight()).thenReturn(376);
++        when(rect.getMeteringWeight()).thenReturn(weight);
++        return rect;
++    }
++
++    @Test public void sameTargetSurvivesShutterAndMovingOrIgnoredTargetCannotSkipFocus() throws Exception {
++        var preview = mock(CaptureRequest.Builder.class);
++        var still = mock(CaptureRequest.Builder.class);
++        var result = mock(CaptureResult.class);
++        var request = mock(CaptureRequest.class);
++        var target = new MeteringRectangle[]{region(1000, 1000)};
++        when(preview.get(CaptureRequest.CONTROL_AF_MODE)).thenReturn(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
++        when(preview.get(CaptureRequest.CONTROL_AF_REGIONS)).thenReturn(target);
++        when(request.get(CaptureRequest.CONTROL_AF_REGIONS)).thenReturn(target);
++        when(result.getRequest()).thenReturn(request);
++        when(result.get(CaptureResult.CONTROL_AF_MODE)).thenReturn(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
++        when(result.get(CaptureResult.CONTROL_AF_STATE)).thenReturn(CameraMetadata.CONTROL_AF_STATE_PASSIVE_FOCUSED);
++        when(result.get(CaptureResult.LENS_STATE)).thenReturn(CameraMetadata.LENS_STATE_STATIONARY);
++        var focus = new M10RPhotoFocus(preview, false);
++        assertTrue(focus.matches(preview));
++        assertTrue(focus.passiveReady(result, 15_000_000L));
++        // Many HALs round the physical readback or change the nonzero weight.
++        var rounded = new MeteringRectangle[]{region(1002, 122)};
++        when(result.get(CaptureResult.CONTROL_AF_REGIONS)).thenReturn(rounded);
++        assertTrue(focus.passiveReady(result, 15_000_000L));
++        assertFalse(focus.passiveReady(result, 251_000_000L));
++        var ignored = new MeteringRectangle[]{region(1000, 0)};
++        when(result.get(CaptureResult.CONTROL_AF_REGIONS)).thenReturn(ignored);
++        assertFalse(focus.passiveReady(result, 15_000_000L));
++        var other = new MeteringRectangle[]{region(400, 1000)};
++        when(result.get(CaptureResult.CONTROL_AF_REGIONS)).thenReturn(other);
++        assertFalse(focus.passiveReady(result, 15_000_000L));
++        when(result.get(CaptureResult.CONTROL_AF_REGIONS)).thenReturn(rounded);
++        when(result.get(CaptureResult.LENS_STATE)).thenReturn(CameraMetadata.LENS_STATE_MOVING);
++        assertFalse(focus.passiveReady(result, 15_000_000L));
++        when(preview.get(CaptureRequest.CONTROL_AF_REGIONS)).thenReturn(other);
++        assertFalse(focus.matches(preview));
++        focus.apply(still);
++        verify(still).set(CaptureRequest.CONTROL_AF_REGIONS, target);
++        verify(still).set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
++        verify(still).set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE);
++        verifyNoMoreInteractions(still);
++    }
++
++    @Test public void singleAfUsesTapLockAndFailedOrExpiredAcquisitionIsExplicit() throws Exception {
++        var preview = mock(CaptureRequest.Builder.class);
++        var result = mock(CaptureResult.class);
++        when(preview.get(CaptureRequest.CONTROL_AF_MODE)).thenReturn(CameraMetadata.CONTROL_AF_MODE_AUTO);
++        when(result.get(CaptureResult.CONTROL_AF_MODE)).thenReturn(CameraMetadata.CONTROL_AF_MODE_AUTO);
++        when(result.get(CaptureResult.CONTROL_AF_STATE)).thenReturn(CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED);
++        var tap = new M10RPhotoFocus(preview, true);
++        assertTrue(tap.passiveReady(result, 7));
++        assertFalse(new M10RPhotoFocus(preview, false).passiveReady(result, 7));
++        assertEquals("focused_lock", tap.lockOutcome(result, false));
++        when(result.get(CaptureResult.CONTROL_AF_STATE)).thenReturn(CameraMetadata.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED);
++        assertEquals("unfocused_lock", tap.lockOutcome(result, false));
++        assertFalse(tap.passiveReady(result, 7));
++        assertNull(tap.lockOutcome(null, false));
++        assertEquals("focus_wait_expired", tap.lockOutcome(null, true));
++        var shutterRequest = mock(CaptureRequest.class);
++        tap.expectTrigger(shutterRequest);
++        assertFalse(tap.afterTrigger(result));
++        when(result.getRequest()).thenReturn(shutterRequest);
++        when(result.getFrameNumber()).thenReturn(52L);
++        assertTrue(tap.afterTrigger(result));
++        when(result.getFrameNumber()).thenReturn(51L);
++        assertFalse(tap.afterTrigger(result));
++    }
++
++    @Test public void manualInfinityIsCarriedIntoRawAndDiagnosticsArePerPhotograph() throws Exception {
++        var preview = mock(CaptureRequest.Builder.class);
++        var still = mock(CaptureRequest.Builder.class);
++        when(preview.get(CaptureRequest.CONTROL_AF_MODE)).thenReturn(CameraMetadata.CONTROL_AF_MODE_OFF);
++        when(preview.get(CaptureRequest.LENS_FOCUS_DISTANCE)).thenReturn(0f);
++        var focus = new M10RPhotoFocus(preview, false);
++        assertTrue(focus.directLens());
++        focus.apply(still);
++        verify(still).set(CaptureRequest.LENS_FOCUS_DISTANCE, 0f);
++        verify(still, never()).set(eq(CaptureRequest.CONTROL_AF_REGIONS), any());
++        when(preview.get(CaptureRequest.LENS_FOCUS_DISTANCE)).thenReturn(2f);
++        assertFalse(focus.matches(preview));
++        var result = mock(CaptureResult.class);
++        when(result.get(CaptureResult.LENS_FOCUS_DISTANCE)).thenReturn(0.204f);
++        focus.observePreview(result, 20_000_000L);
++        when(result.get(CaptureResult.LENS_FOCUS_DISTANCE)).thenReturn(0f);
++        focus.recordDelivery(result);
++        var timing = new M10RShutterTiming(10, 10);
++        timing.photoFocus = focus;
++        var report = timing.json().getJSONObject("photoFocus");
++        assertEquals(20, report.getDouble("previewAgeMs"), 0);
++        assertEquals(.204, report.getJSONObject("preview").getDouble("distanceDiopters"), .00001);
++        assertEquals(0, report.getJSONObject("photograph").getDouble("distanceDiopters"), 0);
++    }
++
++    @Test public void defaultRegionFollowsOffsetCropAndTouchOrFixedLensRetainsOwnership() throws Exception {
++        try (var f = new M10RCaptureMeterReference1ITest.Fixture(0)) {
++            var crop = mock(Rect.class);
++            crop.left = 300;
++            crop.top = 200;
++            when(crop.width()).thenReturn(1000);
++            when(crop.height()).thenReturn(750);
++            when(f.preview.get(CaptureRequest.SCALER_CROP_REGION)).thenReturn(crop);
++            when(f.chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF)).thenReturn(1);
++            when(f.chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)).thenReturn(7f);
++            Class<?>[] signature = {CaptureRequest.Builder.class, CameraCharacteristics.class};
++            List<List<?>> geometry = new ArrayList<>();
++            try (var constructed = mockConstruction(MeteringRectangle.class,
++                    (mock, context) -> geometry.add(context.arguments()))) {
++                f.call("updatePhotoFocusRegion", signature, f.preview, f.chars);
++                assertEquals(List.of(754, 529, 92, 92, 1000), geometry.get(0));
++                var region = ArgumentCaptor.forClass(MeteringRectangle[].class);
++                verify(f.preview).set(eq(CaptureRequest.CONTROL_AF_REGIONS), region.capture());
++                assertSame(constructed.constructed().get(0), region.getValue()[0]);
++                TouchFocus tap = mock(TouchFocus.class);
++                when(tap.ownsFocus(f.preview)).thenReturn(true);
++                f.set("mTouchFocus", tap);
++                f.call("updatePhotoFocusRegion", signature, f.preview, f.chars);
++                when(tap.ownsFocus(f.preview)).thenReturn(false);
++                when(f.chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)).thenReturn(0f);
++                f.call("updatePhotoFocusRegion", signature, f.preview, f.chars);
++                when(f.chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF)).thenReturn(0);
++                f.call("updatePhotoFocusRegion", signature, f.preview, f.chars);
++                verify(f.preview, times(1)).set(eq(CaptureRequest.CONTROL_AF_REGIONS), any());
++                verify(f.preview, never()).set(eq(CaptureRequest.CONTROL_AE_REGIONS), any());
++            }
++        }
++    }
++
++    @Test public void openingAndRestoringPreviewDoNotRestartSingleOrContinuousAf() throws Exception {
++        try (var f = new M10RCaptureMeterReference1ITest.Fixture(0)) {
++            doCallRealMethod().when(f.controller).unlockFocus();
++            f.controller.unlockFocus();
++            verify(f.preview, never()).set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START);
++            verify(f.preview, never()).set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL);
++            clearInvocations(f.session, f.preview);
++            f.call("lockFocus", new Class<?>[0]);
++            verify(f.session).capture(eq(f.request), any(), any());
++            verify(f.session, never()).setRepeatingRequest(any(), any(), any());
++            var order = inOrder(f.preview);
++            order.verify(f.preview).set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START);
++            order.verify(f.preview).build();
++            order.verify(f.preview).set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE);
++            f.controller.unlockFocus();
++            f.controller.unlockFocus();
++            verify(f.preview, times(1)).set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START);
++            verify(f.preview, times(1)).set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL);
++        }
++    }
++}
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RShutterMerge169Test.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RShutterMerge169Test.java
+index fdd55d0..b43de13 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RShutterMerge169Test.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RShutterMerge169Test.java
+@@ -698,6 +698,41 @@ public class M10RShutterMerge169Test {
+         }
+     }
+
++    @Test public void shutterDuringScanHasOneDeadlineEvenIfPreviewResultsStop() throws Exception {
++        try (var f = new M10RCaptureMeterReference1ITest.Fixture(0);
++             var sensors = mockStatic(SensorConfigInjector.class); var expo = mockStatic(IsoExpoSelector.class);
++             var live = mockStatic(M10RLiveMeterState.class); var area = mockStatic(M10RMeterArea1A.class)) {
++            expo.when(() -> IsoExpoSelector.GenerateExpoPair(-1, f.controller))
++                    .thenThrow(new IllegalStateException("stop after tagging the still"));
++            var handler = mock(Handler.class);
++            var deadlines = new ArrayList<Runnable>();
++            when(handler.postDelayed(any(), eq(100L))).thenAnswer(i -> deadlines.add(i.getArgument(0)));
++            f.set("mBackgroundHandler", handler);
++            f.set("mCameraAfModes", new int[]{CaptureRequest.CONTROL_AF_MODE_OFF,
++                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE});
++            when(f.preview.get(CaptureRequest.CONTROL_AF_MODE)).thenReturn(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
++            when(f.result.get(CaptureResult.CONTROL_AF_MODE)).thenReturn(CaptureResult.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
++            when(f.result.get(CaptureResult.CONTROL_AF_STATE)).thenReturn(CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN);
++            f.gate.finish(f.gate.active());
++            drawVerified(f, 445, 45_728_075_017.33044);
++            f.controller.takePicture();
++            verify(f.session).capture(eq(f.request), any(), eq(handler));
++            verify(f.meter, never()).setTag(any());
++            assertEquals(1, deadlines.size());
++            f.set("mCaptureSession", mock(CameraCaptureSession.class));
++            deadlines.get(0).run();
++            verify(f.meter, never()).setTag(any());
++            f.set("mCaptureSession", f.session);
++            deadlines.get(0).run();
++            deadlines.get(0).run();
++            var tag = ArgumentCaptor.forClass(Object.class);
++            verify(f.meter).setTag(tag.capture());
++            var timing = ((M10RExposureReport1C) tag.getValue()).timing.json();
++            assertEquals("focus_wait_expired", timing.getJSONObject("photoFocus").getString("release"));
++            verify(f.exposure, never()).start(any());
++        }
++    }
++
+     // Run the normal shutter entry point and the actual Camera2 callbacks. The two RAWs
+     // intentionally arrive in reverse order on the same reader.
+     private void simultaneousRawDelivery(boolean loseFirst) throws Exception {
+@@ -726,7 +761,12 @@ public class M10RShutterMerge169Test {
+             when(handler.post(any())).thenAnswer(i -> posts.add(i.getArgument(0)));
+             when(handler.postDelayed(any(),anyLong())).thenReturn(true);
+             f.set("mBackgroundHandler",handler);
++            var region = mock(android.hardware.camera2.params.MeteringRectangle.class);
++            when(region.getMeteringWeight()).thenReturn(1000);
++            var regions = new android.hardware.camera2.params.MeteringRectangle[]{region};
+             if (loseFirst) {
++                when(f.preview.get(CaptureRequest.CONTROL_AF_REGIONS)).thenReturn(regions);
++                when(f.result.get(CaptureResult.CONTROL_AF_REGIONS)).thenReturn(regions);
+                 when(f.preview.get(CaptureRequest.CONTROL_AF_MODE)).thenReturn(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+                 when(f.result.get(CaptureResult.CONTROL_AF_MODE)).thenReturn(CaptureResult.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+                 when(f.result.get(CaptureResult.CONTROL_AF_STATE)).thenReturn(CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED);
+@@ -766,6 +806,10 @@ public class M10RShutterMerge169Test {
+             while (!posts.isEmpty()) posts.remove().run();
+             assertTrue(f.gate.hasReadout());
+             assertEquals(reports.toString(),2,callbacks.size());
++            if (loseFirst) {
++                verify(f.meter,times(2)).set(CaptureRequest.CONTROL_AF_REGIONS,regions);
++                verify(f.meter,never()).set(CaptureRequest.CONTROL_AF_TRIGGER,CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
++            }
+             verify(f.meter,times(2)).addTarget(rawSurface);
+             verify(f.meter,never()).addTarget(view);
+             var older = savers.constructed().get(0);
