@@ -1,5 +1,7 @@
 # M10rCamera
 
+The **1.70** test build (29043) adds Low, Standard and High JPEG sharpness and a monochrome viewfinder/JPEG option to the standalone Photo and Motion modes. Both controls are under **Settings → M10-R photo settings**. [Build and verification](experiments/jpeg-controls-170/README.md)
+
 The current M10-R shutter and live-view build is **1.69.13** (29041). An ordinary Auto shot uses the exposure available at the press. The viewfinder follows the newest scene reading during a pan and uses the phone’s physical exposure with highlight protection when at least 4% of the metered area clips. Handset shutter latency and exposure repeatability are awaiting measurement on the Xiaomi 15 Ultra. [Rebuild, verification and handset test](experiments/shutter-16913/README.md)
 
 The 1.69 live-view baseline is **1.69-m10r-shutter-transition-test** (29028). A press while the view is still adjusting takes the fresh shutter measurement, within 1/3 stop. [1.69 build and handset check](experiments/live-view-169/README.md)
