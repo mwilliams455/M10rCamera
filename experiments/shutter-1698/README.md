@@ -20,7 +20,18 @@ The diagnostic writer first opens the sidecar by path. Where Android requires th
 
 All 865 host tests passed. The blocked-writer tests filled both buffer sizes, rejected an additional press, injected a failing write and drained the remaining captures in order. Other cases cover replacement of a camera with live saves, a smaller stream budget, duplicate callbacks, partial DNG writes, and a JPEG failure with a surviving DNG. The twelve RAW normalization and metering comparisons matched their references. The Android package includes the counter in its normal viewfinder layout and passed v2 signature and 16 KiB alignment checks. All 33 native libraries and 280 assets match 1.69.7.
 
-On the 15 Ultra, take six quick 1× photographs with the normal viewfinder visible. The denominator beside Buffer shows the capacity the phone selected. Check the final Saved total against the number of matching JPEG/DNG pairs. The capture JSONs give tap-to-exposure and tap-to-both-files times. Handset timings for this build are pending.
+### Xiaomi 15 Ultra handset result
+
+At 1× in Photo mode the viewfinder showed six available slots. Across two groups, 25 visible shutter activations produced 13 accepted photos. The app reported all 13 JPEG/DNG pairs saved. The first group admitted a seventh photo when its first completed pair freed a slot.
+
+| Group | Visible shutter activations | Final Saved counter | First press to last RAW handoff | Photos in saver at last handoff | Last handoff to all saved |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First | 18 | 7/7 | 7.8 s | 5 | 13.3 s |
+| Second | 7 | 6/6 | 9.3 s | 4 | 10.6 s |
+
+In the second group, all six slots filled about 1.2 s after the first shutter activation. At that point the display still read “In camera 6 · Saving 0”. The sixth RAW reached the writer about 8.1 s later. Across both groups the median interval between successive completed pairs within a group was 2.875 s.
+
+Times come from the shutter animation sampled at 30 Hz and the normal viewfinder counters sampled at 8 Hz. “Saving” includes development and file publication. The matching capture JSONs provide sensor start times and the separate metering, reconstruction, JPEG and DNG timings.
 
 ```sh
 python3 experiments/shutter-1698/prepare.py "$INPUT_APK" "$NEW_ANDROID_PROJECT" --ndk "$ANDROID_NDK_HOME"
