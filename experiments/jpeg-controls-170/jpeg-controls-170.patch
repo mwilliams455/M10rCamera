@@ -1,5 +1,5 @@
 diff --git a/app/build.gradle b/app/build.gradle
-index 94f1e40..e36d824 100644
+index 94f1e40..9adeb28 100644
 --- a/app/build.gradle
 +++ b/app/build.gradle
 @@ -43,7 +43,7 @@ android {
@@ -7,7 +7,7 @@ index 94f1e40..e36d824 100644
          minSdkVersion 26
          targetSdkVersion 35
 -        versionCode 29041
-+        versionCode 29043
++        versionCode 29044
          // WBGUARD160: Leica Auto WB temperature (capped) with the phone white's tint.
          buildConfigField 'boolean', 'M10R_WB_TINT_GUARD160',
                  providers.gradleProperty('m10rWbTintGuard160').getOrElse('true')
@@ -16,7 +16,7 @@ index 94f1e40..e36d824 100644
              abiFilters "arm64-v8a", "armeabi-v7a"
          }
 -        versionName '1.69.13-m10r-live-meter-test'
-+        versionName '1.70-m10r-jpeg-controls'
++        versionName '1.70.1-m10r-jpeg-controls'
          versionProps['VERSION_NAME'] = versionName
          proguardFiles
      }
@@ -677,114 +677,46 @@ index 9a9751f..8961033 100644
              GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
              GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, hTex[0]);
              GLES20.glUniform1f(uCornerRadius, 0f);
-diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/custompreferences/UniversalSeekBarPreference.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/custompreferences/UniversalSeekBarPreference.java
-index 0f3eccc..9a1c240 100644
---- a/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/custompreferences/UniversalSeekBarPreference.java
-+++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/custompreferences/UniversalSeekBarPreference.java
-@@ -42,6 +42,7 @@ public class UniversalSeekBarPreference extends Preference {
-     private static final boolean isLoggingOn = false;
-     /** Sentinel used to detect "nothing persisted yet" without touching the store. */
-     private static final String NOT_PERSISTED = "\u0000__np__";
-+    private final CharSequence[] stepLabels;
-     private final Vibration vibration;
-     private final float mMin, mMax;
-     private final boolean isFloat, showSeekBarValue;
-@@ -57,6 +58,7 @@ public class UniversalSeekBarPreference extends Preference {
-         super(context, attrs, defStyleAttr, defStyleRes);
-         TypedArray a = context.obtainStyledAttributes(
-                 attrs, R.styleable.UniversalSeekBarPreference, defStyleAttr, defStyleRes);
-+        stepLabels = a.getTextArray(R.styleable.UniversalSeekBarPreference_stepLabels);
-         vibration = PhotonCamera.getVibration();
-         mMax = a.getFloat(R.styleable.UniversalSeekBarPreference_maxValue, 100.0f);
-         mMin = a.getFloat(R.styleable.UniversalSeekBarPreference_minValue, 0.0f);
-@@ -102,7 +104,7 @@ public class UniversalSeekBarPreference extends Preference {
-             // The Slider runs in progress-index domain (0..mSeekBarMax), so the
-             // default floating pill would show the raw index. Map it to the
-             // real value, identical to what dragging persists and labels.
--            seekBar.setLabelFormatter(value -> convertToValue(Math.round(value)));
-+            seekBar.setLabelFormatter(value -> labelFor(Math.round(value), convertToValue(Math.round(value))).toString());
-             seekBar.clearOnChangeListeners();
-             seekBar.addOnChangeListener((slider, value, fromUser) -> {
-                 if (fromUser) {
-@@ -116,7 +118,15 @@ public class UniversalSeekBarPreference extends Preference {
-
-         // Add click listener for precise value input on the value text
-         if (seekBarValue != null) {
--            seekBarValue.setOnClickListener(v -> showPreciseValueDialog());
-+            // A translated level name can be longer than the fixed-width numeric field.
-+            android.view.ViewGroup.LayoutParams params = seekBarValue.getLayoutParams();
-+            int width = stepLabels == null ? getContext().getResources().getDimensionPixelSize(
-+                    R.dimen.preference_seekbar_value_text_width) : android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
-+            if (params.width != width) {
-+                params.width = width;
-+                seekBarValue.setLayoutParams(params);
-+            }
-+            seekBarValue.setOnClickListener(stepLabels == null ? v -> showPreciseValueDialog() : null);
-         }
-
-         // Reset button restores the default; visible only when non-default.
-@@ -214,11 +224,15 @@ public class UniversalSeekBarPreference extends Preference {
-         seekBarReset.setVisibility(isDefault ? android.view.View.GONE : android.view.View.VISIBLE);
-     }
-
-+    private CharSequence labelFor(int progress, String value) {
-+        return stepLabels != null && progress >= 0 && progress < stepLabels.length ? stepLabels[progress] : value;
-+    }
-+
-     private void updateLabel(String valueToPersist) {
-         if (seekBarValue != null) {
-             if (showSeekBarValue) {
-                 seekBarValue.setVisibility(View.VISIBLE);
--                seekBarValue.setText(valueToPersist);
-+                seekBarValue.setText(labelFor(seekBarProgress, valueToPersist));
-             } else
-                 seekBarValue.setVisibility(View.GONE);
-         }
-diff --git a/app/src/main/res/values/attrs.xml b/app/src/main/res/values/attrs.xml
-index bef8cab..887737d 100644
---- a/app/src/main/res/values/attrs.xml
-+++ b/app/src/main/res/values/attrs.xml
-@@ -35,6 +35,7 @@
-         <attr name="minValue" format="float"/>
-         <attr name="maxValue" format="float"/>
-         <attr name="stepPerUnit" format="float"/>
-+        <attr name="stepLabels" format="reference"/>
-         <attr name="isFloat" format="boolean"/>
-         <attr name="showSeekBarValue" format="boolean"/>
-     </declare-styleable>
 diff --git a/app/src/main/res/values/m10r_contrast4b.xml b/app/src/main/res/values/m10r_contrast4b.xml
-index ab111c0..4a8b6a3 100644
+index ab111c0..1ed831b 100644
 --- a/app/src/main/res/values/m10r_contrast4b.xml
 +++ b/app/src/main/res/values/m10r_contrast4b.xml
-@@ -3,6 +3,11 @@
+@@ -3,6 +3,18 @@
      <string name="pref_m10r_saturation_key" translatable="false">pref_m10r_saturation</string>
      <string name="pref_m10r_contrast_key" translatable="false">pref_m10r_contrast</string>
      <string name="pref_m10r_contrast_default" translatable="false">standard</string>
 +    <string name="pref_m10r_jpeg_sharpness_key" translatable="false">pref_m10r_jpeg_sharpness</string>
 +    <string name="pref_m10r_jpeg_monochrome_key" translatable="false">pref_m10r_jpeg_monochrome</string>
 +    <string name="m10r_jpeg_sharpness">JPEG sharpness</string>
++    <string name="m10r_jpeg_sharpness_dialog">M10-R sharpness — saved JPEG</string>
++    <!-- Preserve the string values already stored by the 1.70 three-position slider. -->
++    <string-array name="m10r_jpeg_sharpness_values" translatable="false">
++        <item>0</item>
++        <item>1</item>
++        <item>2</item>
++    </string-array>
 +    <string name="m10r_jpeg_monochrome">Monochrome</string>
 +    <string name="m10r_jpeg_monochrome_summary">Black-and-white preview and JPEG. DNG keeps its colour.</string>
      <string name="m10r_photo_settings">M10-R photo settings</string>
      <string name="m10r_contrast">Contrast</string>
      <string-array name="m10r_contrast_entries">
 diff --git a/app/src/main/res/xml/preferences.xml b/app/src/main/res/xml/preferences.xml
-index 320b887..73f8521 100644
+index 320b887..23d0421 100644
 --- a/app/src/main/res/xml/preferences.xml
 +++ b/app/src/main/res/xml/preferences.xml
-@@ -160,8 +160,26 @@
-                 android:entries="@array/m10r_contrast_entries"
-                 android:entryValues="@array/m10r_contrast_values"
+@@ -162,6 +162,26 @@
                  android:defaultValue="@string/pref_m10r_contrast_default"/>
-+        <com.particlesdevs.photoncamera.ui.settings.custompreferences.UniversalSeekBarPreference
-+                android:layout="@layout/preference_seekbar"
+         <ListPreference
+                 android:layout="@layout/preference_with_margin"
 +                android:key="@string/pref_m10r_jpeg_sharpness_key"
 +                android:title="@string/m10r_jpeg_sharpness"
++                android:dialogTitle="@string/m10r_jpeg_sharpness_dialog"
 +                android:icon="@drawable/ic_grain_black_24dp"
++                android:entries="@array/m10r_contrast_entries"
++                android:entryValues="@array/m10r_jpeg_sharpness_values"
 +                android:defaultValue="1"
-+                app:minValue="0"
-+                app:maxValue="2"
-+                app:stepLabels="@array/m10r_contrast_entries"/>
++                android:negativeButtonText="@android:string/cancel"
++                app:useSimpleSummaryProvider="true"/>
 +        <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference
 +                android:layout="@layout/preference_with_margin"
 +                android:key="@string/pref_m10r_jpeg_monochrome_key"
@@ -793,8 +725,8 @@ index 320b887..73f8521 100644
 +                android:icon="@drawable/ic_saturation"
 +                android:disableDependentsState="true"
 +                android:defaultValue="false"/>
-         <ListPreference
-                 android:layout="@layout/preference_with_margin"
++        <ListPreference
++                android:layout="@layout/preference_with_margin"
 +                android:dependency="@string/pref_m10r_jpeg_monochrome_key"
                  android:key="@string/pref_m10r_saturation_key"
                  android:title="@string/saturation"

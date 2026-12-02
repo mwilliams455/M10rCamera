@@ -1,4 +1,4 @@
-"""Reconstruct M10RCam 1.70 from the 1.69.13 standalone main release."""
+"""Reconstruct M10RCam 1.70.1 from the 1.69.13 standalone main release."""
 import argparse
 import os
 from pathlib import Path

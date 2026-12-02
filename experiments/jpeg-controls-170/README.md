@@ -1,6 +1,6 @@
-# M10RCam 1.70 JPEG sharpness and monochrome
+# M10RCam 1.70.1 JPEG sharpness and monochrome
 
-Built from standalone main 1.69.13 at `c4230e7`. In **Settings → M10-R photo settings**, JPEG sharpness has Low, Standard and High steps. Monochrome switches the live image and the saved JPEG to black and white. Colour and Standard sharpness are the defaults.
+Built from standalone main 1.69.13 at `c4230e7`. In **Settings → M10-R photo settings**, tap **JPEG sharpness** to open a single-choice dialog with Low, Standard and High. The row shows the saved setting. In the dialog, tapping a level applies it immediately and Cancel keeps the previous selection. The picker uses the same preference key and values as 1.70, so upgrades keep the saved choice. Monochrome switches the live image and the saved JPEG to black and white. Colour and Standard sharpness are the defaults.
 
 Each Photo or Motion shutter press freezes both choices and the saved colour saturation. Monochrome disables the saturation control and bypasses its colour adjustment. Turning monochrome off restores the saved colour saturation. Contrast remains available in both modes. JPEG EXIF records Soft, Normal or Hard sharpness. The capture sidecar records the selection in `jpegSettings`.
 
@@ -27,7 +27,7 @@ To reproduce the APK source, use the same input APK, SDK and Gradle setup as 1.6
 python3 experiments/jpeg-controls-170/prepare.py "$INPUT_APK" "$NEW_ANDROID_PROJECT" --ndk "$ANDROID_NDK_HOME"
 ```
 
-To reproduce the pixel checks from the repository root, set `MAIN_CPP` and `JPEG_CPP` to the `app/src/main/cpp` directories of reconstructed 1.69.13 and 1.70 trees respectively. Use a Linux JDK with JNI headers.
+To reproduce the pixel checks from the repository root, set `MAIN_CPP` and `JPEG_CPP` to the `app/src/main/cpp` directories of reconstructed 1.69.13 and 1.70.1 trees respectively. Use a Linux JDK with JNI headers.
 
 ```bash
 out=$(mktemp -d)
