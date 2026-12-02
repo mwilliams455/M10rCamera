@@ -1,0 +1,1361 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 9adeb28..09024cd 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -44,5 +44,5 @@ android {
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29044
++        versionCode 29045
+         // WBGUARD160: Leica Auto WB temperature (capped) with the phone white's tint.
+         buildConfigField 'boolean', 'M10R_WB_TINT_GUARD160',
+@@ -84,5 +84,5 @@ android {
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.70.1-m10r-jpeg-controls'
++        versionName '1.71-m10r-drive-mode'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index e09935b..a0a45f0 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -7,4 +7,6 @@ import com.particlesdevs.photoncamera.m10r.M10RPhotoBuffer;
+ import com.particlesdevs.photoncamera.m10r.M10RPhotoPipeline;
+ import com.particlesdevs.photoncamera.m10r.M10RShutterTiming;
++import com.particlesdevs.photoncamera.m10r.M10RDrive;
++import com.particlesdevs.photoncamera.m10r.M10RBracketRequest;
+ /*
+  * Copyright 2020 The Android Open Source Project
+@@ -562,4 +564,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     private volatile boolean m10rReturningToPreview;
+     private long lastFullNoticeNs;
++    public long driveCameraEpoch() { return m10rShot1G.driveEpoch(); }
++    public boolean driveFlashEnabled() { return mFlashSupported && PreferenceKeys.getAeMode() != 1; }
++
+     private final com.particlesdevs.photoncamera.m10r.M10RCaptureLifecycle1G m10rShot1G =
+             new com.particlesdevs.photoncamera.m10r.M10RCaptureLifecycle1G(M10RPhotoBuffer.SHARED);
+@@ -3136,4 +3141,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                                 case PHOTO:
+                                 case MOTION:
++                                    if (captures.get(0).getTag() instanceof com.particlesdevs.photoncamera.m10r.M10RExposureReport1C report
++                                            && report.timing != null && cancelStoppedDrive(m10rShot1G.active(), report.timing.drive)) return;
+                                     stampShutterSubmission(captures.get(0));
+                                     mCaptureSession.captureBurst(captures, CaptureCallback, mBackgroundHandler);
+@@ -3783,5 +3790,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+      */
+     public void takePicture() { takePicture(null); }
+-    public void takePicture(M10RLiveView161.Lock exposureLock) {
++    public void takePicture(M10RLiveView161.Lock exposureLock) { takeDrivePicture(exposureLock, null); }
++    public void takeDrivePicture(M10RLiveView161.Lock exposureLock, M10RDrive.Frame frame) {
+         long actionNs = SystemClock.elapsedRealtimeNanos();
+         long previewNs = System.nanoTime();
+@@ -3804,12 +3812,22 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 manual = IsoExpoSelector.manualViewfinderPair(this);
+         }
+-        takePicture(exposureLock, actionNs, tap, manual, meter == null ? 0 : meter.id);
++        takePicture(exposureLock, actionNs, tap, manual, meter == null ? 0 : meter.id, frame);
+     }
+     private void takePicture(M10RLiveView161.Lock exposureLock, long actionNs,
+-            M10RLiveView161.Tap tap, IsoExpoSelector.ExpoPair manual, long meterAtTap) {
++            M10RLiveView161.Tap tap, IsoExpoSelector.ExpoPair manual, long meterAtTap, M10RDrive.Frame frame) {
+         // Serialize shutter admission with background-meter completion. Otherwise a UI
+         // press can set the queued flag immediately after completion has drained it.
+-        if(CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)&&mBackgroundHandler!=null&&Looper.myLooper()!=mBackgroundHandler.getLooper()){
+-            mBackgroundHandler.post(()->takePicture(exposureLock,actionNs,tap,manual,meterAtTap));return;
++        Handler handler = mBackgroundHandler;
++        if (CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode) && handler != null
++                && Looper.myLooper() != handler.getLooper()) {
++            if (!handler.post(() -> takePicture(exposureLock, actionNs, tap, manual, meterAtTap, frame))
++                    && frame != null) frame.failed();
++            return;
++        }
++        if (frame != null && (!frame.maySubmit() || frame.cameraEpoch != driveCameraEpoch()
++                || !CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)
++                || mBackgroundHandler == null || mCaptureSession == null || mCameraDevice == null || mImageReaderRaw == null)) {
++            frame.failed();
++            return;
+         }
+         if (CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode) && !isZslMode()) {
+@@ -3819,8 +3837,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     || (mImageReaderRaw != null && mImageReaderRaw == m10rRejectedRawReader1C)) {
+                 Log.d(TAG, "M10R shutter: spot WB busy or reader recovering");
+-                showToast("White balance busy; please retry");
++                if (frame != null) frame.busy();
++                else showToast("White balance busy; please retry");
++                return;
++            }
++            if (!m10rShot1G.busy() && (isProcessing || burst)) {
++                if (frame != null) frame.busy();
+                 return;
+             }
+-            if (!m10rShot1G.busy() && (isProcessing || burst)) return;
+             final CameraCaptureSession session = mCaptureSession;
+             final CameraDevice device = mCameraDevice;
+@@ -3831,5 +3853,5 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             final M10RJpegSettings jpegSettings = M10RJpegSettings.current();
+             final String controls = m10rControls1C(contrast);
+-            final M10RShutterTiming timing = new M10RShutterTiming(actionNs, SystemClock.elapsedRealtimeNanos());
++            final M10RShutterTiming timing = new M10RShutterTiming(actionNs, SystemClock.elapsedRealtimeNanos(), frame);
+             if (bufferDepthReader != reader || m10rShot1G.outstanding() == 0 || bufferDepth == 0) {
+                 bufferDepth = M10RPhotoBuffer.depthFor(activity, reader);
+@@ -3838,5 +3860,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             boolean ready = tap != null && tap.selected != null && ordinaryM10RShutter()
+                     && mPendingRawMeteringCallback == null && tap.session == session && controls.equals(tap.controls);
+-            long ticket = m10rShot1G.reserve(bufferDepth, ready, id -> {
++            long ticket = m10rShot1G.reserve(bufferDepth, ready, frame, id -> {
++                if (frame != null && !frame.maySubmit()) {
++                    m10rFinishShot1G(id, null, M10RPhotoBuffer.Outcome.CANCELLED);
++                    return;
++                }
+                 if (device != mCameraDevice || reader != mImageReaderRaw || (!isDualSession && session != mCaptureSession)
+                         || !Objects.equals(physical, physicalID) || captureMode != PhotonCamera.getSettings().selectedMode
+@@ -3851,4 +3877,5 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             });
+             if (ticket == 0) {
++                if (frame != null) { frame.busy(); return; }
+                 Log.d(TAG, "M10R shutter full: " + m10rShot1G.status());
+                 long now = SystemClock.elapsedRealtimeNanos();
+@@ -3974,9 +4001,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             if (!m10rShot1G.finish(ticket, outcome)) return;
+             isProcessing = false;
+-            if (error != null) { burst = false; mState = STATE_PREVIEW; }
++            if (error != null || outcome == M10RPhotoBuffer.Outcome.CANCELLED) { burst = false; mState = STATE_PREVIEW; }
+         }
+         Log.d(TAG, com.particlesdevs.photoncamera.m10r.M10RPhotoRaw1H.REVISION
+                 + " finished #" + ticket + " error=" + error);
+-        if (error == null) cameraEventsListener.onProcessingFinished("M10-R capture complete");
++        if (error == null) cameraEventsListener.onProcessingFinished(
++                outcome == M10RPhotoBuffer.Outcome.CANCELLED ? "Drive stopped" : "M10-R capture complete");
+         else cameraEventsListener.onProcessingError("M10-R: " + error);
+         m10rPostNextPress();
+@@ -4114,8 +4142,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 } finally {
+                     stages.beginFinishing();
++                    if (error != null && timing.drive != null) timing.drive.failed();
+                     m10rReleasePhotograph(ticket, raw, error);
+                 }
+             });
++            if (timing.drive != null) timing.drive.captured();
+         } catch (RuntimeException | OutOfMemoryError e) {
++            if (timing.drive != null) timing.drive.failed();
+             m10rReleasePhotograph(ticket, raw, "Could not start image saving: " + e.getMessage());
+         } finally {
+@@ -5479,4 +5510,14 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     }
+
++    private boolean cancelStoppedDrive(long ticket, M10RDrive.Frame frame) {
++        if (frame == null || frame.maySubmit() && frame.cameraEpoch == driveCameraEpoch()) return false;
++        if (m10rShot1G.owns(ticket)) {
++            if (m10rPhotoRaw1H != null) m10rPhotoRaw1H.discard();
++            m10rRestorePreview1H(mCaptureSession);
++            m10rFinishShot1G(ticket, null, M10RPhotoBuffer.Outcome.CANCELLED);
++        }
++        return true;
++    }
++
+     private void captureStillPicturePrepared1C(
+             com.particlesdevs.photoncamera.m10r.M10RExposureCapture1B.Selection e1c,
+@@ -5487,4 +5528,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         }
+         final long shotTicket1G = singlePhoto1G ? m10rShot1G.active() : 0;
++        M10RDrive.Frame driveFrame = singlePhoto1G ? m10rShot1G.driveFrame(shotTicket1G) : null;
++        if (cancelStoppedDrive(shotTicket1G, driveFrame)) return;
+         if (singlePhoto1G && !m10rShot1G.submitted(shotTicket1G)) return;
+         try {
+@@ -5670,5 +5713,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 for (int i = 0; i < frameCount; i++) {
+                     IsoExpoSelector.setExpo(captureBuilder, i, this);
+-                    times[i] = IsoExpoSelector.lastSelectedExposure;
++                    M10RBracketRequest.apply(captureBuilder, driveFrame, shotCharacteristics3O);
++                    times[i] = driveFrame != null && driveFrame.isBracket()
++                            ? captureBuilder.get(CaptureRequest.SENSOR_EXPOSURE_TIME) : IsoExpoSelector.lastSelectedExposure;
+                     captures.add(captureBuilder.build());
+                     mCaptureRequest = captureBuilder.build();
+@@ -5760,4 +5805,14 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     boolean inputsReady = false;
+                     shotResult1G[0] = result;
++                    if (driveFrame != null) {
++                        try {
++                            CaptureResult sensor = com.particlesdevs.photoncamera.m10r.M10RExposureCamera1C.physical(
++                                    result, shotPhysicalId, session.getDevice().getId());
++                            driveFrame.measured(sensor.get(CaptureResult.SENSOR_EXPOSURE_TIME),
++                                    sensor.get(CaptureResult.SENSOR_SENSITIVITY));
++                        } catch (IllegalArgumentException unavailable) {
++                            Log.d(TAG, "No matching physical exposure result for drive frame: " + unavailable.getMessage());
++                        }
++                    }
+                     if (singlePhoto1G) {
+                         Long timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP);
+@@ -5891,4 +5946,5 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             };
+             //mCaptureSession.setRepeatingBurst(captures, CaptureCallback, null);
++            if (cancelStoppedDrive(shotTicket1G, driveFrame)) return;
+             burst = true;
+             Camera2ApiAutoFix.ApplyBurst();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RBracketRequest.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RBracketRequest.java
+new file mode 100644
+index 0000000..0a8cf45
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RBracketRequest.java
+@@ -0,0 +1,28 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureRequest;
++import android.util.Range;
++
++/** Apply the bracket after the normal camera policy has populated a manual still request. */
++public final class M10RBracketRequest {
++    private M10RBracketRequest() {}
++
++    public static void apply(CaptureRequest.Builder builder, M10RDrive.Frame frame,
++            CameraCharacteristics sensor) {
++        if (frame == null || !frame.isBracket()) return;
++        Range<Long> exposureRange = sensor.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
++        Long maxDuration = sensor.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION);
++        Long centre = builder.get(CaptureRequest.SENSOR_EXPOSURE_TIME);
++        Integer iso = builder.get(CaptureRequest.SENSOR_SENSITIVITY);
++        if (centre == null || iso == null || exposureRange == null)
++            throw new IllegalStateException("Camera did not report a manual bracket exposure");
++        long upper = maxDuration != null && maxDuration > 0
++                ? Math.min(maxDuration, exposureRange.getUpper()) : exposureRange.getUpper();
++        long exposure = frame.bracketExposure(centre, iso, exposureRange.getLower(), upper);
++        builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure);
++        builder.set(CaptureRequest.SENSOR_SENSITIVITY, frame.bracketIso());
++        Long duration = builder.get(CaptureRequest.SENSOR_FRAME_DURATION);
++        if (duration != null && duration < exposure) builder.set(CaptureRequest.SENSOR_FRAME_DURATION, exposure);
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RCaptureLifecycle1G.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RCaptureLifecycle1G.java
+index 724df3a..8ffd3bf 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RCaptureLifecycle1G.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RCaptureLifecycle1G.java
+@@ -19,5 +19,15 @@ public final class M10RCaptureLifecycle1G {
+     // A detached ticket is false while queued and true after its processing starts.
+     private final HashMap<Long, Boolean> saves = new HashMap<>();
+-    private long sequence;
++    // Acquisition owns the frame until RAW handoff. The writer then uses the frame frozen in its timing.
++    private final HashMap<Long, M10RDrive.Frame> driven = new HashMap<>();
++    private long driveEpoch, sequence;
++
++    public synchronized long driveEpoch() { return driveEpoch; }
++    public synchronized M10RDrive.Frame driveFrame(long ticket) { return driven.get(ticket); }
++
++    private void failDrive(long ticket) {
++        M10RDrive.Frame frame = driven.remove(ticket);
++        if (frame != null) frame.failed();
++    }
+     private long active, readout;
+     private String phase = "idle";
+@@ -46,6 +56,11 @@ public final class M10RCaptureLifecycle1G {
+
+     public synchronized long reserve(int capacity, boolean ready, LongConsumer start) {
++        return reserve(capacity, ready, null, start);
++    }
++
++    public synchronized long reserve(int capacity, boolean ready, M10RDrive.Frame frame, LongConsumer start) {
+         if (!buffer.acquire(capacity)) return 0;
+         long ticket = ++sequence;
++        if (frame != null) driven.put(ticket, frame);
+         waiting.addLast(new Press(ticket, ready, () -> start.accept(ticket)));
+         return ticket;
+@@ -78,13 +93,9 @@ public final class M10RCaptureLifecycle1G {
+
+     public synchronized boolean detach(long ticket) {
+-        if (inReadout(ticket)) {
+-            readout = 0;
+-            saves.put(ticket,false);
+-            buffer.handedToWriter();
+-            return true;
+-        }
+-        if (!owns(ticket) || !"saving".equals(phase)) return false;
++        if (inReadout(ticket)) readout = 0;
++        else if (owns(ticket) && "saving".equals(phase)) clearActive();
++        else return false;
+         saves.put(ticket, false);
+-        clearActive();
++        driven.remove(ticket);
+         buffer.handedToWriter();
+         return true;
+@@ -108,4 +119,5 @@ public final class M10RCaptureLifecycle1G {
+     public synchronized int cancelWaiting() {
+         int cancelled = waiting.size();
++        for (Press press : waiting) failDrive(press.ticket);
+         waiting.clear();
+         buffer.complete(M10RPhotoBuffer.Outcome.CANCELLED, cancelled, false, false);
+@@ -142,4 +154,5 @@ public final class M10RCaptureLifecycle1G {
+         else if (owns(ticket)) clearActive();
+         else return false;
++        failDrive(ticket);
+         buffer.complete(outcome, 1, false, false);
+         return true;
+@@ -154,4 +167,5 @@ public final class M10RCaptureLifecycle1G {
+      * until a completed capture has transferred ownership to its saver. */
+     public synchronized void retireCamera() {
++        driveEpoch++;
+         cancelWaiting();
+         if (readout != 0) finish(readout, M10RPhotoBuffer.Outcome.CANCELLED);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDrive.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDrive.java
+new file mode 100644
+index 0000000..bff56dc
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDrive.java
+@@ -0,0 +1,209 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/** One shutter gesture owns one series. State transitions run on the UI scheduler. */
++public final class M10RDrive {
++    public enum Mode {
++        SINGLE, CONTINUOUS_LOW, CONTINUOUS_HIGH, INTERVAL, BRACKET, TIMER_2, TIMER_12;
++
++        public boolean continuous() { return this == CONTINUOUS_LOW || this == CONTINUOUS_HIGH; }
++        public boolean timer() { return this == TIMER_2 || this == TIMER_12; }
++
++        public static Mode parse(String value) {
++            try { return Mode.valueOf(value == null ? "" : value); }
++            catch (IllegalArgumentException e) { return SINGLE; }
++        }
++    }
++
++    public static final class Config {
++        public final Mode mode;
++        public final int count, stepThirds;
++        final long periodMs, delayMs;
++
++        public Config(Mode mode, int intervalFrames, int intervalSeconds, int bracketFrames, int stepThirds) {
++            this.mode = mode;
++            count = mode == Mode.INTERVAL ? Math.max(1, Math.min(9999, intervalFrames))
++                    : mode == Mode.BRACKET ? (bracketFrames == 5 ? 5 : 3) : mode.continuous() ? 0 : 1;
++            this.stepThirds = Math.max(1, Math.min(9, stepThirds));
++            periodMs = mode == Mode.INTERVAL ? 1000L * Math.max(1, Math.min(86400, intervalSeconds))
++                    : mode == Mode.CONTINUOUS_LOW ? 334 : mode == Mode.CONTINUOUS_HIGH ? 223 : 0;
++            delayMs = mode == Mode.TIMER_2 ? 2000 : mode == Mode.TIMER_12 ? 12000 : 0;
++        }
++    }
++
++    public interface Scheduler {
++        long now();
++        void post(Runnable callback, long delayMs);
++    }
++
++    public interface Camera {
++        void take(Frame frame);
++        void status(Mode mode, int completed, int total, long secondsToNext);
++    }
++
++    private static final class Series {
++        final Config config;
++        final long id, cameraEpoch;
++        volatile boolean cancelled, held;
++        int completed, baseIso;
++        long startMs, baseNs;
++
++        Series(Config config, boolean held, long id, long cameraEpoch) {
++            this.config = config;
++            this.held = held;
++            this.id = id;
++            this.cameraEpoch = cameraEpoch;
++        }
++    }
++
++    public final class Frame {
++        private final Series owner;
++        public final int number, offsetThirds;
++        public final long cameraEpoch;
++        private long requestedNs;
++        private boolean limited;
++        private Long actualNs;
++        private Integer actualIso;
++
++        private Frame(Series owner) {
++            this.owner = owner;
++            number = owner.completed + 1;
++            cameraEpoch = owner.cameraEpoch;
++            offsetThirds = isBracket() ? (number - 1 - owner.config.count / 2) * owner.config.stepThirds : 0;
++        }
++
++        public boolean isBracket() { return owner.config.mode == Mode.BRACKET; }
++        public boolean maySubmit() {
++            return !owner.cancelled && (!owner.config.mode.continuous() || number == 1 || owner.held);
++        }
++
++        /** Freeze the metered centre before applying even the first (negative) offset. */
++        public synchronized long bracketExposure(long centreNs, int centreIso, long minNs, long maxNs) {
++            if (centreNs <= 0 || centreIso <= 0 || minNs <= 0 || maxNs < minNs)
++                throw new IllegalArgumentException("Invalid bracket exposure limits");
++            synchronized (owner) {
++                if (owner.baseNs == 0) {
++                    owner.baseNs = centreNs;
++                    owner.baseIso = centreIso;
++                }
++                long target = Math.round(owner.baseNs * Math.pow(2, offsetThirds / 3.0));
++                requestedNs = Math.max(minNs, Math.min(maxNs, target));
++                limited = requestedNs != target;
++                return requestedNs;
++            }
++        }
++
++        public int bracketIso() { synchronized (owner) { return owner.baseIso; } }
++
++        public synchronized void measured(Long exposureNs, Integer iso) {
++            actualNs = exposureNs;
++            actualIso = iso;
++        }
++
++        public synchronized JSONObject diagnostic() throws JSONException {
++            JSONObject result = new JSONObject().put("mode", owner.config.mode.name())
++                    .put("series", owner.id).put("frame", number).put("count", owner.config.count)
++                    .put("actualExposureNs", actualNs == null ? JSONObject.NULL : actualNs)
++                    .put("actualIso", actualIso == null ? JSONObject.NULL : actualIso);
++            if (isBracket()) synchronized (owner) {
++                result.put("offsetEV", offsetThirds / 3.0).put("baseExposureNs", owner.baseNs)
++                        .put("iso", owner.baseIso).put("requestedExposureNs", requestedNs)
++                        .put("atSensorLimit", limited);
++            }
++            return result;
++        }
++
++        /** Camera callbacks may arrive from the camera or file writer thread. */
++        public void busy() { scheduler.post(() -> retry(this), 0); }
++        public void captured() { scheduler.post(() -> complete(this), 0); }
++        public void failed() { scheduler.post(() -> { if (series == owner) cancel(); }, 0); }
++    }
++
++    private final Scheduler scheduler;
++    private final Camera camera;
++    private Series series;
++    private Frame pending;
++    private boolean waiting;
++    private long lastId;
++
++    public M10RDrive(Scheduler scheduler, Camera camera) {
++        this.scheduler = scheduler;
++        this.camera = camera;
++    }
++
++    public void press(Config config, boolean held, long cameraEpoch) {
++        if (series != null && config.mode.continuous() && series.config.mode == config.mode) {
++            if (series.held) return;
++            // A second tap may arrive before the first tap has finished focusing. Leave the
++            // first exposure eligible, then give the new gesture an independent ticket.
++            series = null;
++            pending = null;
++        }
++        if (series != null) {
++            boolean restart = series.config.mode.timer() && waiting;
++            cancel();
++            if (!restart) return;
++        }
++        lastId = Math.max(lastId + 1, scheduler.now());
++        Series next = new Series(config, held, lastId, cameraEpoch);
++        series = next;
++        waitUntil(next, scheduler.now() + config.delayMs);
++    }
++
++    public void release() {
++        Series current = series;
++        if (current == null || !current.config.mode.continuous()) return;
++        current.held = false;
++        // A quick tap retains the first photograph while AF or RAW acquisition is pending.
++        if (current.completed > 0) cancel();
++    }
++
++    public void cancel() {
++        if (series == null) return;
++        series.cancelled = true;
++        series = null;
++        pending = null;
++        waiting = false;
++        camera.status(null, 0, 0, 0);
++    }
++
++    private void waitUntil(Series current, long due) {
++        if (series != current) return;
++        long remaining = Math.max(0, due - scheduler.now());
++        waiting = remaining > 0;
++        camera.status(current.config.mode, current.completed, current.config.count, (remaining + 999) / 1000);
++        if (waiting) {
++            long nextTick = (remaining - 1) % 1000 + 1;
++            scheduler.post(() -> waitUntil(current, due), nextTick);
++        } else {
++            pending = new Frame(current);
++            request(pending);
++        }
++    }
++
++    private void request(Frame frame) {
++        if (pending != frame || !frame.maySubmit()) return;
++        frame.owner.startMs = scheduler.now();
++        camera.take(frame);
++    }
++
++    private void retry(Frame frame) {
++        if (pending != frame) return;
++        if (frame.owner.config.mode.continuous() && !frame.owner.held) { cancel(); return; }
++        scheduler.post(() -> request(frame), 100);
++    }
++
++    private void complete(Frame frame) {
++        if (pending != frame) return;
++        Series current = frame.owner;
++        pending = null;
++        current.completed++;
++        if (current.completed == current.config.count || current.config.mode.continuous() && !current.held) {
++            cancel();
++            return;
++        }
++        waitUntil(current, Math.max(scheduler.now(), current.startMs + current.config.periodMs));
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDrivePreferences.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDrivePreferences.java
+new file mode 100644
+index 0000000..92db5f5
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDrivePreferences.java
+@@ -0,0 +1,38 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++import androidx.preference.PreferenceManager;
++
++/** Shared by the settings screen and the viewfinder. All values are stored as strings. */
++public final class M10RDrivePreferences {
++    public static final String MODE = "pref_m10r_drive_mode";
++    public static final String INTERVAL_FRAMES = "pref_m10r_interval_frames";
++    public static final String INTERVAL_SECONDS = "pref_m10r_interval_seconds";
++    public static final String BRACKET_FRAMES = "pref_m10r_bracket_frames";
++    public static final String BRACKET_STEP = "pref_m10r_bracket_step";
++    private M10RDrivePreferences() {}
++
++    private static SharedPreferences prefs(Context context) {
++        return PreferenceManager.getDefaultSharedPreferences(context);
++    }
++
++    public static M10RDrive.Mode mode(Context context) {
++        return M10RDrive.Mode.parse(prefs(context).getString(MODE, "SINGLE"));
++    }
++
++    public static void setMode(Context context, M10RDrive.Mode mode) {
++        prefs(context).edit().putString(MODE, mode.name()).apply();
++    }
++
++    public static M10RDrive.Config read(Context context) {
++        SharedPreferences p = prefs(context);
++        return new M10RDrive.Config(mode(context), number(p, INTERVAL_FRAMES, 10),
++                number(p, INTERVAL_SECONDS, 5), number(p, BRACKET_FRAMES, 3), number(p, BRACKET_STEP, 3));
++    }
++
++    private static int number(SharedPreferences p, String key, int fallback) {
++        try { return Integer.parseInt(p.getString(key, Integer.toString(fallback))); }
++        catch (NumberFormatException e) { return fallback; }
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RShutterTiming.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RShutterTiming.java
+index ef2b82a..3b38a46 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RShutterTiming.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RShutterTiming.java
+@@ -8,4 +8,5 @@ import org.json.JSONObject;
+ public final class M10RShutterTiming {
+     public final long actionNs;
++    public final M10RDrive.Frame drive;
+     private final long admittedNs;
+     private long focusReadyNs, foregroundMeterNs, submittedNs, callbackNs, exposureNs;
+@@ -46,4 +47,9 @@ public final class M10RShutterTiming {
+
+     public M10RShutterTiming(long actionNs, long admittedNs) {
++        this(actionNs, admittedNs, null);
++    }
++
++    public M10RShutterTiming(long actionNs, long admittedNs, M10RDrive.Frame drive) {
++        this.drive = drive;
+         this.actionNs = actionNs;
+         this.admittedNs = admittedNs;
+@@ -87,4 +93,5 @@ public final class M10RShutterTiming {
+                 .put("realtimeSensorClock", realtimeSensor)
+                 .put("steadyDecision1693", steadyDecision);
++        if (drive != null) result.put("driveMode", drive.diagnostic());
+         if (openingMeterStatus != null) {
+             result.put("openingMeter1694", new JSONObject().put("id", openingMeterId)
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+index 7043ea0..db5e684 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+@@ -1,4 +1,6 @@
+ package com.particlesdevs.photoncamera.settings;
+
++import com.particlesdevs.photoncamera.m10r.M10RDrivePreferences;
++
+ import android.app.Activity;
+ import android.content.Context;
+@@ -54,4 +56,9 @@ public class PreferenceKeys {
+         COMMON_KEYS.add(Key.KEY_M10R_CONTRAST.mValue);
+         COMMON_KEYS.add(Key.KEY_M10R_SATURATION.mValue);
++        COMMON_KEYS.add(M10RDrivePreferences.MODE);
++        COMMON_KEYS.add(M10RDrivePreferences.INTERVAL_FRAMES);
++        COMMON_KEYS.add(M10RDrivePreferences.INTERVAL_SECONDS);
++        COMMON_KEYS.add(M10RDrivePreferences.BRACKET_FRAMES);
++        COMMON_KEYS.add(M10RDrivePreferences.BRACKET_STEP);
+         COMMON_KEYS.add(Key.KEY_M10R_JPEG_SHARPNESS.mValue);
+         COMMON_KEYS.add(Key.KEY_M10R_JPEG_MONOCHROME.mValue);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraActivity.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraActivity.java
+index 33324a9..17bc34e 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraActivity.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraActivity.java
+@@ -383,4 +383,9 @@ public class CameraActivity extends BaseActivity {
+         int action = event.getAction();
+         int keyCode = event.getKeyCode();
++        if (keyCode == KeyEvent.KEYCODE_CAMERA || keyCode == KeyEvent.KEYCODE_VOLUME_UP
++                || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
++            Fragment fragment = getSupportFragmentManager().findFragmentById(R.id.container);
++            if (fragment instanceof CameraFragment && ((CameraFragment) fragment).dispatchDriveKey(event)) return true;
++        }
+         switch (keyCode) {
+             case KeyEvent.KEYCODE_FOCUS:
+@@ -414,5 +419,9 @@ public class CameraActivity extends BaseActivity {
+     public void onWindowFocusChanged(boolean hasFocus) {
+         super.onWindowFocusChanged(hasFocus);
+-        if (!hasFocus) M10RLiveView161.releaseButtons();
++        if (!hasFocus) {
++            M10RLiveView161.releaseButtons();
++            Fragment fragment = getSupportFragmentManager().findFragmentById(R.id.container);
++            if (fragment instanceof CameraFragment) ((CameraFragment) fragment).releaseDriveKey();
++        }
+         if (hasFocus) {
+             hideSystemUI();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+index 31efa2a..7d60a00 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+@@ -376,4 +376,5 @@ public class CameraFragment extends Fragment {
+         this.mCameraUIView = new CameraUIViewImpl(this);
+         this.mCameraUIEventsListener = new CameraUIController(this);
++        mCameraUIEventsListener.drive.attachShutter(view.findViewById(R.id.shutter_button));
+         this.mCameraUIView.setCameraUIEventsListener(mCameraUIEventsListener);
+         this.captureController = new CaptureController(activity, processExecutorService, new CameraEventsListenerImpl());
+@@ -530,4 +531,5 @@ public class CameraFragment extends Fragment {
+         super.onResume();
+         M10RLiveView161.load(requireContext());
++        mCameraUIEventsListener.drive.refreshButton(CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode));
+         updateSettingsBar();
+         lensZoomBarController.applyPosition(PreferenceKeys.getLensBarPosition(), true);
+@@ -582,4 +584,5 @@ public class CameraFragment extends Fragment {
+     @Override
+     public void onPause() {
++        mCameraUIEventsListener.onPause();
+         M10RLiveView161.releaseButtons();
+         PhotonCamera.getGravity().unregister();
+@@ -592,5 +595,4 @@ public class CameraFragment extends Fragment {
+ //        stopBackgroundThread();
+         cameraFragmentViewModel.onPause();
+-        mCameraUIEventsListener.onPause();
+         if (lensZoomBarController != null) lensZoomBarController.onPause();
+         auxButtonsViewModel.setAuxButtonListener(null);
+@@ -1712,4 +1714,12 @@ public class CameraFragment extends Fragment {
+     }
+
++    boolean dispatchDriveKey(android.view.KeyEvent event) {
++        return mCameraUIEventsListener != null && mCameraUIEventsListener.drive.key(event);
++    }
++
++    void releaseDriveKey() {
++        if (mCameraUIEventsListener != null) mCameraUIEventsListener.drive.focusLost();
++    }
++
+     public void launchSettings() {
+         if (secureSession) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraUIController.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraUIController.java
+index 3152d41..e6112c2 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraUIController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraUIController.java
+@@ -35,4 +35,5 @@ final class CameraUIController implements CameraUIEventsListener,
+     private static final String TAG = "CameraUIController";
+     private final CameraFragment cameraFragment;
++    final M10RDriveControl drive;
+     private CountDownTimer countdownTimer;
+     private View shutterButton;
+@@ -40,4 +41,5 @@ final class CameraUIController implements CameraUIEventsListener,
+     public CameraUIController(CameraFragment cameraFragment) {
+         this.cameraFragment = cameraFragment;
++        drive = new M10RDriveControl(cameraFragment);
+     }
+
+@@ -51,4 +53,6 @@ final class CameraUIController implements CameraUIEventsListener,
+                     case PHOTO:
+                     case MOTION:
++                        drive.press(false);
++                        break;
+                     case NIGHT:
+                         if (view.isHovered()) resetTimer();
+@@ -81,4 +85,5 @@ final class CameraUIController implements CameraUIEventsListener,
+                 break;
+             case R.id.settings_button:
++                drive.cancel();
+                 cameraFragment.launchSettings();
+                 break;
+@@ -145,4 +150,8 @@ final class CameraUIController implements CameraUIEventsListener,
+
+             case R.id.countdown_timer_button:
++                if (CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)) {
++                    drive.select(view);
++                    break;
++                }
+                 PreferenceKeys.setCountdownTimerIndex((PreferenceKeys.getCountdownTimerIndex() + 1) % view.getResources().getIntArray(R.array.countdowntimer_entryvalues).length);
+                 ((TimerButton) view).setTimerIconState(PreferenceKeys.getCountdownTimerIndex());
+@@ -169,4 +178,5 @@ final class CameraUIController implements CameraUIEventsListener,
+
+     private void resetTimer() {
++        drive.cancel();
+         if (this.countdownTimer != null) this.countdownTimer.cancel();
+         if (this.shutterButton != null) this.shutterButton.setHovered(false);
+@@ -195,4 +205,5 @@ final class CameraUIController implements CameraUIEventsListener,
+     @Override
+     public void onCameraModeChanged(CameraMode cameraMode) {
++        drive.refreshButton(CameraMode.usesM10RStillPipeline(cameraMode));
+         PreferenceKeys.setCameraModeOrdinal(cameraMode.ordinal());
+         Log.d(TAG, "onCameraModeChanged() called with: cameraMode = [" + cameraMode + "]");
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraUIViewImpl.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraUIViewImpl.java
+index 3d9b850..7c2bb99 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraUIViewImpl.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraUIViewImpl.java
+@@ -466,9 +466,9 @@ public class CameraUIViewImpl implements CameraUIView {
+             cameraFragment.cameraFragmentBinding.settingsBar.setChildVisibility(R.id.eis_entry_layout, View.VISIBLE);
+             cameraFragment.cameraFragmentBinding.settingsBar.setChildVisibility(R.id.fps_entry_layout, View.VISIBLE);
+-            cameraFragment.cameraFragmentBinding.settingsBar.setChildVisibility(R.id.timer_entry_layout, View.VISIBLE);
++            cameraFragment.cameraFragmentBinding.settingsBar.setChildVisibility(R.id.timer_entry_layout, View.GONE);
+             cameraFragment.cameraFragmentBinding.settingsBar.setChildVisibility(R.id.hdrx_entry_layout, View.GONE);
+             cameraFragment.cameraFragmentBinding.settingsBar.setChildVisibility(R.id.saveraw_entry_layout, View.VISIBLE);
+             cameraFragment.cameraFragmentBinding.settingsBar.setChildVisibility(R.id.batterysaver_entry_layout, View.VISIBLE);
+-            cameraFragment.cameraFragmentBinding.settingsBar.setChildVisibility(R.id.bracketing_entry_layout, View.VISIBLE);
++            cameraFragment.cameraFragmentBinding.settingsBar.setChildVisibility(R.id.bracketing_entry_layout, View.GONE);
+             cameraFragment.cameraFragmentBinding.settingsBar.setChildVisibility(R.id.quad_entry_layout, enableQuadRes ? View.VISIBLE : View.GONE);
+             mShutterButton.setBackground(mShutterMorph);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M10RDriveControl.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M10RDriveControl.java
+new file mode 100644
+index 0000000..189c0ae
+--- /dev/null
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M10RDriveControl.java
+@@ -0,0 +1,157 @@
++package com.particlesdevs.photoncamera.ui.camera;
++
++import android.os.Handler;
++import android.os.Looper;
++import android.os.SystemClock;
++import android.view.KeyEvent;
++import android.view.MotionEvent;
++import android.view.View;
++import android.view.accessibility.AccessibilityEvent;
++import android.widget.TextView;
++import androidx.appcompat.app.AlertDialog;
++
++import com.particlesdevs.photoncamera.R;
++import com.particlesdevs.photoncamera.api.CameraMode;
++import com.particlesdevs.photoncamera.app.PhotonCamera;
++import com.particlesdevs.photoncamera.m10r.M10RDrive;
++import com.particlesdevs.photoncamera.m10r.M10RDrivePreferences;
++import com.particlesdevs.photoncamera.m10r.M10RLiveView161;
++
++/** Viewfinder controls for single-frame M10-R Photo and Motion. */
++final class M10RDriveControl implements M10RDrive.Camera {
++    private final CameraFragment fragment;
++    private final M10RDrive drive;
++    private View shutter;
++    private int pointer = -1, key = KeyEvent.KEYCODE_UNKNOWN;
++
++    M10RDriveControl(CameraFragment fragment) {
++        this.fragment = fragment;
++        Handler ui = new Handler(Looper.getMainLooper());
++        drive = new M10RDrive(new M10RDrive.Scheduler() {
++            public long now() { return SystemClock.elapsedRealtime(); }
++            public void post(Runnable r, long delayMs) { ui.postDelayed(r, delayMs); }
++        }, this);
++    }
++
++    void attachShutter(View view) {
++        shutter = view;
++        shutter.setOnTouchListener(this::touch);
++    }
++
++    private boolean enabled() {
++        return CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode);
++    }
++
++    void press(boolean held) {
++        if (fragment.captureController == null) return;
++        M10RDrive.Config config = M10RDrivePreferences.read(fragment.requireContext());
++        if (config.mode == M10RDrive.Mode.SINGLE) {
++            M10RLiveView161.Lock lock = M10RLiveView161.lock(System.nanoTime());
++            fragment.captureController.takePicture(lock);
++        } else {
++            drive.press(config, held && !fragment.captureController.driveFlashEnabled(),
++                    fragment.captureController.driveCameraEpoch());
++        }
++    }
++
++    private boolean touch(View v, MotionEvent event) {
++        int action = event.getActionMasked();
++        if (action == MotionEvent.ACTION_DOWN) {
++            if (!enabled() || !M10RDrivePreferences.mode(v.getContext()).continuous()) return false;
++            pointer = event.getPointerId(0);
++            v.setPressed(true);
++            press(true);
++        } else if (pointer == -1) {
++            return false;
++        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP
++                && event.getPointerId(event.getActionIndex()) == pointer) {
++            pointer = -1;
++            v.setPressed(false);
++            drive.release();
++            v.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_CLICKED);
++        } else if (action == MotionEvent.ACTION_CANCEL) {
++            cancel();
++        }
++        return true;
++    }
++
++    boolean key(KeyEvent event) {
++        if (!enabled()) return false;
++        int code = event.getKeyCode();
++        if (shutter == null || !shutter.isShown() || !shutter.isEnabled()) return false;
++        if (event.isCanceled()) {
++            if (key == code) cancel();
++        } else if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0
++                && key == KeyEvent.KEYCODE_UNKNOWN) {
++            key = code;
++            press(true);
++        } else if (event.getAction() == KeyEvent.ACTION_UP && key == code) {
++            key = KeyEvent.KEYCODE_UNKNOWN;
++            drive.release();
++        }
++        return true;
++    }
++
++    void focusLost() {
++        key = KeyEvent.KEYCODE_UNKNOWN;
++        if (pointer != -1) shutter.setPressed(false);
++        pointer = -1;
++        drive.release();
++    }
++
++    void cancel() {
++        focusLost();
++        drive.cancel();
++    }
++
++    void select(View anchor) {
++        cancel();
++        String[] labels = anchor.getResources().getStringArray(R.array.m10r_drive_entries);
++        String[] values = anchor.getResources().getStringArray(R.array.m10r_drive_values);
++        int selected = java.util.Arrays.asList(values).indexOf(M10RDrivePreferences.mode(anchor.getContext()).name());
++        new AlertDialog.Builder(anchor.getContext())
++                .setTitle(R.string.m10r_drive_mode)
++                .setSingleChoiceItems(labels, selected, (dialog, which) -> {
++                    M10RDrivePreferences.setMode(anchor.getContext(), M10RDrive.Mode.parse(values[which]));
++                    refreshButton(true);
++                    dialog.dismiss();
++                })
++                .setNeutralButton(R.string.m10r_drive_settings, (dialog, which) -> fragment.launchSettings())
++                .setNegativeButton(android.R.string.cancel, null).show();
++    }
++
++    void refreshButton(boolean photo) {
++        View button = fragment.cameraFragmentBinding.layoutTopbar.countdownTimerButton;
++        if (!photo) {
++            button.setBackgroundResource(R.drawable.ic_timer);
++            button.setContentDescription(fragment.getString(R.string.countdown_timer));
++            return;
++        }
++        M10RDrive.Mode mode = M10RDrivePreferences.mode(button.getContext());
++        String[] values = button.getResources().getStringArray(R.array.m10r_drive_values);
++        String[] names = button.getResources().getStringArray(R.array.m10r_drive_entries);
++        int index = java.util.Arrays.asList(values).indexOf(mode.name());
++        button.setContentDescription(fragment.getString(R.string.m10r_drive_button, names[index]));
++        button.setBackgroundResource(mode == M10RDrive.Mode.BRACKET ? R.drawable.ic_exposure
++                : R.drawable.ic_burst_mode_black_24dp);
++    }
++
++    public void take(M10RDrive.Frame frame) {
++        if (!enabled() || fragment.captureController == null) { frame.failed(); return; }
++        // Sample AE-L and the live meter at release time, including after a timer expires.
++        fragment.captureController.takeDrivePicture(M10RLiveView161.lock(System.nanoTime()), frame);
++    }
++
++    public void status(M10RDrive.Mode mode, int completed, int total, long seconds) {
++        View root = fragment.getView();
++        if (root == null) return;
++        TextView v = root.findViewById(R.id.m10r_drive_progress);
++        if (mode == null) { v.setVisibility(View.GONE); return; }
++        String label = mode.timer() ? fragment.getString(R.string.m10r_drive_delay, seconds)
++                : total == 0 ? Integer.toString(completed)
++                : seconds == 0 ? fragment.getString(R.string.m10r_drive_progress, completed, total)
++                : fragment.getString(R.string.m10r_drive_interval_progress, completed, total, seconds);
++        v.setText(label);
++        v.setVisibility(View.VISIBLE);
++    }
++}
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/SettingsActivity.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/SettingsActivity.java
+index 1c65745..a92b8f8 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/SettingsActivity.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/settings/SettingsActivity.java
+@@ -1,4 +1,8 @@
+ package com.particlesdevs.photoncamera.ui.settings;
+
++import com.particlesdevs.photoncamera.m10r.M10RDrive;
++import com.particlesdevs.photoncamera.m10r.M10RDrivePreferences;
++import androidx.preference.EditTextPreference;
++
+ import android.app.Activity;
+ import android.app.ActivityOptions;
+@@ -180,7 +184,37 @@ public class SettingsActivity extends BaseActivity implements PreferenceFragment
+         private String viewfinderBackgroundBefore;
+
++        private void configureDriveNumber(String key, int maximum) {
++            EditTextPreference p = findPreference(key);
++            if (p == null) return;
++            p.setOnBindEditTextListener(input -> {
++                input.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
++                input.selectAll();
++            });
++            p.setOnPreferenceChangeListener((pref, value) -> {
++                try {
++                    int n = Integer.parseInt(value.toString());
++                    if (n >= 1 && n <= maximum) return true;
++                } catch (NumberFormatException ignored) { }
++                android.widget.Toast.makeText(requireContext(), getString(R.string.m10r_drive_limit, maximum),
++                        android.widget.Toast.LENGTH_SHORT).show();
++                return false;
++            });
++        }
++
++        private void updateDriveOptions() {
++            if (findPreference(M10RDrivePreferences.MODE) == null) return;
++            M10RDrive.Mode mode = M10RDrivePreferences.mode(requireContext());
++            findPreference(M10RDrivePreferences.INTERVAL_FRAMES).setVisible(mode == M10RDrive.Mode.INTERVAL);
++            findPreference(M10RDrivePreferences.INTERVAL_SECONDS).setVisible(mode == M10RDrive.Mode.INTERVAL);
++            findPreference(M10RDrivePreferences.BRACKET_FRAMES).setVisible(mode == M10RDrive.Mode.BRACKET);
++            findPreference(M10RDrivePreferences.BRACKET_STEP).setVisible(mode == M10RDrive.Mode.BRACKET);
++        }
++
+         @Override
+         public void onCreatePreferences(Bundle savedInstanceState, String rootKey) {
+             setPreferencesFromResource(R.xml.preferences, rootKey);
++            configureDriveNumber(M10RDrivePreferences.INTERVAL_FRAMES, 9999);
++            configureDriveNumber(M10RDrivePreferences.INTERVAL_SECONDS, 86400);
++            updateDriveOptions();
+         }
+
+@@ -744 +778,2 @@ public class SettingsActivity extends BaseActivity implements PreferenceFragment
++            if (key.equals(M10RDrivePreferences.MODE)) updateDriveOptions();
+             Log.d("SettingsFragment", "onSharedPreferenceChanged: key=" + key);
+diff --git a/app/src/main/res/layout/layout_main_viewfinder.xml b/app/src/main/res/layout/layout_main_viewfinder.xml
+index 50c0916..291a783 100644
+--- a/app/src/main/res/layout/layout_main_viewfinder.xml
++++ b/app/src/main/res/layout/layout_main_viewfinder.xml
+@@ -154,4 +154,16 @@
+                 android:visibility="visible"
+                 android:layout_gravity="center" />
++        <TextView
++                android:id="@+id/m10r_drive_progress"
++                android:layout_width="wrap_content"
++                android:layout_height="wrap_content"
++                android:layout_gravity="top|end"
++                android:layout_margin="12dp"
++                android:background="#B0000000"
++                android:paddingHorizontal="8dp"
++                android:paddingVertical="4dp"
++                android:textColor="@android:color/white"
++                android:textSize="16sp"
++                android:visibility="gone" />
+     </FrameLayout>
+ </layout>
+\ No newline at end of file
+diff --git a/app/src/main/res/values/m10r_drive.xml b/app/src/main/res/values/m10r_drive.xml
+new file mode 100644
+index 0000000..cefc56b
+--- /dev/null
++++ b/app/src/main/res/values/m10r_drive.xml
+@@ -0,0 +1,31 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="m10r_drive_mode">Drive mode</string>
++    <string name="m10r_drive_settings">Settings</string>
++    <string name="m10r_drive_frames">Interval frames</string>
++    <string name="m10r_drive_period">Interval between shots (seconds)</string>
++    <string name="m10r_drive_bracket_frames">Bracketing frames</string>
++    <string name="m10r_drive_step">Bracketing step</string>
++    <string name="m10r_drive_limit">Enter a whole number from 1 to %1$d.</string>
++    <string name="m10r_drive_button">Drive mode, %1$s</string>
++    <string name="m10r_drive_delay">%1$d s</string>
++    <string name="m10r_drive_progress">%1$d / %2$d</string>
++    <string name="m10r_drive_interval_progress">%1$d / %2$d · %3$d s</string>
++    <string-array name="m10r_drive_entries">
++        <item>Single</item><item>Continuous low speed</item><item>Continuous high speed</item>
++        <item>Interval</item><item>Exposure bracketing</item><item>Self-timer 2 s</item><item>Self-timer 12 s</item>
++    </string-array>
++    <string-array name="m10r_drive_values" translatable="false">
++        <item>SINGLE</item><item>CONTINUOUS_LOW</item><item>CONTINUOUS_HIGH</item>
++        <item>INTERVAL</item><item>BRACKET</item><item>TIMER_2</item><item>TIMER_12</item>
++    </string-array>
++    <string-array name="m10r_bracket_frames" translatable="false"><item>3</item><item>5</item></string-array>
++    <string-array name="m10r_bracket_steps">
++        <item>⅓ EV</item><item>⅔ EV</item><item>1 EV</item><item>1⅓ EV</item><item>1⅔ EV</item>
++        <item>2 EV</item><item>2⅓ EV</item><item>2⅔ EV</item><item>3 EV</item>
++    </string-array>
++    <string-array name="m10r_bracket_thirds" translatable="false">
++        <item>1</item><item>2</item><item>3</item><item>4</item><item>5</item><item>6</item>
++        <item>7</item><item>8</item><item>9</item>
++    </string-array>
++</resources>
+diff --git a/app/src/main/res/xml/preferences.xml b/app/src/main/res/xml/preferences.xml
+index 23d0421..43a894b 100644
+--- a/app/src/main/res/xml/preferences.xml
++++ b/app/src/main/res/xml/preferences.xml
+@@ -152,4 +152,48 @@
+             android:key="pref_category_m10r_photo"
+             android:title="@string/m10r_photo_settings">
++        <ListPreference
++                android:layout="@layout/preference_with_margin"
++                android:key="pref_m10r_drive_mode"
++                android:title="@string/m10r_drive_mode"
++                android:icon="@drawable/ic_burst_mode_black_24dp"
++                android:defaultValue="SINGLE"
++                android:entries="@array/m10r_drive_entries"
++                android:entryValues="@array/m10r_drive_values"
++                android:negativeButtonText="@android:string/cancel"
++                app:useSimpleSummaryProvider="true"/>
++        <EditTextPreference
++                android:layout="@layout/preference_with_margin"
++                android:key="pref_m10r_interval_frames"
++                android:title="@string/m10r_drive_frames"
++                android:icon="@drawable/ic_burst_mode_black_24dp"
++                android:defaultValue="10"
++                app:useSimpleSummaryProvider="true"/>
++        <EditTextPreference
++                android:layout="@layout/preference_with_margin"
++                android:key="pref_m10r_interval_seconds"
++                android:title="@string/m10r_drive_period"
++                android:icon="@drawable/ic_burst_mode_black_24dp"
++                android:defaultValue="5"
++                app:useSimpleSummaryProvider="true"/>
++        <ListPreference
++                android:layout="@layout/preference_with_margin"
++                android:key="pref_m10r_bracket_frames"
++                android:title="@string/m10r_drive_bracket_frames"
++                android:icon="@drawable/ic_burst_mode_black_24dp"
++                android:defaultValue="3"
++                android:entries="@array/m10r_bracket_frames"
++                android:entryValues="@array/m10r_bracket_frames"
++                android:negativeButtonText="@android:string/cancel"
++                app:useSimpleSummaryProvider="true"/>
++        <ListPreference
++                android:layout="@layout/preference_with_margin"
++                android:key="pref_m10r_bracket_step"
++                android:title="@string/m10r_drive_step"
++                android:icon="@drawable/ic_burst_mode_black_24dp"
++                android:defaultValue="3"
++                android:entries="@array/m10r_bracket_steps"
++                android:entryValues="@array/m10r_bracket_thirds"
++                android:negativeButtonText="@android:string/cancel"
++                app:useSimpleSummaryProvider="true"/>
+         <ListPreference
+                 android:layout="@layout/preference_with_margin"
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDriveTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDriveTest.java
+new file mode 100644
+index 0000000..df23d1e
+--- /dev/null
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDriveTest.java
+@@ -0,0 +1,290 @@
++package com.particlesdevs.photoncamera.m10r;
++
++import android.hardware.camera2.CameraCharacteristics;
++import android.hardware.camera2.CaptureRequest;
++import android.util.Range;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.List;
++import java.util.PriorityQueue;
++import org.junit.Test;
++import static org.junit.Assert.*;
++import static org.mockito.Mockito.*;
++
++public class M10RDriveTest implements M10RDrive.Scheduler, M10RDrive.Camera {
++    @org.junit.BeforeClass public static void distinctCameraKeys() throws Exception {
++        M10RCaptureMeterReference1ITest.keys();
++    }
++    @org.junit.AfterClass public static void restoreCameraKeys() throws Exception {
++        M10RCaptureMeterReference1ITest.restoreKeys();
++    }
++
++    private static final class Event {
++        final long due;
++        final Runnable run;
++        Event(long due, Runnable run) { this.due = due; this.run = run; }
++    }
++    private final PriorityQueue<Event> events = new PriorityQueue<>(Comparator.comparingLong(e -> e.due));
++    private final List<M10RDrive.Frame> frames = new ArrayList<>();
++    private final M10RDrive drive = new M10RDrive(this, this);
++    private long clock = 10000, remaining;
++    private M10RDrive.Mode visibleMode;
++    private int completed;
++
++    public long now() { return clock; }
++    public void post(Runnable task, long delay) { events.add(new Event(clock + delay, task)); }
++    public void take(M10RDrive.Frame frame) { frames.add(frame); }
++    public void status(M10RDrive.Mode mode, int complete, int total, long seconds) {
++        visibleMode = mode;
++        completed = complete;
++        remaining = seconds;
++    }
++
++    private void advance(long ms) {
++        long end = clock + ms;
++        while (!events.isEmpty() && events.peek().due <= end) {
++            Event e = events.remove();
++            clock = e.due;
++            e.run.run();
++        }
++        clock = end;
++    }
++
++    private void press(M10RDrive.Mode mode, boolean held) {
++        drive.press(new M10RDrive.Config(mode, 3, 2, 5, 3), held, 17);
++    }
++
++    private M10RDrive.Frame last() { return frames.get(frames.size() - 1); }
++    private void capture() { last().captured(); advance(0); }
++
++    @Test public void lowAndHighArePacedFromAdmissionWithoutBankingFrames() {
++        int[] periods = {334, 223};
++        M10RDrive.Mode[] modes = {M10RDrive.Mode.CONTINUOUS_LOW, M10RDrive.Mode.CONTINUOUS_HIGH};
++        for (int i = 0; i < modes.length; i++) {
++            frames.clear();
++            press(modes[i], true);
++            capture();
++            advance(periods[i] - 1);
++            assertEquals(1, frames.size());
++            advance(1);
++            assertEquals(2, frames.size());
++            advance(1000);
++            assertEquals(2, frames.size());
++            capture();
++            assertEquals(3, frames.size());
++            capture();
++            advance(periods[i] - 1);
++            assertEquals(3, frames.size());
++            drive.release();
++            advance(1000);
++            assertEquals(3, frames.size());
++        }
++    }
++
++    @Test public void quickTapKeepsFirstShotButReleaseInvalidatesAnUnsubmittedRepeat() {
++        press(M10RDrive.Mode.CONTINUOUS_HIGH, true);
++        drive.release();
++        assertTrue(last().maySubmit());
++        capture();
++        advance(1000);
++        assertEquals(1, frames.size());
++
++        press(M10RDrive.Mode.CONTINUOUS_HIGH, true);
++        capture();
++        advance(223);
++        M10RDrive.Frame second = last();
++        assertEquals(2, second.number);
++        drive.release();
++        assertFalse(second.maySubmit());
++        second.captured();
++        advance(1000);
++        assertEquals(3, frames.size());
++    }
++
++    @Test public void aSecondTapDuringTheFirstAutofocusRetainsBothPhotographs() {
++        press(M10RDrive.Mode.CONTINUOUS_LOW, true);
++        M10RDrive.Frame first = last();
++        drive.release();
++        press(M10RDrive.Mode.CONTINUOUS_LOW, true);
++        M10RDrive.Frame next = last();
++        assertNotSame(first, next);
++        assertTrue(first.maySubmit());
++        drive.release();
++        first.captured();
++        next.captured();
++        advance(2000);
++        assertEquals(2, frames.size());
++        assertNull(visibleMode);
++    }
++
++    @Test public void fullBufferRetriesSameFrameAndReleaseStopsRetries() {
++        press(M10RDrive.Mode.CONTINUOUS_LOW, true);
++        M10RDrive.Frame first = last();
++        first.busy();
++        advance(99);
++        assertEquals(1, frames.size());
++        advance(1);
++        assertSame(first, last());
++        capture();
++        advance(334);
++        last().busy();
++        advance(0);
++        drive.release();
++        advance(3000);
++        assertEquals(3, frames.size());
++    }
++
++    @Test public void singleAccessibleClickInContinuousModeCapturesOnce() {
++        press(M10RDrive.Mode.CONTINUOUS_HIGH, false);
++        capture();
++        advance(3000);
++        assertEquals(1, frames.size());
++        assertNull(visibleMode);
++    }
++
++    @Test public void timersSampleOnlyAtReleaseAndCanRestartOrCancel() {
++        for (M10RDrive.Mode mode : new M10RDrive.Mode[]{M10RDrive.Mode.TIMER_2, M10RDrive.Mode.TIMER_12}) {
++            frames.clear();
++            long ms = mode == M10RDrive.Mode.TIMER_2 ? 2000 : 12000;
++            press(mode, false);
++            assertEquals(ms / 1000, remaining);
++            advance(ms - 1);
++            assertTrue(frames.isEmpty());
++            press(mode, false);
++            advance(ms - 1);
++            assertTrue(frames.isEmpty());
++            advance(1);
++            assertEquals(1, frames.size());
++            capture();
++            assertNull(visibleMode);
++            press(mode, false);
++            drive.cancel();
++            advance(ms * 2);
++            assertEquals(1, frames.size());
++        }
++    }
++
++    @Test public void intervalRefreshesEachFrameAndDoesNotCatchUpMissedSlots() {
++        press(M10RDrive.Mode.INTERVAL, false);
++        capture();
++        assertEquals(1, completed);
++        assertEquals(2, remaining);
++        advance(1999);
++        assertEquals(1, frames.size());
++        advance(1);
++        assertEquals(2, last().number);
++        advance(6000);
++        assertEquals(2, frames.size());
++        capture();
++        assertEquals(3, last().number);
++        capture();
++        advance(10000);
++        assertEquals(3, frames.size());
++        assertNull(visibleMode);
++    }
++
++    @Test public void cancellingOrChangingCameraPreventsLateCallbacksStartingANewSeries() {
++        press(M10RDrive.Mode.INTERVAL, false);
++        M10RDrive.Frame old = last();
++        press(M10RDrive.Mode.INTERVAL, false);
++        assertFalse(old.maySubmit());
++        press(M10RDrive.Mode.BRACKET, false);
++        assertEquals(17, last().cameraEpoch);
++        old.busy(); old.failed(); old.captured();
++        advance(1000);
++        assertEquals(M10RDrive.Mode.BRACKET, visibleMode);
++        last().failed();
++        advance(8000);
++        assertEquals(2, frames.size());
++        assertNull(visibleMode);
++    }
++
++    @Test public void lateFileFailureStopsTheSeriesAfterRawHandoff() {
++        press(M10RDrive.Mode.INTERVAL, false);
++        M10RDrive.Frame first = last();
++        capture();
++        advance(2000);
++        assertEquals(2, frames.size());
++        first.failed();
++        advance(0);
++        assertFalse(last().maySubmit());
++        capture();
++        advance(10000);
++        assertEquals(2, frames.size());
++    }
++
++    @Test public void fiveFramesUseOriginalMeterAndIsoAndReportSensorClipping() throws Exception {
++        press(M10RDrive.Mode.BRACKET, false);
++        long[] expected = {3000, 5000, 10000, 20000, 25000};
++        for (int i = 0; i < expected.length; i++) {
++            M10RDrive.Frame f = last();
++            assertEquals((i - 2) * 3, f.offsetThirds);
++            assertEquals(expected[i], f.bracketExposure(i == 0 ? 10000 : 18000, i == 0 ? 400 : 900, 3000, 25000));
++            assertEquals(400, f.bracketIso());
++            f.measured(expected[i] + 1, 399);
++            assertEquals(i == 0 || i == 4, f.diagnostic().getBoolean("atSensorLimit"));
++            assertEquals(expected[i] + 1, f.diagnostic().getLong("actualExposureNs"));
++            assertEquals(399, f.diagnostic().getInt("actualIso"));
++            capture();
++        }
++        assertNull(visibleMode);
++        assertEquals(5, frames.size());
++    }
++
++    @Test public void thirdsAndCompensatedCentreReachTheActualStillRequest() throws Exception {
++        drive.press(new M10RDrive.Config(M10RDrive.Mode.BRACKET, 1, 1, 3, 2), false, 35);
++        CameraCharacteristics sensor = mock(CameraCharacteristics.class);
++        @SuppressWarnings("unchecked") Range<Long> range = mock(Range.class);
++        when(range.getLower()).thenReturn(1000L);
++        when(range.getUpper()).thenReturn(50000L);
++        when(sensor.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)).thenReturn(range);
++        when(sensor.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION)).thenReturn(21000L);
++        for (int i = -1; i <= 1; i++) {
++            CaptureRequest.Builder builder = mock(CaptureRequest.Builder.class);
++            when(builder.get(CaptureRequest.SENSOR_EXPOSURE_TIME)).thenReturn(i == -1 ? 15000L : 30000L);
++            when(builder.get(CaptureRequest.SENSOR_SENSITIVITY)).thenReturn(i == -1 ? 320 : 640);
++            when(builder.get(CaptureRequest.SENSOR_FRAME_DURATION)).thenReturn(12000L);
++            M10RBracketRequest.apply(builder, last(), sensor);
++            long expected = Math.min(21000, Math.round(15000 * Math.pow(2, i * 2.0 / 3)));
++            verify(builder).set(CaptureRequest.SENSOR_EXPOSURE_TIME, expected);
++            verify(builder).set(CaptureRequest.SENSOR_SENSITIVITY, 320);
++            if (expected > 12000) verify(builder).set(CaptureRequest.SENSOR_FRAME_DURATION, expected);
++            capture();
++        }
++        assertEquals(3, frames.size());
++        assertNull(visibleMode);
++    }
++
++    @Test public void cameraRetirementClearsWaitingTicketsAndDetachedWriterKeepsItsFrame() {
++        M10RCaptureLifecycle1G gate = new M10RCaptureLifecycle1G();
++        press(M10RDrive.Mode.INTERVAL, false);
++        M10RDrive.Frame frame = last();
++        long queued = gate.reserve(2, true, frame, id -> {});
++        long epoch = gate.driveEpoch();
++        assertSame(frame, gate.driveFrame(queued));
++        gate.retireCamera();
++        advance(0);
++        assertNull(gate.driveFrame(queued));
++        assertFalse(frame.maySubmit());
++        assertTrue(gate.driveEpoch() > epoch);
++        press(M10RDrive.Mode.BRACKET, false);
++        frame = last();
++        long active = gate.reserve(2, true, frame, id -> {});
++        gate.next().run();
++        assertTrue(gate.submitted(active));
++        assertTrue(gate.processing(active));
++        assertTrue(gate.detach(active));
++        assertNull(gate.driveFrame(active));
++        assertTrue(frame.maySubmit());
++        assertTrue(gate.saveFinished(active, true));
++    }
++
++    @Test public void intervalAndSingleNeverOverrideNormalCameraExposure() {
++        CaptureRequest.Builder builder = mock(CaptureRequest.Builder.class);
++        M10RBracketRequest.apply(builder, null, null);
++        press(M10RDrive.Mode.INTERVAL, false);
++        M10RBracketRequest.apply(builder, last(), null);
++        verifyNoInteractions(builder);
++        assertEquals(M10RDrive.Mode.SINGLE, M10RDrive.Mode.parse("unrecognised"));
++    }
++}
