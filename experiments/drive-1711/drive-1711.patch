@@ -1,0 +1,431 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 09024cd..71696fd 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -44,5 +44,5 @@ android {
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29045
++        versionCode 29046
+         // WBGUARD160: Leica Auto WB temperature (capped) with the phone white's tint.
+         buildConfigField 'boolean', 'M10R_WB_TINT_GUARD160',
+@@ -84,5 +84,5 @@ android {
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.71-m10r-drive-mode'
++        versionName '1.71.1-m10r-drive-mode'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index a0a45f0..19bf6e9 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -565,4 +565,5 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     private long lastFullNoticeNs;
+     public long driveCameraEpoch() { return m10rShot1G.driveEpoch(); }
++    public void discardStoppedDriveRequests() { m10rShot1G.discardStoppedDriveRequests(); }
+     public boolean driveFlashEnabled() { return mFlashSupported && PreferenceKeys.getAeMode() != 1; }
+
+@@ -3825,5 +3826,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             return;
+         }
+-        if (frame != null && (!frame.maySubmit() || frame.cameraEpoch != driveCameraEpoch()
++        if (frame != null && !frame.maySubmit()) return;
++        if (frame != null && (frame.cameraEpoch != driveCameraEpoch()
+                 || !CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode)
+                 || mBackgroundHandler == null || mCaptureSession == null || mCameraDevice == null || mImageReaderRaw == null)) {
+@@ -3874,8 +3876,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                 }
+                 timing.cameraAvailable(id, SystemClock.elapsedRealtimeNanos());
++                if (frame != null) frame.cameraAvailable();
+                 m10rStartReservedPhoto(id, exposureLock, contrast, jpegSettings, controls, timing, tap, manual, meterAtTap);
+             });
+             if (ticket == 0) {
+-                if (frame != null) { frame.busy(); return; }
++                if (frame != null) { frame.bufferFull(); return; }
+                 Log.d(TAG, "M10R shutter full: " + m10rShot1G.status());
+                 long now = SystemClock.elapsedRealtimeNanos();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RCaptureLifecycle1G.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RCaptureLifecycle1G.java
+index 8ffd3bf..1f5b4c7 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RCaptureLifecycle1G.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RCaptureLifecycle1G.java
+@@ -60,4 +60,5 @@ public final class M10RCaptureLifecycle1G {
+
+     public synchronized long reserve(int capacity, boolean ready, M10RDrive.Frame frame, LongConsumer start) {
++        discardStoppedDriveRequests();
+         if (!buffer.acquire(capacity)) return 0;
+         long ticket = ++sequence;
+@@ -69,4 +70,5 @@ public final class M10RCaptureLifecycle1G {
+     /** Called on the camera handler. Run the returned action outside this monitor. */
+     public synchronized Runnable next() {
++        discardStoppedDriveRequests();
+         if (active != 0 || waiting.isEmpty() || readout != 0 && !waiting.peekFirst().ready) return null;
+         Press press = waiting.removeFirst();
+@@ -117,4 +119,20 @@ public final class M10RCaptureLifecycle1G {
+     }
+
++    /** Return reservations withdrawn by a shutter release without touching active RAWs or saves. */
++    public synchronized void discardStoppedDriveRequests() {
++        if (driven.isEmpty() || waiting.isEmpty()) return;
++        int cancelled = 0;
++        for (var iterator = waiting.iterator(); iterator.hasNext();) {
++            Press press = iterator.next();
++            M10RDrive.Frame frame = driven.get(press.ticket);
++            if (frame != null && !frame.maySubmit()) {
++                iterator.remove();
++                driven.remove(press.ticket);
++                cancelled++;
++            }
++        }
++        buffer.complete(M10RPhotoBuffer.Outcome.CANCELLED, cancelled, false, false);
++    }
++
+     public synchronized int cancelWaiting() {
+         int cancelled = waiting.size();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDrive.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDrive.java
+index bff56dc..e8a804d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDrive.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDrive.java
+@@ -48,6 +48,8 @@ public final class M10RDrive {
+         final long id, cameraEpoch;
+         volatile boolean cancelled, held;
+-        int completed, baseIso;
+-        long startMs, baseNs;
++        int issued, completed, baseIso;
++        long baseNs;
++        int lastSensorFrame;
++        long lastSensorStartNs;
+
+         Series(Config config, boolean held, long id, long cameraEpoch) {
+@@ -63,6 +65,7 @@ public final class M10RDrive {
+         public final int number, offsetThirds;
+         public final long cameraEpoch;
+-        private long requestedNs;
+-        private boolean limited;
++        private long requestedNs, attemptMs, sensorStartNs, sensorIntervalNs;
++        private int bufferFullRetries;
++        private boolean limited, handedOff;
+         private Long actualNs;
+         private Integer actualIso;
+@@ -70,5 +73,5 @@ public final class M10RDrive {
+         private Frame(Series owner) {
+             this.owner = owner;
+-            number = owner.completed + 1;
++            number = ++owner.issued;
+             cameraEpoch = owner.cameraEpoch;
+             offsetThirds = isBracket() ? (number - 1 - owner.config.count / 2) * owner.config.stepThirds : 0;
+@@ -103,4 +106,20 @@ public final class M10RDrive {
+         }
+
++        public synchronized void sensorStarted(long timestampNs) {
++            if (!owner.config.mode.continuous() || timestampNs <= 0 || sensorStartNs != 0) return;
++            sensorStartNs = timestampNs;
++            // Sensor timestamps within this series share a clock, including on cameras whose
++            // sensor clock cannot be compared to Android elapsedRealtime.
++            synchronized (owner) {
++                if (owner.lastSensorFrame != 0 && number == owner.lastSensorFrame + 1
++                        && timestampNs > owner.lastSensorStartNs)
++                    sensorIntervalNs = timestampNs - owner.lastSensorStartNs;
++                if (number > owner.lastSensorFrame) {
++                    owner.lastSensorFrame = number;
++                    owner.lastSensorStartNs = timestampNs;
++                }
++            }
++        }
++
+         public synchronized JSONObject diagnostic() throws JSONException {
+             JSONObject result = new JSONObject().put("mode", owner.config.mode.name())
+@@ -108,4 +127,10 @@ public final class M10RDrive {
+                     .put("actualExposureNs", actualNs == null ? JSONObject.NULL : actualNs)
+                     .put("actualIso", actualIso == null ? JSONObject.NULL : actualIso);
++            if (owner.config.mode.continuous()) {
++                result.put("targetIntervalMs", owner.config.periodMs)
++                        .put("sensorStartNs", sensorStartNs > 0 ? sensorStartNs : JSONObject.NULL)
++                        .put("sensorIntervalMs", sensorIntervalNs > 0 ? sensorIntervalNs / 1e6 : JSONObject.NULL)
++                        .put("bufferFullRetries", bufferFullRetries);
++            }
+             if (isBracket()) synchronized (owner) {
+                 result.put("offsetEV", offsetThirds / 3.0).put("baseExposureNs", owner.baseNs)
+@@ -117,7 +142,16 @@ public final class M10RDrive {
+
+         /** Camera callbacks may arrive from the camera or file writer thread. */
++        public void cameraAvailable() {
++            if (!owner.config.mode.continuous()) return;
++            long availableMs = scheduler.now();
++            scheduler.post(() -> queueRepeat(this, availableMs), 0);
++        }
++        public synchronized void bufferFull() { bufferFullRetries++; busy(); }
+         public void busy() { scheduler.post(() -> retry(this), 0); }
+         public void captured() { scheduler.post(() -> complete(this), 0); }
+-        public void failed() { scheduler.post(() -> { if (series == owner) cancel(); }, 0); }
++        public void failed() {
++            owner.cancelled = true;
++            scheduler.post(() -> { if (series == owner) cancel(); }, 0);
++        }
+     }
+
+@@ -171,5 +205,6 @@ public final class M10RDrive {
+
+     private void waitUntil(Series current, long due) {
+-        if (series != current) return;
++        if (series != current || current.cancelled) return;
++        if (current.config.mode.continuous() && current.issued > 0 && !current.held) return;
+         long remaining = Math.max(0, due - scheduler.now());
+         waiting = remaining > 0;
+@@ -186,5 +221,5 @@ public final class M10RDrive {
+     private void request(Frame frame) {
+         if (pending != frame || !frame.maySubmit()) return;
+-        frame.owner.startMs = scheduler.now();
++        frame.attemptMs = scheduler.now();
+         camera.take(frame);
+     }
+@@ -192,12 +227,25 @@ public final class M10RDrive {
+     private void retry(Frame frame) {
+         if (pending != frame) return;
+-        if (frame.owner.config.mode.continuous() && !frame.owner.held) { cancel(); return; }
++        if (frame.owner.config.mode.continuous() && !frame.owner.held) {
++            // A released repeat can be waiting for capacity while the first shot is still
++            // focusing. Keep that first shot eligible until it reaches RAW handoff.
++            if (frame.number == 1 || frame.owner.completed > 0) cancel();
++            return;
++        }
+         scheduler.post(() -> request(frame), 100);
+     }
+
++    private void queueRepeat(Frame frame, long availableMs) {
++        if (pending != frame || !frame.owner.held) return;
++        // Only the frame that actually obtained the camera slot can arm one successor.
++        // If the slot was delayed, there is no backlog of expired timer ticks.
++        pending = null;
++        waitUntil(frame.owner, availableMs + frame.owner.config.periodMs);
++    }
++
+     private void complete(Frame frame) {
+-        if (pending != frame) return;
+         Series current = frame.owner;
+-        pending = null;
++        if (series != current || frame.handedOff) return;
++        frame.handedOff = true;
+         current.completed++;
+         if (current.completed == current.config.count || current.config.mode.continuous() && !current.held) {
+@@ -205,5 +253,11 @@ public final class M10RDrive {
+             return;
+         }
+-        waitUntil(current, Math.max(scheduler.now(), current.startMs + current.config.periodMs));
++        if (current.config.mode.continuous()) {
++            if (pending == frame) queueRepeat(frame, frame.attemptMs);
++            else camera.status(current.config.mode, current.completed, current.config.count, 0);
++        } else {
++            pending = null;
++            waitUntil(current, frame.attemptMs + current.config.periodMs);
++        }
+     }
+ }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RShutterTiming.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RShutterTiming.java
+index 3b38a46..0fe02eb 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RShutterTiming.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RShutterTiming.java
+@@ -66,4 +66,5 @@ public final class M10RShutterTiming {
+         if (callbackNs != 0) return;
+         callbackNs = receivedNs;
++        if (drive != null) drive.sensorStarted(sensorNs);
+         realtimeSensor = comparable;
+         if (comparable && submittedNs >= actionNs && sensorNs >= submittedNs && sensorNs <= receivedNs)
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M10RDriveControl.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M10RDriveControl.java
+index 189c0ae..c547e90 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M10RDriveControl.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M10RDriveControl.java
+@@ -68,5 +68,5 @@ final class M10RDriveControl implements M10RDrive.Camera {
+             pointer = -1;
+             v.setPressed(false);
+-            drive.release();
++            release();
+             v.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_CLICKED);
+         } else if (action == MotionEvent.ACTION_CANCEL) {
+@@ -88,19 +88,24 @@ final class M10RDriveControl implements M10RDrive.Camera {
+         } else if (event.getAction() == KeyEvent.ACTION_UP && key == code) {
+             key = KeyEvent.KEYCODE_UNKNOWN;
+-            drive.release();
++            release();
+         }
+         return true;
+     }
+
++    private void release() {
++        drive.release();
++        if (fragment.captureController != null) fragment.captureController.discardStoppedDriveRequests();
++    }
++
+     void focusLost() {
+         key = KeyEvent.KEYCODE_UNKNOWN;
+         if (pointer != -1) shutter.setPressed(false);
+         pointer = -1;
+-        drive.release();
++        release();
+     }
+
+     void cancel() {
+-        focusLost();
+         drive.cancel();
++        focusLost();
+     }
+
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDriveTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDriveTest.java
+index df23d1e..a2caf78 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDriveTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDriveTest.java
+@@ -58,4 +58,154 @@ public class M10RDriveTest implements M10RDrive.Scheduler, M10RDrive.Camera {
+     private void capture() { last().captured(); advance(0); }
+
++    @Test public void bothSpeedsCanExposeTheirSecondFrameBeforeTheFirstRawArrives() throws Exception {
++        for (M10RDrive.Mode mode : new M10RDrive.Mode[]{M10RDrive.Mode.CONTINUOUS_LOW, M10RDrive.Mode.CONTINUOUS_HIGH}) {
++            int period = mode == M10RDrive.Mode.CONTINUOUS_LOW ? 334 : 223;
++            M10RCaptureLifecycle1G gate = new M10RCaptureLifecycle1G();
++            frames.clear();
++            press(mode, true);
++            long start = now();
++            M10RDrive.Frame first = last();
++            long a = gate.reserve(3, true, first, id -> first.cameraAvailable());
++            gate.next().run();
++            assertTrue(gate.submitted(a));
++            stampSensor(first, start);
++            assertTrue(gate.releaseToReadout(a));
++            advance(period - 1);
++            assertEquals(1, frames.size());
++            advance(1);
++            M10RDrive.Frame second = last();
++            assertEquals(2, second.number);
++            long b = gate.reserve(3, true, second, id -> second.cameraAvailable());
++            gate.next().run();
++            assertTrue(gate.submitted(b));
++            assertTrue(gate.inReadout(a));
++            stampSensor(second, now());
++            assertEquals(period, second.diagnostic().getDouble("sensorIntervalMs"), 0);
++            advance(400 - period);
++            assertTrue(gate.detach(a));
++            first.captured();
++            first.captured();
++            advance(0);
++            assertEquals(1, completed);
++            assertEquals(2, frames.size());
++            drive.release();
++            assertTrue(gate.processing(b));
++            assertTrue(gate.detach(b));
++            second.captured();
++            assertTrue(gate.saved(a));
++            assertTrue(gate.saved(b));
++            advance(1000);
++            assertEquals(2, frames.size());
++        }
++    }
++
++    private void stampSensor(M10RDrive.Frame frame, long elapsedMs) {
++        // The sensor clock has a different origin. Only differences between its timestamps are usable.
++        new M10RShutterTiming(elapsedMs * 1000000, elapsedMs * 1000000, frame)
++                .started(elapsedMs * 1000000, (elapsedMs + 8000) * 1000000, false);
++    }
++
++    @Test public void delayedCameraSlotAllowsOnlyOneWaitingRepeatAndNoCatchUpBurst() {
++        press(M10RDrive.Mode.CONTINUOUS_HIGH, true);
++        M10RDrive.Frame first = last();
++        first.cameraAvailable();
++        advance(223);
++        M10RDrive.Frame second = last();
++        advance(3000);
++        assertEquals(2, frames.size());
++        first.captured();
++        first.cameraAvailable();
++        advance(0);
++        assertEquals(2, frames.size());
++        second.cameraAvailable();
++        advance(222);
++        assertEquals(2, frames.size());
++        advance(1);
++        assertEquals(3, frames.size());
++        assertEquals(3, last().number);
++    }
++
++    @Test public void releasingWhileFirstFocusesReturnsOnlyTheQueuedRepeatReservation() {
++        M10RCaptureLifecycle1G gate = new M10RCaptureLifecycle1G();
++        press(M10RDrive.Mode.CONTINUOUS_LOW, true);
++        M10RDrive.Frame first = last();
++        long active = gate.reserve(2, true, first, id -> first.cameraAvailable());
++        gate.next().run();
++        advance(334);
++        M10RDrive.Frame repeat = last();
++        long queued = gate.reserve(2, true, repeat, id -> fail("released repeat was dispatched"));
++        assertNotEquals(0, queued);
++        assertNull(gate.next());
++        drive.release();
++        gate.discardStoppedDriveRequests();
++        assertTrue(first.maySubmit());
++        assertFalse(repeat.maySubmit());
++        assertNull(gate.driveFrame(queued));
++        assertTrue(gate.owns(active));
++        assertEquals(1, gate.outstanding());
++        assertNotEquals(0, gate.reserve(2, true, id -> {}));
++        first.captured();
++        advance(2000);
++        assertEquals(2, frames.size());
++    }
++
++    @Test public void aFullBufferHoldsOneRepeatAndRecordsTheReasonForTheWait() throws Exception {
++        M10RCaptureLifecycle1G gate = new M10RCaptureLifecycle1G();
++        press(M10RDrive.Mode.CONTINUOUS_HIGH, true);
++        M10RDrive.Frame first = last();
++        long ticket = gate.reserve(1, true, first, id -> first.cameraAvailable());
++        gate.next().run();
++        assertTrue(gate.submitted(ticket));
++        assertTrue(gate.processing(ticket));
++        assertTrue(gate.detach(ticket));
++        first.captured();
++        advance(223);
++        M10RDrive.Frame repeat = last();
++        assertEquals(0, gate.reserve(1, true, repeat, id -> {}));
++        repeat.bufferFull();
++        advance(100);
++        assertSame(repeat, last());
++        assertEquals(1, repeat.diagnostic().getInt("bufferFullRetries"));
++        assertTrue(gate.saved(ticket));
++        assertNotEquals(0, gate.reserve(1, true, repeat, id -> repeat.cameraAvailable()));
++        gate.next().run();
++        advance(222);
++        assertSame(repeat, last());
++        advance(1);
++        assertEquals(3, last().number);
++    }
++
++    @Test public void bracketAndIntervalWaitForRawEvenWhenTheCameraSlotOpensEarly() {
++        for (M10RDrive.Mode mode : new M10RDrive.Mode[]{M10RDrive.Mode.BRACKET, M10RDrive.Mode.INTERVAL}) {
++            frames.clear();
++            press(mode, false);
++            last().cameraAvailable();
++            advance(3000);
++            assertEquals(1, frames.size());
++            capture();
++            assertEquals(2, frames.size());
++            drive.cancel();
++        }
++    }
++
++    @Test public void sensorDiagnosticsIgnoreDuplicatesMissingFramesAndDifferentHolds() throws Exception {
++        press(M10RDrive.Mode.CONTINUOUS_HIGH, true);
++        M10RDrive.Frame first = last();
++        stampSensor(first, 10000);
++        stampSensor(first, 10080);
++        assertTrue(first.diagnostic().isNull("sensorIntervalMs"));
++        capture();
++        advance(223);
++        // The second frame has no sensor-start timestamp. Do not label a two-frame gap as one period.
++        capture();
++        advance(223);
++        stampSensor(last(), 10446);
++        assertTrue(last().diagnostic().isNull("sensorIntervalMs"));
++        drive.release();
++        press(M10RDrive.Mode.CONTINUOUS_HIGH, true);
++        stampSensor(last(), 20000);
++        assertTrue(last().diagnostic().isNull("sensorIntervalMs"));
++    }
++
+     @Test public void lowAndHighArePacedFromAdmissionWithoutBankingFrames() {
+         int[] periods = {334, 223};

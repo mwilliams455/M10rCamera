@@ -1,6 +1,8 @@
 # M10rCamera
 
-The **1.71** test build (29045) adds Drive mode to standalone Photo and Motion. The viewfinder button and **Settings → M10-R photo settings** offer Single, two continuous speeds, Interval, Exposure bracketing and two self-timers. [Controls and verification](experiments/drive-171/README.md)
+The **1.71.1** test build (29046) lets Continuous Low and High queue the next shot during RAW readout. Hold the shutter in Photo or Motion to shoot at the selected pace. The per-frame JSON records the measured interval between sensor exposures. [Continuous capture and verification](experiments/drive-1711/README.md)
+
+The **1.71** build introduced Drive mode. The stacked-frames button and **Settings → M10-R photo settings** offer Single, two continuous speeds, Interval, Exposure bracketing and two self-timers. [Drive controls](experiments/drive-171/README.md)
 
 The **1.70.1** test build (29044) adds a Low, Standard and High JPEG sharpness picker and a monochrome viewfinder/JPEG option to the standalone Photo and Motion modes. Both controls are under **Settings → M10-R photo settings**. [Build and verification](experiments/jpeg-controls-170/README.md)
 
