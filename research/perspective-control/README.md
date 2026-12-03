@@ -1,6 +1,6 @@
 # M10-R Perspective Control
 
-Leica stores the four corners of the intended crop in the photograph. Mapping those points to the output rectangle reproduced three published M10-R corrections with median errors of 0.12–0.20 pixels at 2,000 pixels wide. The firmware and sample files establish how to use a Leica crop. Calculating that crop from a phone's orientation and lens is the remaining geometry problem.
+Leica stores the four corners of the intended crop in the photograph. Mapping those points to the output rectangle reproduced three published M10-R corrections with median errors of 0.12–0.20 pixels at 2,000 pixels wide. A portable Java implementation now also predicts those corners from the lens, pitch, roll, orientation and frame aspect. It reproduced all 36 stored corner and scale values from four photographs to their ten recorded decimal places. [Forward calculation, lens limits and phone integration](FORWARD.md)
 
 ## What the photographer sees
 
@@ -14,12 +14,14 @@ The introduction release (20.20.47.37) and the project's reference release (30.2
 | --- | --- | --- |
 | Geometry request naming roll, pitch, focal length, orientation and aspect ratio numerator/denominator | 0x83807c | 0x83c58c |
 | Result giving status and four X / four Y coordinates | 0x838280 / 0x8382c8 | 0x83c790 / 0x83c7d8 |
+| Callable that calculates the crop | 0x1539e8 | 0x1568f0 |
+| Focal-length selection and angle limits | 0x110f64 | 0x113974 |
 | Asynchronous transfer of coordinates to the GUI | 0x154d68 | 0x157c70 |
 | Opening of the ordered XMP crop-corner sequence | 0x1a71a0 | 0x1aa184 |
 
 The writer uses Leica's XMP namespace `http://leica-camera.com/digital-shift-assistant/1.0/`. It writes pitch, roll, 35 mm focal length, target aspect ratio and a height scaling factor. Three flags record whether the corners are valid, whether to apply the correction automatically and whether the pixels already contain the correction. Seven PC-relative address instructions and one literal load reference the same decimal formatter for the eight corner coordinates in each release.
 
-In 30.22.23.34, the routine associated with `sys_global_if_CheckForEnableDSA` (section offset 0x1bf4c0) logs the angles and returns 1. The effective large-angle limit and the rule for selecting the crop position and scale remain open. The firmware supplement specifies the outcome at extreme angles without assigning an angular threshold. [Leica firmware supplement](https://leica-camera.com/sites/default/files/EN_Installation%20Instructions%20M%20FW-UPD%20LPC_0.pdf#page=4)
+In 30.22.23.34, the routine associated with `sys_global_if_CheckForEnableDSA` (section offset 0x1bf4c0) logs the angles and returns 1. The crop routine applies the effective limits. Both releases accept up to 45° of pitch and 15° of roll for a recognized lens, with a lower pitch correction cap on wide-angle lenses. [Lens table and boundary measurements](FORWARD.md#lens-and-angle-limits)
 
 ## Checks against photographs
 
@@ -41,7 +43,7 @@ In the [tested 1.73 source](../../experiments/file-format-173/README.md), `Horiz
 
 For the shared M9 and Monochrome app, draw the four-sided guide over the existing viewfinder. The tracker and metering can continue using the full source image. Capture one pose and physical-lens crop per accepted exposure so moving the phone while a Continuous High burst drains cannot change an earlier frame. Use the same corners for JPG rendering and DNG review. The DNG sensor samples stay in their original coordinates. A phone-generated DNG still needs an import check in Lightroom to establish how Adobe treats the metadata under the phone's own camera identity.
 
-The next experiment is to reproduce Leica's choice of crop from pitch, roll, focal length and output aspect. The four recovered corner sets give exact targets for that work. A handset trace should then verify portrait rotation, active-lens field of view and pose timing against the physical exposure on the Xiaomi 15 Ultra.
+The next handset experiment is to bind a measured 3:2 working frame to the active physical lens on the Xiaomi 15 Ultra, then compare the live guide with the exposure-time guide in both orientations. [Handset test](FORWARD.md#first-handset-test)
 
 ## Reproduce the measurements
 
@@ -64,4 +66,4 @@ python3 research/perspective-control/replay.py \
   --pair inputs/R1007901_ohne.jpg inputs/R1007901_mit.jpg
 ```
 
-Recorded with Python 3.12, OpenCV 5.1.0, NumPy 2.3.5, Pillow 13.0.0 and tifffile 2026.11.26. Feature-match counts can vary by OpenCV build. The crop prediction uses only Leica's stored corners.
+Recorded with Python 3.12, OpenCV 5.1.0, NumPy 2.3.5, Pillow 13.0.0 and tifffile 2026.11.26. Feature-match counts can vary by OpenCV build. This replay uses Leica's stored corners. The [forward verification](FORWARD.md#reproduce) repeats the image comparison using the independently predicted corners.

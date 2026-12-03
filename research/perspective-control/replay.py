@@ -121,20 +121,21 @@ def feature_error(src, dst, transform):
     return [round(float(n), 3) for n in np.percentile(distances, [50, 90])]
 
 
-def replay_pair(before, after):
-    original, corrected = photograph(before), photograph(after)
-    if (original["xmpDSA"], original["corners"]) != (corrected["xmpDSA"], corrected["corners"]):
-        raise ValueError(f"{before.name} and {after.name} have different source metadata")
-    w, h = original["size"]
-    out_w, out_h = corrected["size"]
-    source_quad = np.float32(np.array(original["corners"]) * [w - 1, h - 1])
+def register_images(before, after, corners):
+    first_image = cv2.imread(str(before), cv2.IMREAD_GRAYSCALE)
+    second_image = cv2.imread(str(after), cv2.IMREAD_GRAYSCALE)
+    if first_image is None or second_image is None:
+        raise ValueError(f"Could not read image pair {before.name}, {after.name}")
+    h, w = first_image.shape
+    out_h, out_w = second_image.shape
+    source_quad = np.float32(np.array(corners).reshape(4, 2) * [w - 1, h - 1])
     destination = np.float32([[0, 0], [out_w - 1, 0], [out_w - 1, out_h - 1], [0, out_h - 1]])
     predicted = cv2.getPerspectiveTransform(source_quad, destination)
 
     # Identify corresponding image features independently of the camera's corners.
     sift = cv2.SIFT_create(nfeatures=3500)
-    first, desc1 = sift.detectAndCompute(cv2.imread(str(before), cv2.IMREAD_GRAYSCALE), None)
-    second, desc2 = sift.detectAndCompute(cv2.imread(str(after), cv2.IMREAD_GRAYSCALE), None)
+    first, desc1 = sift.detectAndCompute(first_image, None)
+    second, desc2 = sift.detectAndCompute(second_image, None)
     if desc1 is None or desc2 is None or len(desc2) < 2:
         raise ValueError(f"{before.name}: insufficient image features")
     pairs = cv2.BFMatcher(cv2.NORM_L2).knnMatch(desc1, desc2, k=2)
@@ -151,10 +152,17 @@ def replay_pair(before, after):
     errors = feature_error(src, dst, predicted)
     if errors[1] > 1:
         raise ValueError(f"{before.name}: 90th percentile corner prediction error {errors[1]} px")
+    return len(src), errors, feature_error(src, dst, np.eye(3)), feature_error(src, dst, fitted)
+
+
+def replay_pair(before, after):
+    original, corrected = photograph(before), photograph(after)
+    if (original["xmpDSA"], original["corners"]) != (corrected["xmpDSA"], corrected["corners"]):
+        raise ValueError(f"{before.name} and {after.name} have different source metadata")
+    inliers, errors, identity, fitted = register_images(before, after, original["corners"])
     return {"before": original, "after": {"file": after.name, "sha256": corrected["sha256"]},
-            "anglesFromCorners": angles(original), "registrationInliers": len(src),
-            "errorPxMedianAndP90": {"cameraCorners": errors, "identity": feature_error(src, dst, np.eye(3)),
-                                    "imageFit": feature_error(src, dst, fitted)}}
+            "anglesFromCorners": angles(original), "registrationInliers": inliers,
+            "errorPxMedianAndP90": {"cameraCorners": errors, "identity": identity, "imageFit": fitted}}
 
 
 def main():
