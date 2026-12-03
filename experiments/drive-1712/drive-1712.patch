@@ -1,0 +1,351 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 71696fd..0231188 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29046
++        versionCode 29047
+         // WBGUARD160: Leica Auto WB temperature (capped) with the phone white's tint.
+         buildConfigField 'boolean', 'M10R_WB_TINT_GUARD160',
+                 providers.gradleProperty('m10rWbTintGuard160').getOrElse('true')
+@@ -83,7 +83,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.71.1-m10r-drive-mode'
++        versionName '1.71.2-m10r-drive-mode'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 19bf6e9..8dcbdae 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -3863,7 +3863,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     && mPendingRawMeteringCallback == null && tap.session == session && controls.equals(tap.controls);
+             long ticket = m10rShot1G.reserve(bufferDepth, ready, frame, id -> {
+                 if (frame != null && !frame.maySubmit()) {
+-                    m10rFinishShot1G(id, null, M10RPhotoBuffer.Outcome.CANCELLED);
++                    m10rFinishShot1G(id, null, frame.stoppedBeforeSubmission(driveCameraEpoch()));
+                     return;
+                 }
+                 if (device != mCameraDevice || reader != mImageReaderRaw || (!isDualSession && session != mCaptureSession)
+@@ -3995,6 +3995,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     }
+ 
+     private void m10rFinishShot1G(long ticket, String error, M10RPhotoBuffer.Outcome outcome) {
++        boolean stopped = outcome == M10RPhotoBuffer.Outcome.CANCELLED || outcome == M10RPhotoBuffer.Outcome.WITHDRAWN;
+         synchronized (m10rShot1G) {
+             if (!m10rShot1G.owns(ticket)) return;
+             m10rCancelTimeout1H();
+@@ -4003,12 +4004,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             m10rPhotoRaw1H = null;
+             if (!m10rShot1G.finish(ticket, outcome)) return;
+             isProcessing = false;
+-            if (error != null || outcome == M10RPhotoBuffer.Outcome.CANCELLED) { burst = false; mState = STATE_PREVIEW; }
++            if (error != null || stopped) { burst = false; mState = STATE_PREVIEW; }
+         }
+         Log.d(TAG, com.particlesdevs.photoncamera.m10r.M10RPhotoRaw1H.REVISION
+                 + " finished #" + ticket + " error=" + error);
+         if (error == null) cameraEventsListener.onProcessingFinished(
+-                outcome == M10RPhotoBuffer.Outcome.CANCELLED ? "Drive stopped" : "M10-R capture complete");
++                stopped ? "Drive stopped" : "M10-R capture complete");
+         else cameraEventsListener.onProcessingError("M10-R: " + error);
+         m10rPostNextPress();
+     }
+@@ -5513,11 +5514,13 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+     }
+ 
+     private boolean cancelStoppedDrive(long ticket, M10RDrive.Frame frame) {
+-        if (frame == null || frame.maySubmit() && frame.cameraEpoch == driveCameraEpoch()) return false;
++        if (frame == null) return false;
++        if (m10rShot1G.driveFrame(ticket) != frame) return true;
++        if (frame.maySubmit() && frame.cameraEpoch == driveCameraEpoch()) return false;
+         if (m10rShot1G.owns(ticket)) {
+             if (m10rPhotoRaw1H != null) m10rPhotoRaw1H.discard();
+             m10rRestorePreview1H(mCaptureSession);
+-            m10rFinishShot1G(ticket, null, M10RPhotoBuffer.Outcome.CANCELLED);
++            m10rFinishShot1G(ticket, null, frame.stoppedBeforeSubmission(driveCameraEpoch()));
+         }
+         return true;
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RCaptureLifecycle1G.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RCaptureLifecycle1G.java
+index 1f5b4c7..9b4d372 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RCaptureLifecycle1G.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RCaptureLifecycle1G.java
+@@ -121,17 +121,15 @@ public final class M10RCaptureLifecycle1G {
+     /** Return reservations withdrawn by a shutter release without touching active RAWs or saves. */
+     public synchronized void discardStoppedDriveRequests() {
+         if (driven.isEmpty() || waiting.isEmpty()) return;
+-        int cancelled = 0;
+         for (var iterator = waiting.iterator(); iterator.hasNext();) {
+             Press press = iterator.next();
+             M10RDrive.Frame frame = driven.get(press.ticket);
+             if (frame != null && !frame.maySubmit()) {
+                 iterator.remove();
+                 driven.remove(press.ticket);
+-                cancelled++;
++                buffer.complete(frame.stoppedBeforeSubmission(driveEpoch), 1, false, false);
+             }
+         }
+-        buffer.complete(M10RPhotoBuffer.Outcome.CANCELLED, cancelled, false, false);
+     }
+ 
+     public synchronized int cancelWaiting() {
+@@ -171,7 +169,8 @@ public final class M10RCaptureLifecycle1G {
+         if (inReadout(ticket)) readout = 0;
+         else if (owns(ticket)) clearActive();
+         else return false;
+-        failDrive(ticket);
++        if (outcome == M10RPhotoBuffer.Outcome.WITHDRAWN) driven.remove(ticket);
++        else failDrive(ticket);
+         buffer.complete(outcome, 1, false, false);
+         return true;
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDrive.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDrive.java
+index e8a804d..61f0daa 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDrive.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RDrive.java
+@@ -5,6 +5,8 @@ import org.json.JSONObject;
+ 
+ /** One shutter gesture owns one series. State transitions run on the UI scheduler. */
+ public final class M10RDrive {
++    public enum HoldEnd { SHUTTER_UP, INTERRUPTED }
++
+     public enum Mode {
+         SINGLE, CONTINUOUS_LOW, CONTINUOUS_HIGH, INTERVAL, BRACKET, TIMER_2, TIMER_12;
+ 
+@@ -47,6 +49,7 @@ public final class M10RDrive {
+         final Config config;
+         final long id, cameraEpoch;
+         volatile boolean cancelled, held;
++        volatile HoldEnd endedBy;
+         int issued, completed, baseIso;
+         long baseNs;
+         int lastSensorFrame;
+@@ -82,6 +85,12 @@ public final class M10RDrive {
+             return !owner.cancelled && (!owner.config.mode.continuous() || number == 1 || owner.held);
+         }
+ 
++        /** Called only when a reservation stops before the Camera2 still request. */
++        public M10RPhotoBuffer.Outcome stoppedBeforeSubmission(long currentEpoch) {
++            return number > 1 && cameraEpoch == currentEpoch && owner.endedBy == HoldEnd.SHUTTER_UP
++                    ? M10RPhotoBuffer.Outcome.WITHDRAWN : M10RPhotoBuffer.Outcome.CANCELLED;
++        }
++
+         /** Freeze the metered centre before applying even the first (negative) offset. */
+         public synchronized long bracketExposure(long centreNs, int centreIso, long minNs, long maxNs) {
+             if (centreNs <= 0 || centreIso <= 0 || minNs <= 0 || maxNs < minNs)
+@@ -187,8 +196,13 @@ public final class M10RDrive {
+     }
+ 
+     public void release() {
++        endHold(HoldEnd.SHUTTER_UP);
++    }
++
++    public void endHold(HoldEnd reason) {
+         Series current = series;
+         if (current == null || !current.config.mode.continuous()) return;
++        if (current.held && !current.cancelled) current.endedBy = reason;
+         current.held = false;
+         // A quick tap retains the first photograph while AF or RAW acquisition is pending.
+         if (current.completed > 0) cancel();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhotoBuffer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhotoBuffer.java
+index db44684..6f0ca5d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhotoBuffer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPhotoBuffer.java
+@@ -14,7 +14,7 @@ public final class M10RPhotoBuffer {
+     public static final int MAX_CAPACITY = 6;
+     public static final M10RPhotoBuffer SHARED = new M10RPhotoBuffer(MAX_CAPACITY);
+ 
+-    public enum Outcome { SAVED, FAILED, CANCELLED }
++    public enum Outcome { SAVED, FAILED, CANCELLED, WITHDRAWN }
+ 
+     public static final class Snapshot {
+         public final int capacity, accepted, saved, failed, cancelled, pending, saving, processing;
+@@ -92,6 +92,8 @@ public final class M10RPhotoBuffer {
+             case SAVED: saved += count; break;
+             case FAILED: failed += count; break;
+             case CANCELLED: cancelled += count; break;
++            // A held shutter can reserve the next repeat before the user lifts their finger.
++            case WITHDRAWN: accepted -= count; break;
+         }
+         slots.release(count);
+         if (accepted == saved + failed + cancelled) completedNs = System.nanoTime();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M10RDriveControl.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M10RDriveControl.java
+index c547e90..f2842eb 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M10RDriveControl.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/M10RDriveControl.java
+@@ -67,7 +67,7 @@ final class M10RDriveControl implements M10RDrive.Camera {
+                 && event.getPointerId(event.getActionIndex()) == pointer) {
+             pointer = -1;
+             v.setPressed(false);
+-            release();
++            endHold(M10RDrive.HoldEnd.SHUTTER_UP);
+             v.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_CLICKED);
+         } else if (action == MotionEvent.ACTION_CANCEL) {
+             cancel();
+@@ -87,13 +87,13 @@ final class M10RDriveControl implements M10RDrive.Camera {
+             press(true);
+         } else if (event.getAction() == KeyEvent.ACTION_UP && key == code) {
+             key = KeyEvent.KEYCODE_UNKNOWN;
+-            release();
++            endHold(M10RDrive.HoldEnd.SHUTTER_UP);
+         }
+         return true;
+     }
+ 
+-    private void release() {
+-        drive.release();
++    private void endHold(M10RDrive.HoldEnd reason) {
++        drive.endHold(reason);
+         if (fragment.captureController != null) fragment.captureController.discardStoppedDriveRequests();
+     }
+ 
+@@ -101,7 +101,7 @@ final class M10RDriveControl implements M10RDrive.Camera {
+         key = KeyEvent.KEYCODE_UNKNOWN;
+         if (pointer != -1) shutter.setPressed(false);
+         pointer = -1;
+-        release();
++        endHold(M10RDrive.HoldEnd.INTERRUPTED);
+     }
+ 
+     void cancel() {
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDriveTest.java b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDriveTest.java
+index a2caf78..e35d0c2 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDriveTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/m10r/M10RDriveTest.java
+@@ -126,8 +126,9 @@ public class M10RDriveTest implements M10RDrive.Scheduler, M10RDrive.Camera {
+     }
+ 
+     @Test public void releasingWhileFirstFocusesReturnsOnlyTheQueuedRepeatReservation() {
+-        M10RCaptureLifecycle1G gate = new M10RCaptureLifecycle1G();
+-        press(M10RDrive.Mode.CONTINUOUS_LOW, true);
++        M10RPhotoBuffer buffer = new M10RPhotoBuffer(2);
++        M10RCaptureLifecycle1G gate = new M10RCaptureLifecycle1G(buffer);
++        drive.press(new M10RDrive.Config(M10RDrive.Mode.CONTINUOUS_LOW, 3, 2, 5, 3), true, gate.driveEpoch());
+         M10RDrive.Frame first = last();
+         long active = gate.reserve(2, true, first, id -> first.cameraAvailable());
+         gate.next().run();
+@@ -143,12 +144,118 @@ public class M10RDriveTest implements M10RDrive.Scheduler, M10RDrive.Camera {
+         assertNull(gate.driveFrame(queued));
+         assertTrue(gate.owns(active));
+         assertEquals(1, gate.outstanding());
++        assertEquals(1, buffer.snapshot().accepted);
++        assertEquals(0, buffer.snapshot().cancelled);
+         assertNotEquals(0, gate.reserve(2, true, id -> {}));
+         first.captured();
+         advance(2000);
+         assertEquals(2, frames.size());
+     }
+ 
++    @Test public void sixExposuresAndAReleasedRepeatFinishAsSixSavedAtBothSpeeds() {
++        for (M10RDrive.Mode mode : new M10RDrive.Mode[]{M10RDrive.Mode.CONTINUOUS_LOW, M10RDrive.Mode.CONTINUOUS_HIGH}) {
++            M10RPhotoBuffer buffer = new M10RPhotoBuffer(6);
++            M10RCaptureLifecycle1G gate = new M10RCaptureLifecycle1G(buffer);
++            M10RDrive.Config config = new M10RDrive.Config(mode, 3, 2, 5, 3);
++            drive.press(config, true, gate.driveEpoch());
++            long[] exposures = new long[6];
++            for (int i = 0; i < exposures.length; i++) {
++                M10RDrive.Frame frame = last();
++                assertEquals(i + 1, frame.number);
++                long ticket = gate.reserve(6, true, frame, id -> frame.cameraAvailable());
++                exposures[i] = ticket;
++                gate.next().run();
++                assertTrue(gate.submitted(ticket));
++                if (i == 1) assertTrue(gate.saved(exposures[0]));
++                if (i < exposures.length - 1) {
++                    assertTrue(gate.processing(ticket));
++                    assertTrue(gate.detach(ticket));
++                    frame.captured();
++                }
++                advance(config.periodMs);
++            }
++            // The sixth still is already submitted. A seventh reservation fills the last slot.
++            M10RDrive.Frame repeat = last();
++            assertEquals(7, repeat.number);
++            assertNotEquals(0, gate.reserve(6, true, repeat, id -> fail("unexpected seventh exposure")));
++            assertTrue(buffer.full());
++            assertEquals(7, buffer.snapshot().accepted);
++            drive.release();
++            gate.discardStoppedDriveRequests();
++            gate.discardStoppedDriveRequests();
++            assertFalse(buffer.full());
++            assertTrue(gate.processing(exposures[5]));
++            assertTrue(gate.detach(exposures[5]));
++            for (int i = 1; i < exposures.length; i++) assertTrue(gate.saved(exposures[i]));
++            M10RPhotoBuffer.Snapshot done = buffer.snapshot();
++            assertEquals(6, done.saved);
++            assertEquals(6, done.accepted);
++            assertEquals(0, done.cancelled);
++            assertEquals(0, done.pending);
++            assertTrue(done.completedNs > 0);
++            assertNull(gate.next());
++        }
++    }
++
++    @Test public void repeatAlreadyPreparingAtReleaseReturnsItsSlotOnceAndKeepsRealSaveFailures() {
++        M10RPhotoBuffer buffer = new M10RPhotoBuffer(2);
++        M10RCaptureLifecycle1G gate = new M10RCaptureLifecycle1G(buffer);
++        drive.press(new M10RDrive.Config(M10RDrive.Mode.CONTINUOUS_HIGH, 3, 2, 5, 3), true, gate.driveEpoch());
++        M10RDrive.Frame first = last();
++        long photo = gate.reserve(2, true, first, id -> first.cameraAvailable());
++        gate.next().run();
++        assertTrue(gate.submitted(photo));
++        assertTrue(gate.releaseToReadout(photo));
++        advance(223);
++        M10RDrive.Frame repeat = last();
++        long preparing = gate.reserve(2, true, repeat, id -> {});
++        gate.next().run();
++        drive.release();
++        M10RPhotoBuffer.Outcome outcome = repeat.stoppedBeforeSubmission(gate.driveEpoch());
++        assertEquals(M10RPhotoBuffer.Outcome.WITHDRAWN, outcome);
++        assertTrue(gate.finish(preparing, outcome));
++        assertFalse(gate.finish(preparing, outcome));
++        assertTrue(first.maySubmit());
++        assertTrue(gate.detach(photo));
++        gate.writerStarted(photo);
++        assertTrue(gate.saveFinished(photo, false));
++        assertEquals(1, buffer.snapshot().accepted);
++        assertEquals(1, buffer.snapshot().failed);
++        assertEquals(0, buffer.snapshot().cancelled);
++        assertEquals(0, buffer.snapshot().pending);
++    }
++
++    @Test public void interruptionsAndCameraChangesStillCountAsCancellations() {
++        M10RPhotoBuffer buffer = new M10RPhotoBuffer(2);
++        M10RCaptureLifecycle1G gate = new M10RCaptureLifecycle1G(buffer);
++        M10RDrive.Config config = new M10RDrive.Config(M10RDrive.Mode.CONTINUOUS_HIGH, 3, 2, 5, 3);
++        drive.press(config, true, gate.driveEpoch());
++        M10RDrive.Frame first = last();
++        long photo = gate.reserve(2, true, first, id -> first.cameraAvailable());
++        gate.next().run();
++        advance(223);
++        M10RDrive.Frame repeat = last();
++        assertNotEquals(0, gate.reserve(2, true, repeat, id -> fail("interrupted repeat started")));
++        drive.endHold(M10RDrive.HoldEnd.INTERRUPTED);
++        drive.release(); // A later shutter-up must preserve the original reason for stopping.
++        gate.discardStoppedDriveRequests();
++        assertEquals(1, buffer.snapshot().cancelled);
++        assertTrue(gate.finish(photo, M10RPhotoBuffer.Outcome.CANCELLED));
++        assertEquals(2, buffer.snapshot().accepted);
++        assertEquals(2, buffer.snapshot().cancelled);
++        advance(0);
++
++        drive.press(config, true, gate.driveEpoch());
++        M10RDrive.Frame nextFirst = last();
++        nextFirst.cameraAvailable();
++        advance(223);
++        M10RDrive.Frame nextRepeat = last();
++        drive.release();
++        assertEquals(M10RPhotoBuffer.Outcome.CANCELLED, nextFirst.stoppedBeforeSubmission(gate.driveEpoch()));
++        gate.retireCamera();
++        assertEquals(M10RPhotoBuffer.Outcome.CANCELLED, nextRepeat.stoppedBeforeSubmission(gate.driveEpoch()));
++    }
++
+     @Test public void aFullBufferHoldsOneRepeatAndRecordsTheReasonForTheWait() throws Exception {
+         M10RCaptureLifecycle1G gate = new M10RCaptureLifecycle1G();
+         press(M10RDrive.Mode.CONTINUOUS_HIGH, true);
