@@ -1,0 +1,502 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 6611a0646254cb565b51428838f8e7f4e6eeb89b..c0bf8828ac37c967db0b70497313eddeed29d8ba 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29050
++        versionCode 29051
+         // WBGUARD160: Leica Auto WB temperature (capped) with the phone white's tint.
+         buildConfigField 'boolean', 'M10R_WB_TINT_GUARD160',
+                 providers.gradleProperty('m10rWbTintGuard160').getOrElse('true')
+@@ -83,7 +83,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.74-m10r-perspective-guide'
++        versionName '1.75-m10r-perspective-jpeg'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 61226f3df35fa86aaf2ef39296558010253bc689..44c89d210217a511d52e605ff5cea35e19839d8c 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -5800,7 +5800,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     ? mCameraCharacteristicsMap.get(mCameraDevice.getId()) : null;
+             final CaptureRequest shotRequest1G = mCaptureRequest;
+             final int shotRotation1G = cameraRotation;
+-            final boolean saveGuide = singlePhoto1G && M10RJpegSettings.fromRequest(shotRequest1G).perspectiveGuide;
++            final boolean saveGuide = singlePhoto1G && M10RJpegSettings.fromRequest(shotRequest1G).perspective != M10RJpegSettings.Perspective.OFF;
+             final int guidePreviewMount = mSensorOrientation;
+             final Size guidePreviewSize = perspectiveBufferSize();
+             final String guideDeviceId = mCameraDevice.getId();
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureReport1C.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureReport1C.java
+index 99da2c68245e4e6899874124bb622b155772ac2e..b3954524957313785129fbc1fb651f5f0d635a0e 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureReport1C.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureReport1C.java
+@@ -22,7 +22,7 @@ public final class M10RExposureReport1C {
+     public M10RExposureReport1C withSaturation(M10RSaturation level) {
+         if (level == null) throw new IllegalArgumentException("Missing saturation");
+         if (level == jpegSettings.colourSaturation) return this;
+-        return withJpegSettings(new M10RJpegSettings(jpegSettings.sharpness, jpegSettings.monochrome, level, jpegSettings.fileFormat, jpegSettings.perspectiveGuide));
++        return withJpegSettings(new M10RJpegSettings(jpegSettings.sharpness, jpegSettings.monochrome, level, jpegSettings.fileFormat, jpegSettings.perspective));
+     }
+
+     public M10RExposureReport1C withJpegSettings(M10RJpegSettings settings) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RJpegSettings.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RJpegSettings.java
+index 67a76e942413683b05f648937a4fa891993f08a0..36ebd28204c1aaef4163ff7f85d316b7aa066fbe 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RJpegSettings.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RJpegSettings.java
+@@ -35,19 +35,27 @@ public final class M10RJpegSettings {
+     public final boolean monochrome;
+     public final M10RSaturation colourSaturation;
+     public final M10RFileFormat fileFormat;
+-    public final boolean perspectiveGuide;
++    public enum Perspective {
++        OFF, GUIDE, JPEG;
++        public static Perspective fromPreference(String value) {
++            if ("jpeg".equals(value)) return JPEG;
++            if ("guide".equals(value)) return GUIDE;
++            return OFF;
++        }
++    }
++    public final Perspective perspective;
+
+     M10RJpegSettings(Sharpness sharpness, boolean monochrome, M10RSaturation saturation) {
+         this(sharpness, monochrome, saturation, M10RFileFormat.DNG_JPG);
+     }
+
+     M10RJpegSettings(Sharpness sharpness, boolean monochrome, M10RSaturation saturation, M10RFileFormat format) {
+-        this(sharpness, monochrome, saturation, format, false);
++        this(sharpness, monochrome, saturation, format, Perspective.OFF);
+     }
+
+     M10RJpegSettings(Sharpness sharpness, boolean monochrome, M10RSaturation saturation, M10RFileFormat format,
+-                     boolean perspectiveGuide) {
+-        this.perspectiveGuide = perspectiveGuide;
++                     Perspective perspective) {
++        this.perspective = Objects.requireNonNull(perspective);
+         this.sharpness = Objects.requireNonNull(sharpness);
+         this.monochrome = monochrome;
+         this.colourSaturation = Objects.requireNonNull(saturation);
+@@ -57,7 +65,7 @@ public final class M10RJpegSettings {
+     public static M10RJpegSettings current() {
+         return new M10RJpegSettings(Sharpness.fromPreference(PreferenceKeys.getM10RJpegSharpness()),
+                 PreferenceKeys.getM10RJpegMonochrome(), M10RSaturation.current(), M10RFileFormat.current(),
+-                PreferenceKeys.isM10RPerspectiveGuideOn());
++                Perspective.fromPreference(PreferenceKeys.getM10RPerspectiveMode()));
+     }
+
+     public static M10RSaturation previewSaturation() {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPerspectiveFrame.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPerspectiveFrame.java
+index 5ada655a7b0433e50ac6b8c2b029b71254d5870e..79b98838fafb769af6e5bf19de4c76cf2108ef5d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPerspectiveFrame.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPerspectiveFrame.java
+@@ -28,21 +28,25 @@ public final class M10RPerspectiveFrame {
+     private final boolean front, rawPreview;
+     public final Guide guide;
+     private final float[] distortion;
++    private final long logicalTime;
++    private final Box rawReadout;
+
+     private M10RPerspectiveFrame(String camera, String status, long time, long now, String clock,
+             M10RPoseHistory.Sample sample, Pose pose, Optics optics, String source, float focalMm,
+-            Box stream, Guide guide, int previewMount, int rotateCrop, boolean front, boolean rawPreview, float[] distortion) {
++            Box stream, Guide guide, int previewMount, int rotateCrop, boolean front, boolean rawPreview, float[] distortion,
++            long logicalTime, Box rawReadout) {
+         this.cameraId=camera; this.status=status; this.imageTime=time; this.observed=now; this.clock=clock;
+         this.sample=sample; this.pose=pose; this.optics=optics; this.calibration=optics==null?null:optics.method;
+         this.source=source; this.focalMm=focalMm; this.stream=stream; this.guide=guide;
+         this.previewMount=previewMount; this.rotateCrop=rotateCrop; this.front=front; this.rawPreview=rawPreview;
++        this.logicalTime=logicalTime; this.rawReadout=rawReadout;
+         this.distortion=distortion==null?null:distortion.clone();
+     }
+
+     public static M10RPerspectiveFrame unavailable(String id, String why, long time, long now) {
+-        return new M10RPerspectiveFrame(id,why,time,now,null,null,null,null,null,0,null,null,0,0,false,false,null);
++        return new M10RPerspectiveFrame(id,why,time,now,null,null,null,null,null,0,null,null,0,0,false,false,null,0,null);
+     }
+-    private record Optics(Lens lens, String method, Box active, Box pre) {}
++    private record Optics(Lens lens, String method, Box active, Box pre, Size pixels, Size bin) {}
+
+     private static Box area(Rect r) {
+         if (r==null || r.isEmpty()) throw new IllegalArgumentException("missing_active_array");
+@@ -68,6 +72,9 @@ public final class M10RPerspectiveFrame {
+         Rect pre=c.get(maximum ? CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE_MAXIMUM_RESOLUTION :
+                 CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE);
+         Box a=area(active!=null?active:pre), p=pre==null?a:area(pre);
++        Size pixels=c.get(maximum?CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE_MAXIMUM_RESOLUTION:
++                CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
++        Size bin=android.os.Build.VERSION.SDK_INT>=31?c.get(CameraCharacteristics.SENSOR_INFO_BINNING_FACTOR):null;
+         float[] k=r==null?null:r.get(CaptureResult.LENS_INTRINSIC_CALIBRATION);
+         String method="frame_intrinsics";
+         float[] fixed=c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+@@ -79,17 +86,15 @@ public final class M10RPerspectiveFrame {
+             if (usable(k) && fixed!=null && fixed.length==1 && fixed[0]>0 && focal>0 && fixed[0]!=focal) {
+                 double scale=focal/(double)fixed[0];
+                 return new Optics(new Lens(k[0]*scale,k[1]*scale,p.x()+k[2],p.y()+k[3],k[4]*scale),
+-                        "physical_intrinsics_scaled_by_frame_focal",a,p);
++                        "physical_intrinsics_scaled_by_frame_focal",a,p,pixels,bin);
+             }
+         }
+-        if (usable(k)) return new Optics(new Lens(k[0],k[1],p.x()+k[2],p.y()+k[3],k[4]),method,a,p);
+-        Size pixels=c.get(maximum?CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE_MAXIMUM_RESOLUTION:
+-                CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
++        if (usable(k)) return new Optics(new Lens(k[0],k[1],p.x()+k[2],p.y()+k[3],k[4]),method,a,p,pixels,bin);
+         SizeF mm=c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+         if (pixels==null || mm==null || focal<=0 || !(mm.getWidth()>0 && mm.getHeight()>0))
+             throw new IllegalArgumentException("missing_physical_field_of_view");
+         return new Optics(new Lens(focal*pixels.getWidth()/mm.getWidth(),focal*pixels.getHeight()/mm.getHeight(),
+-                pixels.getWidth()/2.0,pixels.getHeight()/2.0,0),"focal_and_sensor_dimensions",a,p);
++                pixels.getWidth()/2.0,pixels.getHeight()/2.0,0),"focal_and_sensor_dimensions",a,p,pixels,bin);
+     }
+
+     /** Crop regions are relative to the active array origin. With zoomRatio they use post-zoom coordinates. */
+@@ -187,10 +192,23 @@ public final class M10RPerspectiveFrame {
+                         fraction.h()*domain.h()/logical.height()));
+                 source=outputPinned?"pinned_physical_normalized_crop":"active_physical_normalized_crop";
+             } else field=intersect(domain,crop(domain,region,ratio));
++            Box rawReadout=null;
+             if (capture && api>=34 && !logicalOnly) {
+                 Rect rawRegion=r.get(CaptureResult.SCALER_RAW_CROP_REGION);
+-                if (rawRegion!=null && !rawRegion.isEmpty())
+-                    field=intersect(field,crop(optics.pre,rawRegion,1));
++                if (rawRegion!=null && !rawRegion.isEmpty()) {
++                    rawReadout=crop(optics.pre,rawRegion,1);
++                    field=intersect(field,rawReadout);
++                    // Per-frame RAW intrinsics use the after-crop field of view. Express them in
++                    // the same full-sensor coordinates as the preview field and the crop corners.
++                    if ("frame_intrinsics".equals(optics.method)) {
++                        Lens k=optics.lens;
++                        double sx=rawReadout.w()/optics.pre.w(), sy=rawReadout.h()/optics.pre.h();
++                        Lens sensorLens=new Lens(k.fx()*sx,k.fy()*sy,
++                                rawReadout.x()+(k.cx()-optics.pre.x())*sx,
++                                rawReadout.y()+(k.cy()-optics.pre.y())*sy,k.skew()*sx);
++                        optics=new Optics(sensorLens,optics.method,optics.active,optics.pre,optics.pixels,optics.bin);
++                    }
++                }
+             }
+             float[] coeff=null;
+             if (api>=28) {
+@@ -210,8 +228,9 @@ public final class M10RPerspectiveFrame {
+             Box stream=field.centerCrop(rotate%180==90?1/streamAspect:streamAspect);
+             Guide guide=solve(optics.lens,stream,pose);
+             String status=switch(guide.crop().status()) {case 3->"pitch_limit"; case 4->"roll_limit"; default->"ready";};
++            Long logicalTime=total.get(CaptureResult.SENSOR_TIMESTAMP);
+             return new M10RPerspectiveFrame(id,status,timestamp,callbackTime,clock,sample,pose,optics,source,f,
+-                    stream,guide,previewMount,rotate,front,uncorrected,coeff);
++                    stream,guide,previewMount,rotate,front,uncorrected,coeff,logicalTime==null?0:logicalTime,rawReadout);
+         } catch (RuntimeException e) {
+             return unavailable(id,e.getMessage()==null?"metadata_unavailable":e.getMessage(),timestamp,callbackTime);
+         }
+@@ -222,8 +241,36 @@ public final class M10RPerspectiveFrame {
+         return distorted?optics.lens.distortedPixel(p,distortion):p;
+     }
+
+-    public Point screen(int i) {
+-        Point uv=stream.normalized(pixel(i,rawPreview));
++    M10RPerspectiveJpeg.Mapping jpegMapping(M10RPerspectiveJpeg.RawCopy copy, int width, int height,
++            int rotation, long rawTimestamp) {
++        if (guide==null || !guide.crop().valid()) throw new IllegalArgumentException(status);
++        if (rawTimestamp<=0 || (rawTimestamp!=imageTime && rawTimestamp!=logicalTime))
++            throw new IllegalArgumentException("exposure_timestamp_mismatch");
++        if (copy==null) throw new IllegalArgumentException("raw_copy_unavailable");
++        Box pixels=optics.pixels==null?null:new Box(0,0,optics.pixels.getWidth(),optics.pixels.getHeight());
++        return M10RPerspectiveJpeg.mapping(guide,optics.lens,distortion,optics.pre,pixels,
++                rawReadout,optics.bin==null?0:optics.bin.getWidth(),optics.bin==null?0:optics.bin.getHeight(),
++                copy,width,height,rotation);
++    }
++
++    public boolean hasDistortedPreview() {
++        if (rawPreview && distortion!=null) {
++            for (float coefficient:distortion) if (coefficient!=0) return true;
++        }
++        return false;
++    }
++
++    public Point screen(int i) { return screenPixel(pixel(i,rawPreview)); }
++
++    /** A straight output edge can be curved on a viewfinder receiving uncorrected lens pixels. */
++    public Point screenEdge(int edge, double fraction) {
++        Point a=pixel(edge,false), b=pixel((edge+1)%4,false);
++        Point ideal=new Point(a.x()+fraction*(b.x()-a.x()),a.y()+fraction*(b.y()-a.y()));
++        return screenPixel(rawPreview?optics.lens.distortedPixel(ideal,distortion):ideal);
++    }
++
++    private Point screenPixel(Point sensorPixel) {
++        Point uv=stream.normalized(sensorPixel);
+         Point turned=turn(new Point(uv.x()-0.5,0.5-uv.y()),rotateCrop);
+         return previewPoint(new Point(turned.x()+0.5,0.5-turned.y()),UNIT,previewMount,front);
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
+index 049e8d55b7cee0339017b262398b5f43fc4a70bd..3df11adb90c5b701e0a8c40e33e9bac7f9fa7bdd 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
+@@ -13,6 +13,7 @@ import com.particlesdevs.photoncamera.processing.processor.HdrxProcessor;
+ import com.particlesdevs.photoncamera.processing.processor.UnlimitedProcessor;
+ import com.particlesdevs.photoncamera.m10r.M10RNativeRenderer;
+ import com.particlesdevs.photoncamera.m10r.M10RJpegSettings;
++import com.particlesdevs.photoncamera.m10r.M10RPerspectiveJpeg;
+ import com.particlesdevs.photoncamera.m10r.M10RFileFormat;
+ import com.particlesdevs.photoncamera.m10r.M10RStageTiming3E;
+ import com.particlesdevs.photoncamera.m10r.M10RPhotoPipeline;
+@@ -224,9 +225,18 @@ public class DefaultSaver extends SaverImplementation {
+                                 : ParseExif.parseM10rStill(captureResult);
+                         jpegExif.SHARPNESS = Integer.toString(jpegSettings.sharpness.exifValue);
+                         jpegExif.SATURATION = jpegSettings.monochrome ? null : Integer.toString(jpegSettings.colourSaturation.exifValue);
+-                        jpegSaved = ImageSaver.Util.saveBitmapAsJPGM10R(
+-                                capture1Jpeg, capture1b.bitmap, 95,
+-                                jpegExif);
++                        android.graphics.Bitmap output = capture1b.bitmap;
++                        if (jpegSettings.perspective == M10RJpegSettings.Perspective.JPEG) {
++                            saveTiming3E.next("perspectiveJpeg");
++                            output = M10RPerspectiveJpeg.apply(output, capture1Frame, exposureGuide,
++                                    cameraRotation, capture1b.diagnostics);
++                            if (output != capture1b.bitmap) {
++                                jpegExif.IMAGE_WIDTH = Integer.toString(output.getWidth());
++                                jpegExif.IMAGE_LENGTH = Integer.toString(output.getHeight());
++                            }
++                            saveTiming3E.next("jpegEncodeWriteAndExif");
++                        }
++                        jpegSaved = ImageSaver.Util.saveBitmapAsJPGM10R(capture1Jpeg, output, 95, jpegExif);
+                         saveTiming3E.next("postJpegBookkeeping");
+                         M10RNativeRenderer.persistBreadcrumb(capture1Dng, jpegSaved ? "after_jpeg_saved" : "after_jpeg_failed");
+                     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageFrame.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageFrame.java
+index 645b7de5132095e22e686bf11975cfa36ec9766a..c04d2e07217b9c14087840a7f29de893f10683e0 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageFrame.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageFrame.java
+@@ -30,6 +30,8 @@ public class ImageFrame {
+     public int packedBits = 0;
+     public long timestamp;
+     public int width, height;
++    /** Coordinate mapping of the pixels actually copied from this one Android RAW image. */
++    public com.particlesdevs.photoncamera.m10r.M10RPerspectiveJpeg.RawCopy perspectiveRawCopy;
+     /** Offset of this frame's crop within the full sensor frame (0,0 when uncropped). */
+     public int cropOriginX;
+     public int cropOriginY;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/SaverImplementation.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/SaverImplementation.java
+index 1ee4accf85a0e95837436f37c7d8c2a08e50eb0f..82f4d371b94d28c50eb25a55a4a0aebdf9f60396 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/SaverImplementation.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/SaverImplementation.java
+@@ -70,7 +70,7 @@ public class SaverImplementation {
+                 frame.timestamp = image.getTimestamp();
+                 try {
+                     int factor4A = cropBinning4A ? 2 : 1;
+-                    appendRawEvidence4A(frame, original4A, cropBinning4A, "digital_zoom_crop",
++                    appendRawEvidence4A(image, frame, original4A, cropBinning4A, "digital_zoom_crop",
+                             new Rect(frame.cropOriginX, frame.cropOriginY,
+                                     frame.cropOriginX + frame.width * factor4A,
+                                     frame.cropOriginY + frame.height * factor4A));
+@@ -109,16 +109,20 @@ public class SaverImplementation {
+         }
+         try {
+             int top4A = rowStride > 0 ? offset / rowStride : 0;
+-            appendRawEvidence4A(frame, original4A, doBinning,
++            appendRawEvidence4A(image, frame, original4A, doBinning,
+                     offset != 0 || height != image.getHeight() ? "aspect_crop_copy" : "full_buffer_copy",
+                     new Rect(0, top4A, Math.min(width, image.getWidth()), top4A + height));
+         } catch (RuntimeException | LinkageError | OutOfMemoryError ignored) { /* diagnostic only */ }
+         return frame;
+     }
+
+-    private static void appendRawEvidence4A(ImageFrame frame,
++    private static void appendRawEvidence4A(Image image, ImageFrame frame,
+             com.particlesdevs.photoncamera.m10r.M10RRawBinding4A.ImageEvidence original,
+             boolean appBinning, String conversion, Rect sourceCrop) {
++        try {
++            frame.perspectiveRawCopy = com.particlesdevs.photoncamera.m10r.M10RPerspectiveJpeg.RawCopy.from(
++                    image.getWidth(), image.getHeight(), sourceCrop, image.getCropRect(), appBinning);
++        } catch (RuntimeException ignored) { /* A full-frame JPG can still be saved. */ }
+         try {
+             if (original != null) frame.rawBinding4A = original.withConversion(
+                     frame, appBinning, conversion, sourceCrop);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+index 293e7475778e2992ad59c27f4daf89dbdab5a24a..76d7e8a1f24a5df07df011cce587536ee98acff0 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+@@ -516,8 +516,13 @@ public class PreferenceKeys {
+         catch (ClassCastException invalidRestoredType) { return fallback; }
+     }
+
++    public static String getM10RPerspectiveMode() {
++        return m10rStringPreference(Key.KEY_M10R_PERSPECTIVE_GUIDE, "off");
++    }
++
+     public static boolean isM10RPerspectiveGuideOn() {
+-        return "guide".equals(m10rStringPreference(Key.KEY_M10R_PERSPECTIVE_GUIDE, "off"));
++        return com.particlesdevs.photoncamera.m10r.M10RJpegSettings.Perspective.fromPreference(
++                getM10RPerspectiveMode()) != com.particlesdevs.photoncamera.m10r.M10RJpegSettings.Perspective.OFF;
+     }
+
+     public static boolean getM10RJpegMonochrome() {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/PerspectiveGuideView.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/PerspectiveGuideView.java
+index 8cd64b0bcdc92d693a9881073d34115d5a1473f6..2bd0f4151b30c25c3b62e3b42dca2eea3c5c6b33 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/PerspectiveGuideView.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/views/viewfinder/PerspectiveGuideView.java
+@@ -11,6 +11,7 @@ import android.view.View;
+ import com.particlesdevs.photoncamera.R;
+ import com.particlesdevs.photoncamera.capture.CaptureController;
+ import com.particlesdevs.photoncamera.m10r.M10RPerspectiveFrame;
++import com.particlesdevs.photoncamera.m10r.M10RPerspectiveGeometry.Point;
+
+ /** Passive overlay in the same sharp preview rectangle as the AF indicators. */
+ public final class PerspectiveGuideView extends View {
+@@ -37,6 +38,18 @@ public final class PerspectiveGuideView extends View {
+         removeCallbacks(expire); frame=null; owner=null;
+         super.onDetachedFromWindow();
+     }
++    private void curve(int edge, double start, double end, Point a, Point b, int depth) {
++        double halfway=(start+end)/2;
++        Point mid=frame.screenEdge(edge,halfway);
++        double dx=(mid.x()-(a.x()+b.x())/2)*getWidth();
++        double dy=(mid.y()-(a.y()+b.y())/2)*getHeight();
++        // Seed each edge with four intervals, including tangential distortion with an inflection.
++        if (depth<2 || (depth<7 && dx*dx+dy*dy>0.25)) {
++            curve(edge,start,halfway,a,mid,depth+1);
++            curve(edge,halfway,end,mid,b,depth+1);
++        } else path.lineTo((float)(b.x()*getWidth()),(float)(b.y()*getHeight()));
++    }
++
+     @Override protected void onDraw(Canvas canvas) {
+         if (frame==null || owner==null || SystemClock.elapsedRealtimeNanos()-frame.observed>=500_000_000) return;
+         owner.presentedPerspectiveGuide(frame);
+@@ -50,10 +63,14 @@ public final class PerspectiveGuideView extends View {
+             return;
+         }
+         path.reset();
+-        for (int i=0; i<4; i++) {
+-            var uv=frame.screen(i);
+-            float x=(float)(uv.x()*getWidth()), y=(float)(uv.y()*getHeight());
+-            if (i==0) path.moveTo(x,y); else path.lineTo(x,y);
++        Point first=frame.screen(0), start=first;
++        path.moveTo((float)(first.x()*getWidth()),(float)(first.y()*getHeight()));
++        boolean curved=frame.hasDistortedPreview();
++        for (int edge=0;edge<4;edge++) {
++            Point end=edge==3?first:frame.screen(edge+1);
++            if (curved) curve(edge,0,1,start,end,0);
++            else path.lineTo((float)(end.x()*getWidth()),(float)(end.y()*getHeight()));
++            start=end;
+         }
+         path.close(); paint.setStyle(Paint.Style.STROKE);
+         paint.setColor(0xb0000000); paint.setStrokeWidth(3*dp); canvas.drawPath(path,paint);
+diff --git a/app/src/main/res/values/m10r_perspective.xml b/app/src/main/res/values/m10r_perspective.xml
+index e87982c1c71f6c9068628704cc99ca72112c7755..b82f3167f98a760f9f67ad569cfcbd470c496619 100644
+--- a/app/src/main/res/values/m10r_perspective.xml
++++ b/app/src/main/res/values/m10r_perspective.xml
+@@ -2,8 +2,8 @@
+ <resources>
+     <string name="pref_m10r_perspective_key" translatable="false">pref_m10r_perspective_guide</string>
+     <string name="m10r_perspective_guide">Perspective Control</string>
+-    <string-array name="m10r_perspective_entries"><item>Off</item><item>Show 3:2 crop guide</item></string-array>
+-    <string-array name="m10r_perspective_values" translatable="false"><item>off</item><item>guide</item></string-array>
++    <string-array name="m10r_perspective_entries"><item>Off</item><item>Show 3:2 crop guide</item><item>Show guide and correct saved JPG</item></string-array>
++    <string-array name="m10r_perspective_values" translatable="false"><item>off</item><item>guide</item><item>jpeg</item></string-array>
+     <string name="m10r_perspective_pitch">Perspective guide · tilt exceeds 45°</string>
+     <string name="m10r_perspective_roll">Perspective guide · roll exceeds 15°</string>
+     <string name="m10r_perspective_pose">Perspective guide · waiting for orientation</string>
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/processing/M10RQueuedFilesTest.java b/app/src/test/java/com/particlesdevs/photoncamera/processing/M10RQueuedFilesTest.java
+index d39b5c3cc9e482aecfbf8252b0852d12686c9746..f72286f3d04a2426c900b6e9ada71c6f8aad769e 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/processing/M10RQueuedFilesTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/processing/M10RQueuedFilesTest.java
+@@ -14,6 +14,8 @@ import com.particlesdevs.photoncamera.m10r.M10RPhotoDngProfile;
+ import com.particlesdevs.photoncamera.m10r.M10RFileFormat;
+ import com.particlesdevs.photoncamera.m10r.M10RExposureReport1C;
+ import com.particlesdevs.photoncamera.m10r.M10RJpegSettings;
++import com.particlesdevs.photoncamera.m10r.M10RPerspectiveFrame;
++import com.particlesdevs.photoncamera.m10r.M10RPerspectiveJpeg;
+ import com.particlesdevs.photoncamera.settings.PreferenceKeys;
+ import com.particlesdevs.photoncamera.util.FileManager;
+ import java.nio.ByteBuffer;
+@@ -97,6 +99,16 @@ public class M10RQueuedFilesTest {
+         checkFiles(M10RFileFormat.DNG, false, true, true, true);
+     }
+
++    @Test public void pairedAndJpegOnlyUseTheirExposureGuideAfterTheSettingChanges() throws Exception {
++        checkFiles(M10RFileFormat.DNG_JPG,true,true,true,false,"jpeg");
++        checkFiles(M10RFileFormat.JPG,true,false,true,false,"jpeg");
++    }
++
++    @Test public void dngOnlyAndHistoricalGuideOnlyDoNotWarpTheImage() throws Exception {
++        checkFiles(M10RFileFormat.DNG,false,true,true,false,"jpeg");
++        checkFiles(M10RFileFormat.JPG,true,false,true,false,"guide");
++    }
++
+     private void checkPairedGalleryPublication(boolean expectJpeg) throws Exception {
+         checkPairedGalleryPublication(expectJpeg, false);
+     }
+@@ -111,12 +123,18 @@ public class M10RQueuedFilesTest {
+
+     private void checkFiles(M10RFileFormat format, boolean expectJpeg, boolean expectDng, boolean staged,
+             boolean profileFails) throws Exception {
++        checkFiles(format,expectJpeg,expectDng,staged,profileFails,"off");
++    }
++
++    private void checkFiles(M10RFileFormat format, boolean expectJpeg, boolean expectDng, boolean staged,
++            boolean profileFails, String perspective) throws Exception {
+         var directory = folder.getRoot();
+         var previousFolder = FileManager.sPHOTON_RAW_DIR;
+         try (var app = mockStatic(PhotonCamera.class);
+              var prefs = mockStatic(PreferenceKeys.class);
+              var renderer = mockStatic(M10RNativeRenderer.class);
+              var writes = mockStatic(ImageSaver.Util.class);
++             var correction = mockStatic(M10RPerspectiveJpeg.class);
+              var exif = mockStatic(ParseExif.class)) {
+             FileManager.sPHOTON_RAW_DIR = directory;
+             var settings = mock(Settings.class);
+@@ -138,15 +156,28 @@ public class M10RQueuedFilesTest {
+             var result = mock(CaptureResult.class);
+             var request = mock(CaptureRequest.class);
+             prefs.when(PreferenceKeys::getM10RFileFormat).thenReturn(Integer.toString(format.value));
++            prefs.when(PreferenceKeys::getM10RPerspectiveMode).thenReturn(perspective);
++            var photo = M10RPerspectiveFrame.unavailable("lens","photo",100,101);
++            var shown = M10RPerspectiveFrame.unavailable("lens","shown",90,91);
++            if (!"off".equals(perspective)) single.setPerspectiveGuide(photo,shown);
+             var tag = new M10RExposureReport1C(new JSONObject().put("selectedIso",400)).withJpegSettings(M10RJpegSettings.current());
+             when(request.getTag()).thenReturn(tag);
+             prefs.when(PreferenceKeys::getM10RFileFormat).thenReturn(format == M10RFileFormat.JPG ? "2" : "0");
++            prefs.when(PreferenceKeys::getM10RPerspectiveMode).thenReturn("off".equals(perspective)?"jpeg":"off");
+             var bitmap = mock(Bitmap.class);
++            boolean warp = "jpeg".equals(perspective) && format.writesJpeg;
++            var savedBitmap = warp ? mock(Bitmap.class) : bitmap;
++            if (warp) {
++                when(savedBitmap.getWidth()).thenReturn(2000);
++                when(savedBitmap.getHeight()).thenReturn(3000);
++            }
+             var jpegExif = mock(ParseExif.ExifData.class);
+             var constructor = M10RNativeRenderer.Result.class.getDeclaredConstructor(Bitmap.class, JSONObject.class, M10RPhotoDngProfile.class);
+             constructor.setAccessible(true);
+             var profile = mock(M10RPhotoDngProfile.class);
+             var output = constructor.newInstance(format.writesJpeg ? bitmap : null, new JSONObject(), profile);
++            if (warp) correction.when(() -> M10RPerspectiveJpeg.apply(bitmap,frame,photo,90,output.diagnostics))
++                    .thenReturn(savedBitmap);
+             var diagnostic = profileFails ? new JSONObject() : output.diagnostics;
+             Path dng = ImagePath.photographPath(directory.toPath(), captureMillis);
+             Path jpg = dng.resolveSibling(dng.getFileName().toString().replace(".dng", ".jpg"));
+@@ -162,7 +193,7 @@ public class M10RQueuedFilesTest {
+             else renderer.when(() -> M10RNativeRenderer.render(frame, chars, result, request, 90))
+                     .thenReturn(output);
+             exif.when(() -> ParseExif.parseM10rStill(result, 90, captureMillis)).thenReturn(jpegExif);
+-            writes.when(() -> ImageSaver.Util.saveBitmapAsJPGM10R(jpg, bitmap, 95, jpegExif)).thenAnswer(call -> {
++            writes.when(() -> ImageSaver.Util.saveBitmapAsJPGM10R(jpg, savedBitmap, 95, jpegExif)).thenAnswer(call -> {
+                 Files.write(jpg, new byte[]{1});
+                 return expectJpeg;
+             });
+@@ -193,7 +224,13 @@ public class M10RQueuedFilesTest {
+                 if (format.writesDng) verify(events).notifyImageSavedStatus(expectDng, dng);
+                 else verify(events, never()).notifyImageSavedStatus(anyBoolean(), eq(dng));
+             }
+-            writes.verify(() -> ImageSaver.Util.saveBitmapAsJPGM10R(jpg, bitmap, 95, jpegExif),
++            if (warp) {
++                correction.verify(() -> M10RPerspectiveJpeg.apply(bitmap,frame,photo,90,output.diagnostics));
++                assertEquals("2000",jpegExif.IMAGE_WIDTH);
++                assertEquals("3000",jpegExif.IMAGE_LENGTH);
++            }
++            correction.verifyNoMoreInteractions();
++            writes.verify(() -> ImageSaver.Util.saveBitmapAsJPGM10R(jpg, savedBitmap, 95, jpegExif),
+                     times(format.writesJpeg ? 1 : 0));
+             writes.verify(() -> ImageSaver.Util.saveSingleRawM10RPhysicalCfa(dng, frame, chars, result, request, 90, writtenProfile),
+                     times(format.writesDng ? 1 : 0));
