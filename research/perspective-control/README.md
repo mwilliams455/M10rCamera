@@ -43,7 +43,7 @@ In the [tested 1.73 source](../../experiments/file-format-173/README.md), `Horiz
 
 For the shared M9 and Monochrome app, draw the four-sided guide over the existing viewfinder. The tracker and metering can continue using the full source image. Capture one pose and physical-lens crop per accepted exposure so moving the phone while a Continuous High burst drains cannot change an earlier frame. Use the same corners for JPG rendering and DNG review. The DNG sensor samples stay in their original coordinates. A phone-generated DNG still needs an import check in Lightroom to establish how Adobe treats the metadata under the phone's own camera identity.
 
-The next handset experiment is to bind a measured 3:2 working frame to the active physical lens on the Xiaomi 15 Ultra, then compare the live guide with the exposure-time guide in both orientations. [Handset test](FORWARD.md#first-handset-test)
+The [1.74 handset build](../../experiments/perspective-guide-174/README.md) implements the 3:2 viewfinder guide for continuous phone focal lengths and records the four corners at exposure time.
 
 ## Reproduce the measurements
 

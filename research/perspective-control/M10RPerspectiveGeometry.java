@@ -1,6 +1,8 @@
 package com.particlesdevs.photoncamera.m10r;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 /** Forward reference for Leica's M10-R crop, using the orientation-adjusted angles in its XMP. */
@@ -13,7 +15,7 @@ public final class M10RPerspectiveGeometry {
      */
     public record Crop(int status, float heightScale, List<Point> corners) {
         public Crop {
-            corners = List.copyOf(corners);
+            corners = Collections.unmodifiableList(new ArrayList<>(corners));
         }
 
         public boolean valid() {
@@ -21,10 +23,10 @@ public final class M10RPerspectiveGeometry {
         }
     }
 
-    private record Framing(double centerY, double height) {}
+    record Framing(double centerY, double height) {}
 
-    private static final List<Point> FULL_FRAME = List.of(
-            new Point(0, 0), new Point(1, 0), new Point(1, 1), new Point(0, 1));
+    static final List<Point> FULL_FRAME = Collections.unmodifiableList(Arrays.asList(
+            new Point(0, 0), new Point(1, 0), new Point(1, 1), new Point(0, 1)));
     private static final double DIAGONAL_MM = Math.hypot(36, 24);
     private static final double RADIANS_PER_DEGREE = 3.14159265 / 180;
 
@@ -86,13 +88,7 @@ public final class M10RPerspectiveGeometry {
         }
 
         double maxHeight = height / cosPitch;
-        Framing crop = fit(level, aspect, focalMm * Math.tan(pitch), 0.5, maxHeight);
-        // Pure roll uses the centered solution. With tilt, compare both vertical placements.
-        if (pitch != 0) {
-            double edgeY = pitch > 0 ? Math.min(level[0].y, level[1].y) : Math.max(level[2].y, level[3].y);
-            Framing shifted = fit(level, aspect, edgeY, pitch > 0 ? 0 : 1, maxHeight);
-            if (shifted.height > crop.height) crop = shifted;
-        }
+        Framing crop = choose(level, aspect, focalMm * Math.tan(pitch), pitch, maxHeight);
 
         List<Point> sensorCorners = new ArrayList<>(4);
         for (int i = 0; i < 4; i++) {
@@ -112,6 +108,14 @@ public final class M10RPerspectiveGeometry {
             sensorCorners.add(new Point(unit(sensor.x), unit(sensor.y)));
         }
         return new Crop(1, (float) (crop.height / maxHeight), sensorCorners);
+    }
+
+    static Framing choose(Point[] level, double aspect, double axisY, double pitch, double maxHeight) {
+        Framing centered = fit(level, aspect, axisY, 0.5, maxHeight);
+        if (pitch == 0) return centered;
+        double edgeY = pitch > 0 ? Math.min(level[0].y, level[1].y) : Math.max(level[2].y, level[3].y);
+        Framing shifted = fit(level, aspect, edgeY, pitch > 0 ? 0 : 1, maxHeight);
+        return shifted.height > centered.height ? shifted : centered;
     }
 
     /**
