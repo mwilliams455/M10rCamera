@@ -42,7 +42,7 @@ The image check mapped the Java-predicted corners to the output frame and compar
 
 On the Xiaomi 15 Ultra at 1×, record the active physical camera, source crop, effective field of view, sensor orientation, and timestamped attitude at preview and exposure. Express the same centered 3:2 working frame in preview and sensor coordinates. Check a vertical doorway level and tilted in landscape and both portrait orientations. Display the predicted guide over the existing viewfinder and compare its four points with the guide frozen at shutter time. In Continuous High, match each guide to its own exposure timestamp. Keeping the guide in the display layer lets the host tracker and metering continue to use the full source frame.
 
-An off-table phone focal length needs an explicit choice of working field of view or a separately validated extension of the optical model. Rounding it to a nearby Leica lens changes the ray geometry. This research leaves that mapping for the handset test. The Android build tested so far is 1.73.
+An off-table phone focal length needs an explicit choice of working field of view or a separately validated extension of the optical model. Rounding it to a nearby Leica lens changes the ray geometry. The [1.74 handset build](../../experiments/perspective-guide-174/README.md) implements a continuous extension using each physical lens’s calibrated field of view. Version 1.73 is the handset-accepted baseline.
 
 ## Reproduce
 

@@ -1,0 +1,455 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 1830a3ee280204cb75eb419a4370bd8cc0e4771b..6611a0646254cb565b51428838f8e7f4e6eeb89b 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29049
++        versionCode 29050
+         // WBGUARD160: Leica Auto WB temperature (capped) with the phone white's tint.
+         buildConfigField 'boolean', 'M10R_WB_TINT_GUARD160',
+                 providers.gradleProperty('m10rWbTintGuard160').getOrElse('true')
+@@ -83,7 +83,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.73-m10r-file-format'
++        versionName '1.74-m10r-perspective-guide'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+index 77f3e06a6d20c9ee366adeb0cc629ca9ff4e4901..61226f3df35fa86aaf2ef39296558010253bc689 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/capture/CaptureController.java
+@@ -110,6 +110,8 @@ import com.particlesdevs.photoncamera.m10r.M10RLiveMeterState;
+ import com.particlesdevs.photoncamera.m10r.M10RContrast4B;
+ import com.particlesdevs.photoncamera.m10r.M10RSaturation;
+ import com.particlesdevs.photoncamera.m10r.M10RJpegSettings;
++import com.particlesdevs.photoncamera.m10r.M10RPerspectiveFrame;
++import com.particlesdevs.photoncamera.m10r.M10RPoseHistory;
+ import com.particlesdevs.photoncamera.m10r.M10RMeasuredFrame3N;
+ import com.particlesdevs.photoncamera.m10r.M10RMeasuredRaw3N;
+ import com.particlesdevs.photoncamera.m10r.M10RMeasuredAdmission3P;
+@@ -808,6 +810,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+             mFlashed = state != null && state == CaptureResult.FLASH_STATE_PARTIAL || state == CaptureResult.FLASH_STATE_FIRED;
+             mPreviewCaptureResult = result;
+             m10rObservePreview1C(session,request,result);
++            updatePerspectivePreview(session, result);
+             mPreviewCaptureRequest = request;
+ // METERAREA1A_INSERT_BEGIN
+             com.particlesdevs.photoncamera.m10r.M10RMeterArea1A.observePreview(result, mCameraCharacteristics, physicalID, logicalID, mPreviewSize);
+@@ -1318,6 +1321,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+      * Closes the current {@link CameraDevice}.
+      */
+     public void closeCamera() {
++        perspectiveSession = null;
++        perspectivePreview = presentedGuide = null;
+         m10rRetire1C();
+         mCameraOpening.set(false);
+         isCameraResumed = false;
+@@ -4937,6 +4942,48 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+         }
+     });
+
++    private volatile M10RPerspectiveFrame perspectivePreview, presentedGuide;
++    private volatile CameraCaptureSession perspectiveSession;
++    private long nextPerspectiveNs;
++
++    // The Camera2 SurfaceTexture is configured with this transposed buffer size.
++    private Size perspectiveBufferSize() {
++        Size buffer = mBufferSize;
++        return buffer == null ? null : new Size(buffer.getHeight(), buffer.getWidth());
++    }
++
++    private boolean perspectiveOutputPinned(CameraCaptureSession session, String physical) {
++        RawSession4A configured = m10rRawSession4A;
++        return configured != null && configured.session == session && physical != null && physical.equals(configured.outputPhysicalId);
++    }
++
++    private void updatePerspectivePreview(CameraCaptureSession session, TotalCaptureResult result) {
++        if (session != mCaptureSession) return;
++        if (!usesM10RLiveViewMetering() || !PreferenceKeys.isM10RPerspectiveGuideOn()) {
++            perspectivePreview = presentedGuide = null;
++            return;
++        }
++        long now = SystemClock.elapsedRealtimeNanos();
++        if (perspectiveSession == session && now < nextPerspectiveNs) return;
++        if (perspectiveSession != session) presentedGuide = null;
++        perspectiveSession = session;
++        nextPerspectiveNs = now + 40_000_000;
++        PhotonCamera.getGravity().enablePerspectiveSamples();
++        perspectivePreview = M10RPerspectiveFrame.from(result, physicalID, session.getDevice().getId(),
++                mCameraCharacteristicsMap, mSensorOrientation, perspectiveBufferSize(), PhotonCamera.getGravity().guidePose,
++                now, null, false, perspectiveOutputPinned(session, physicalID));
++    }
++
++    public M10RPerspectiveFrame latestPerspectiveGuide() {
++        M10RPerspectiveFrame f = perspectivePreview;
++        return f != null && perspectiveSession == mCaptureSession
++                && SystemClock.elapsedRealtimeNanos() - f.observed < 500_000_000 ? f : null;
++    }
++
++    public void presentedPerspectiveGuide(M10RPerspectiveFrame f) {
++        if (perspectiveSession == mCaptureSession && f == perspectivePreview) presentedGuide = f;
++    }
++
+     public boolean usesM10RLiveViewMetering() {
+         return CameraMode.usesM10RStillPipeline(PhotonCamera.getSettings().selectedMode);
+     }
+@@ -5753,6 +5800,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     ? mCameraCharacteristicsMap.get(mCameraDevice.getId()) : null;
+             final CaptureRequest shotRequest1G = mCaptureRequest;
+             final int shotRotation1G = cameraRotation;
++            final boolean saveGuide = singlePhoto1G && M10RJpegSettings.fromRequest(shotRequest1G).perspectiveGuide;
++            final int guidePreviewMount = mSensorOrientation;
++            final Size guidePreviewSize = perspectiveBufferSize();
++            final String guideDeviceId = mCameraDevice.getId();
++            final var guideCameras = mCameraCharacteristicsMap;
++            final boolean guideOutputPinned = saveGuide && perspectiveOutputPinned(mCaptureSession, shotPhysicalId);
+             final M10RShutterTiming shotTiming = singlePhoto1G ? m10rShotContrast4B.latency : null;
+             final ArrayList<GyroBurst> shotShakiness1G = BurstShakiness;
+             final HashMap<Long, Double> shotExposures1G = mExposures;
+@@ -5771,6 +5824,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+
+             cameraEventsListener.onBurstPrepared(null);
+             this.CaptureCallback = new CameraCaptureSession.CaptureCallback() {
++                private M10RPoseHistory.Sample startedGuidePose;
++                private M10RPerspectiveFrame lastDrawnAtShutter;
++
+
+                 @Override
+                 public void onCaptureStarted(@NonNull CameraCaptureSession session,
+@@ -5783,6 +5839,16 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     boolean inputsReady = false;
+                     if (singlePhoto1G) {
+                         shotSaver1G.photographStarted(System.currentTimeMillis());
++                        if (saveGuide) {
++                            long now=SystemClock.elapsedRealtimeNanos();
++                            startedGuidePose=PhotonCamera.getGravity().guidePose.at(
++                                    realtimeSensorClock(deviceClockCharacteristics) ? timestamp : now);
++                            M10RPerspectiveFrame shown=presentedGuide;
++                            CameraCaptureSession shownSession=perspectiveSession;
++                            // Some devices use separate still and preview sessions on the same open camera.
++                            if (shown!=null && shownSession!=null && shownSession.getDevice()==session.getDevice()
++                                    && now-shown.observed<500_000_000) lastDrawnAtShutter=shown;
++                        }
+                         inputsReady = shotSaver1G.freezePhotographInputs(shotCharacteristics1G, shotPhysicalId,
+                                 M10RJpegSettings.fromRequest(request).fileFormat.writesDng);
+                         stampShutterStarted(request,timestamp,deviceClockCharacteristics);
+@@ -5823,6 +5889,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
+                     if (singlePhoto1G && !m10rShot1G.receiving(shotTicket1G)) return;
+                     boolean inputsReady = false;
+                     shotResult1G[0] = result;
++                    if (saveGuide) {
++                        M10RPerspectiveFrame photo=M10RPerspectiveFrame.from(result,shotPhysicalId,guideDeviceId,
++                                guideCameras,guidePreviewMount,guidePreviewSize,PhotonCamera.getGravity().guidePose,
++                                SystemClock.elapsedRealtimeNanos(),startedGuidePose,true,guideOutputPinned);
++                        shotSaver1G.setPerspectiveGuide(photo,lastDrawnAtShutter);
++                    }
+                     if (driveFrame != null) {
+                         try {
+                             CaptureResult sensor = com.particlesdevs.photoncamera.m10r.M10RExposureCamera1C.physical(
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/control/Gravity.java b/app/src/main/java/com/particlesdevs/photoncamera/control/Gravity.java
+index 75322ef3efa547b6a09d064982ce6ff539e94344..84b7fdf42cd5a0ed2260034cf126dee4d9d94467 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/control/Gravity.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/control/Gravity.java
+@@ -10,10 +10,36 @@ public class Gravity {
+     private final SensorManager mSensorManager;
+     private final Sensor mGravitySensor;
+     public float[] mGravity;
++    public final com.particlesdevs.photoncamera.m10r.M10RPoseHistory guidePose =
++            new com.particlesdevs.photoncamera.m10r.M10RPoseHistory();
++    private final Sensor guideSensor;
++    private final float[] guideRotation = new float[9];
++    private final float[] filteredGravity = new float[3];
++    private long accelTime;
++    private volatile boolean guideEnabled;
++    private boolean registered;
++    private final SensorEventListener guideFallback = new SensorEventListener() {
++        @Override public void onSensorChanged(SensorEvent e) {
++            if (!guideEnabled) return;
++            if (e.sensor.getType() != Sensor.TYPE_ACCELEROMETER) {
++                SensorManager.getRotationMatrixFromVector(guideRotation, e.values);
++                guidePose.add(e.timestamp, guideRotation[6], guideRotation[7], guideRotation[8]);
++                return;
++            }
++            double g = Math.sqrt(e.values[0]*e.values[0] + e.values[1]*e.values[1] + e.values[2]*e.values[2]);
++            if (Math.abs(g - SensorManager.GRAVITY_EARTH) > 2.5) return;
++            double a = accelTime == 0 ? 1 : -Math.expm1(-(e.timestamp - accelTime) / 100_000_000.0);
++            accelTime = e.timestamp;
++            for (int i=0; i<3; i++) filteredGravity[i] += a * (e.values[i] - filteredGravity[i]);
++            guidePose.add(e.timestamp, filteredGravity[0], filteredGravity[1], filteredGravity[2]);
++        }
++        @Override public void onAccuracyChanged(Sensor s, int accuracy) {}
++    };
+     private final SensorEventListener mGravityTracker = new SensorEventListener() {
+         @Override
+         public void onSensorChanged(SensorEvent sensorEvent) {
+             mGravity = sensorEvent.values;
++            if (guideEnabled) guidePose.add(sensorEvent.timestamp, mGravity[0], mGravity[1], mGravity[2]);
+         }
+
+         @Override
+@@ -24,16 +50,41 @@ public class Gravity {
+     public Gravity(SensorManager sensorManager) {
+         mSensorManager = sensorManager;
+         mGravitySensor = mSensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY);
++        Sensor fallback = null;
++        if (mGravitySensor == null) {
++            fallback = sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR);
++            if (fallback == null) fallback = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
++            if (fallback == null) fallback = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
++        }
++        guideSensor = fallback;
++    }
++
++    public synchronized void register() {
++        registered = true;
++        if (mGravitySensor != null)
++            mSensorManager.registerListener(mGravityTracker, mGravitySensor, SensorManager.SENSOR_DELAY_FASTEST);
++        if (com.particlesdevs.photoncamera.settings.PreferenceKeys.isM10RPerspectiveGuideOn())
++            enablePerspectiveSamples();
+     }
+
+-    public void register() {
+-        mSensorManager.registerListener(mGravityTracker, mGravitySensor, SensorManager.SENSOR_DELAY_FASTEST);
++    // Once enabled, retain the short history until pause so admitted burst frames can finish.
++    public synchronized void enablePerspectiveSamples() {
++        if (!registered || guideEnabled) return;
++        guidePose.clear();
++        accelTime = 0;
++        guideEnabled = true;
++        if (guideSensor != null)
++            mSensorManager.registerListener(guideFallback, guideSensor, SensorManager.SENSOR_DELAY_GAME);
+     }
+
+-    public void unregister() {
++    public synchronized void unregister() {
++        registered = false;
++        guideEnabled = false;
+         if (mGravity != null)
+             mGravity = mGravity.clone();
+-        mSensorManager.unregisterListener(mGravityTracker, mGravitySensor);
++        mSensorManager.unregisterListener(mGravityTracker);
++        mSensorManager.unregisterListener(guideFallback);
++        guidePose.clear();
+     }
+
+     public int getRotation() {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureReport1C.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureReport1C.java
+index 686c019a4253c48f68efb353161772882668b1dd..99da2c68245e4e6899874124bb622b155772ac2e 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureReport1C.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RExposureReport1C.java
+@@ -22,7 +22,7 @@ public final class M10RExposureReport1C {
+     public M10RExposureReport1C withSaturation(M10RSaturation level) {
+         if (level == null) throw new IllegalArgumentException("Missing saturation");
+         if (level == jpegSettings.colourSaturation) return this;
+-        return withJpegSettings(new M10RJpegSettings(jpegSettings.sharpness, jpegSettings.monochrome, level, jpegSettings.fileFormat));
++        return withJpegSettings(new M10RJpegSettings(jpegSettings.sharpness, jpegSettings.monochrome, level, jpegSettings.fileFormat, jpegSettings.perspectiveGuide));
+     }
+
+     public M10RExposureReport1C withJpegSettings(M10RJpegSettings settings) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RJpegSettings.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RJpegSettings.java
+index e415865fa64748b6edcddd9adb7a527a98b01f0a..67a76e942413683b05f648937a4fa891993f08a0 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RJpegSettings.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RJpegSettings.java
+@@ -35,12 +35,19 @@ public final class M10RJpegSettings {
+     public final boolean monochrome;
+     public final M10RSaturation colourSaturation;
+     public final M10RFileFormat fileFormat;
++    public final boolean perspectiveGuide;
+
+     M10RJpegSettings(Sharpness sharpness, boolean monochrome, M10RSaturation saturation) {
+         this(sharpness, monochrome, saturation, M10RFileFormat.DNG_JPG);
+     }
+
+     M10RJpegSettings(Sharpness sharpness, boolean monochrome, M10RSaturation saturation, M10RFileFormat format) {
++        this(sharpness, monochrome, saturation, format, false);
++    }
++
++    M10RJpegSettings(Sharpness sharpness, boolean monochrome, M10RSaturation saturation, M10RFileFormat format,
++                     boolean perspectiveGuide) {
++        this.perspectiveGuide = perspectiveGuide;
+         this.sharpness = Objects.requireNonNull(sharpness);
+         this.monochrome = monochrome;
+         this.colourSaturation = Objects.requireNonNull(saturation);
+@@ -49,7 +56,8 @@ public final class M10RJpegSettings {
+
+     public static M10RJpegSettings current() {
+         return new M10RJpegSettings(Sharpness.fromPreference(PreferenceKeys.getM10RJpegSharpness()),
+-                PreferenceKeys.getM10RJpegMonochrome(), M10RSaturation.current(), M10RFileFormat.current());
++                PreferenceKeys.getM10RJpegMonochrome(), M10RSaturation.current(), M10RFileFormat.current(),
++                PreferenceKeys.isM10RPerspectiveGuideOn());
+     }
+
+     public static M10RSaturation previewSaturation() {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
+index 9f7cea586bf49c36380fe1f0f6a535974a0291de..049e8d55b7cee0339017b262398b5f43fc4a70bd 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
+@@ -82,6 +82,20 @@ public class DefaultSaver extends SaverImplementation {
+         catch (RuntimeException e) { Log.w(TAG, "Gallery notification unavailable for " + path, e); }
+     }
+
++    private volatile com.particlesdevs.photoncamera.m10r.M10RPerspectiveFrame exposureGuide, displayedGuide;
++    void setPerspectiveGuide(com.particlesdevs.photoncamera.m10r.M10RPerspectiveFrame photo,
++                             com.particlesdevs.photoncamera.m10r.M10RPerspectiveFrame shown) {
++        displayedGuide = shown != null && java.util.Objects.equals(photo.cameraId, shown.cameraId) ? shown : null;
++        exposureGuide = photo;
++    }
++
++    private void recordGuide(org.json.JSONObject diagnostics) throws org.json.JSONException {
++        if (exposureGuide != null) {
++            diagnostics.put("perspectiveGuide",new org.json.JSONObject().put("exposure",exposureGuide.json())
++                    .put("displayedAtShutter",displayedGuide == null ? org.json.JSONObject.NULL : displayedGuide.json()));
++        }
++    }
++
+     private static void recordFiles(org.json.JSONObject diagnostics, M10RFileFormat format, Path jpeg, Path dng,
+             boolean jpegSaved, boolean dngSaved) throws org.json.JSONException {
+         diagnostics.put("fileFormat", format.name())
+@@ -245,6 +259,7 @@ public class DefaultSaver extends SaverImplementation {
+                 saveTiming3E.next("postFileBookkeeping");
+                 if (capture1b != null) {
+                     try {
++                        recordGuide(capture1b.diagnostics);
+                         recordFiles(capture1b.diagnostics, format, capture1Jpeg, capture1Dng, jpegSaved, dngSaved);
+                         if (captureRequest != null && captureRequest.getTag() instanceof
+                                 com.particlesdevs.photoncamera.m10r.M10RExposureReport1C report && report.timing != null) {
+@@ -286,6 +301,7 @@ public class DefaultSaver extends SaverImplementation {
+                 } else if (preparationFailure != null) {
+                     var failure = M10RNativeRenderer.failureDiagnostics(preparationFailure, capture1Frame, characteristics);
+                     try {
++                        recordGuide(failure);
+                         recordFiles(failure, format, capture1Jpeg, capture1Dng, jpegSaved, dngSaved);
+                         if (captureRequest != null && captureRequest.getTag() instanceof
+                                 com.particlesdevs.photoncamera.m10r.M10RExposureReport1C report)
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java
+index de1a0eed661aa2b90acdef6b1b4c4bfdf3f298b5..e79c60fcc65741c49f289d72f6aad53768db2f63 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java
+@@ -53,6 +53,11 @@ public class ImageSaver {
+         return photographicSaver != null && photographicSaver.freezePhotographInputs(characteristics, physicalId, needsDng);
+     }
+
++    public void setPerspectiveGuide(com.particlesdevs.photoncamera.m10r.M10RPerspectiveFrame photo,
++                                    com.particlesdevs.photoncamera.m10r.M10RPerspectiveFrame shown) {
++        if (photographicSaver != null) photographicSaver.setPerspectiveGuide(photo, shown);
++    }
++
+     public synchronized void photographStarted(long millis) {
+         if (photographicSaver != null) photographicSaver.photographStarted(millis);
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+index 8bf40b7d8500a1debd3bbb2cdfa5622f1775e176..293e7475778e2992ad59c27f4daf89dbdab5a24a 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/settings/PreferenceKeys.java
+@@ -64,6 +64,7 @@ public class PreferenceKeys {
+         COMMON_KEYS.add(Key.KEY_M10R_MAX_EXPOSURE_TIME.mValue);
+         COMMON_KEYS.add(Key.KEY_M10R_JPEG_SHARPNESS.mValue);
+         COMMON_KEYS.add(Key.KEY_M10R_FILE_FORMAT.mValue);
++        COMMON_KEYS.add(Key.KEY_M10R_PERSPECTIVE_GUIDE.mValue);
+         COMMON_KEYS.add(Key.KEY_M10R_JPEG_MONOCHROME.mValue);
+         COMMON_KEYS.add(Key.KEY_ZOOM_LOCK.mValue);
+         COMMON_KEYS.add(Key.KEY_AUTO_ZOOM_SWITCH.mValue);
+@@ -492,7 +493,7 @@ public class PreferenceKeys {
+     }
+
+     public static String getM10RMaximumAutoIso() {
+-        return isoPreference(Key.KEY_M10R_MAX_AUTO_ISO, "1600");
++        return m10rStringPreference(Key.KEY_M10R_MAX_AUTO_ISO, "1600");
+     }
+
+     public static String getM10RFileFormat() {
+@@ -506,15 +507,19 @@ public class PreferenceKeys {
+     }
+
+     public static String getM10RMaximumExposureTime() {
+-        return isoPreference(Key.KEY_M10R_MAX_EXPOSURE_TIME, "1/f");
++        return m10rStringPreference(Key.KEY_M10R_MAX_EXPOSURE_TIME, "1/f");
+     }
+
+-    private static String isoPreference(Key key, String fallback) {
++    private static String m10rStringPreference(Key key, String fallback) {
+         if (preferenceKeys == null) return fallback;
+         try { return preferenceKeys.settingsManager.getString(SCOPE_GLOBAL, key, fallback); }
+         catch (ClassCastException invalidRestoredType) { return fallback; }
+     }
+
++    public static boolean isM10RPerspectiveGuideOn() {
++        return "guide".equals(m10rStringPreference(Key.KEY_M10R_PERSPECTIVE_GUIDE, "off"));
++    }
++
+     public static boolean getM10RJpegMonochrome() {
+         if (preferenceKeys == null) return false;
+         try {
+@@ -871,6 +876,7 @@ public class PreferenceKeys {
+         KEY_M10R_MAX_EXPOSURE_TIME(R.string.pref_m10r_max_exposure_time_key),
+         KEY_M10R_JPEG_SHARPNESS(R.string.pref_m10r_jpeg_sharpness_key),
+         KEY_M10R_FILE_FORMAT(R.string.pref_m10r_file_format_key),
++        KEY_M10R_PERSPECTIVE_GUIDE(R.string.pref_m10r_perspective_key),
+         KEY_M10R_JPEG_MONOCHROME(R.string.pref_m10r_jpeg_monochrome_key),
+         KEY_M10R_SATURATION(R.string.pref_m10r_saturation_key),
+         KEY_SHARPNESS_SEEKBAR(R.string.pref_sharpness_seekbar_key),
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+index 2cf27df87d3099981b3446602b030837aad8ecfd..aa4bb3e6ad3e8cc5405f8ff7eb4d2442d643c0f4 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/CameraFragment.java
+@@ -1067,6 +1067,10 @@ public class CameraFragment extends Fragment {
+     @SuppressLint("DefaultLocale")
+     private void updateScreenLog(CaptureResult result) {
+         surfaceView.post(() -> {
++            if (cameraFragmentBinding != null && captureController != null) {
++                cameraFragmentBinding.layoutViewfinder.perspectiveGuide.setFrame(
++                        captureController.latestPerspectiveGuide(), captureController);
++            }
+             int orientation = getCameraFragmentViewModel().getCameraFragmentModel().getOrientation();
+             if (mHorizonIndicatorView != null) {
+                 mHorizonIndicatorView.updateDisplayRotation(orientation);
+diff --git a/app/src/main/res/layout/layout_main_viewfinder.xml b/app/src/main/res/layout/layout_main_viewfinder.xml
+index 291a78358cbdec85db4dbf39a924a50dc1bb503f..b598cf4e68a0eff8d916284c353e648e65df4324 100644
+--- a/app/src/main/res/layout/layout_main_viewfinder.xml
++++ b/app/src/main/res/layout/layout_main_viewfinder.xml
+@@ -55,6 +55,18 @@
+                     app:layout_constraintStart_toStartOf="parent"
+                     app:layout_constraintTop_toTopOf="parent" />
+
++            <com.particlesdevs.photoncamera.ui.camera.views.viewfinder.PerspectiveGuideView
++                    android:id="@+id/perspective_guide"
++                    android:layout_width="0dp"
++                    android:layout_height="0dp"
++                    android:clickable="false"
++                    android:focusable="false"
++                    android:importantForAccessibility="no"
++                    app:layout_constraintBottom_toBottomOf="@id/viewfinder_frame"
++                    app:layout_constraintEnd_toEndOf="@id/viewfinder_frame"
++                    app:layout_constraintStart_toStartOf="@id/viewfinder_frame"
++                    app:layout_constraintTop_toTopOf="@id/viewfinder_frame" />
++
+             <com.particlesdevs.photoncamera.ui.camera.views.FocusCircleView
+                     android:id="@+id/touchFocus"
+                     android:layout_width="@dimen/focus_circle_size"
+diff --git a/app/src/main/res/xml/preferences.xml b/app/src/main/res/xml/preferences.xml
+index 67066956c696174fca1de4a20828adeb8ffaa81c..90ce9d0cbf6de6ed1303d4cd0167157cde8329b1 100644
+--- a/app/src/main/res/xml/preferences.xml
++++ b/app/src/main/res/xml/preferences.xml
+@@ -151,6 +151,16 @@
+             android:layout="@layout/preference_category_layout"
+             android:key="pref_category_m10r_photo"
+             android:title="@string/m10r_photo_settings">
++        <ListPreference
++                android:layout="@layout/preference_with_margin"
++                android:key="@string/pref_m10r_perspective_key"
++                android:title="@string/m10r_perspective_guide"
++                android:icon="@drawable/ic_raw"
++                android:defaultValue="off"
++                android:entries="@array/m10r_perspective_entries"
++                android:entryValues="@array/m10r_perspective_values"
++                android:negativeButtonText="@android:string/cancel"
++                app:useSimpleSummaryProvider="true"/>
+         <ListPreference
+                 android:layout="@layout/preference_with_margin"
+                 android:key="@string/pref_m10r_file_format_key"
