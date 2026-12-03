@@ -1,0 +1,338 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index c0bf8828ac37c967db0b70497313eddeed29d8ba..7f5163f940815f94d5ef5c32149019959514a545 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -43,7 +43,7 @@ android {
+         applicationId 'com.m10rproject.m10rcam.photon'
+         minSdkVersion 26
+         targetSdkVersion 35
+-        versionCode 29051
++        versionCode 29052
+         // WBGUARD160: Leica Auto WB temperature (capped) with the phone white's tint.
+         buildConfigField 'boolean', 'M10R_WB_TINT_GUARD160',
+                 providers.gradleProperty('m10rWbTintGuard160').getOrElse('true')
+@@ -83,7 +83,7 @@ android {
+             //noinspection ChromeOsAbiSupport
+             abiFilters "arm64-v8a", "armeabi-v7a"
+         }
+-        versionName '1.75-m10r-perspective-jpeg'
++        versionName '1.76-m10r-perspective-dng'
+         versionProps['VERSION_NAME'] = versionName
+         proguardFiles
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/adapters/ImageAdapter.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/adapters/ImageAdapter.java
+index 08d95e61826352529a89812169b8d6431b493172..dee21e7c409eea4e4cb1315df9b072f3891007e5 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/gallery/adapters/ImageAdapter.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/gallery/adapters/ImageAdapter.java
+@@ -1,5 +1,7 @@
+ package com.particlesdevs.photoncamera.gallery.adapters;
+
++import com.particlesdevs.photoncamera.gallery.PerspectiveDngReview;
++
+ import android.content.Context;
+ import android.content.ContentResolver;
+ import android.graphics.Bitmap;
+@@ -294,6 +296,7 @@ public class ImageAdapter extends RecyclerView.Adapter<ImageAdapter.Holder> {
+             Point vp = getTargetViewportSize();
+             final int reqW = vp.x;
+             final int reqH = vp.y;
++            PerspectiveDngReview.Result review = new PerspectiveDngReview.Result();
+             CustomTarget<Bitmap> dngTarget = new CustomTarget<Bitmap>(reqW, reqH) {
+                         @Override
+                         public void onResourceReady(@NonNull Bitmap bitmap, Transition<? super Bitmap> transition) {
+@@ -302,7 +305,7 @@ public class ImageAdapter extends RecyclerView.Adapter<ImageAdapter.Holder> {
+                             // is populated for subsequent swipes (fixes rapid swipe never loads again).
+                             try {
+                                 int orientation = 1;
+-                                try (InputStream is = ssiv.getContext().getContentResolver().openInputStream(dngUri)) {
++                                try (InputStream is = review.upright ? null : ssiv.getContext().getContentResolver().openInputStream(dngUri)) {
+                                     if (is != null) {
+                                         androidx.exifinterface.media.ExifInterface exif = new androidx.exifinterface.media.ExifInterface(is);
+                                         orientation = exif.getAttributeInt(androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION,
+@@ -345,15 +348,12 @@ public class ImageAdapter extends RecyclerView.Adapter<ImageAdapter.Holder> {
+                         }
+                     };
+             dngTargets.put(bindPos, dngTarget);
+-            Glide.with(ssiv.getContext())
+-                    .asBitmap()
+-                    .load(dngUri)
+-                    .apply(new RequestOptions()
++            PerspectiveDngReview.load(Glide.with(ssiv.getContext()), dngUri, dngName, new RequestOptions()
+                             .signature(new ObjectKey(dngName + dngModified))
+                             .override(reqW, reqH)
+                             .diskCacheStrategy(DiskCacheStrategy.AUTOMATIC)
+                             .skipMemoryCache(false)
+-                            .format(DecodeFormat.PREFER_ARGB_8888))
++                            .format(DecodeFormat.PREFER_ARGB_8888), review)
+                     .into(dngTarget);
+             // No tiling preview needed for DNG; keep HDR prefetch skip.
+             prefetchHdrHeaders(ssiv.getContext(), position);
+@@ -457,11 +457,12 @@ public class ImageAdapter extends RecyclerView.Adapter<ImageAdapter.Holder> {
+             Point vp2 = getTargetViewportSize();
+             final int pw = vp2.x;
+             final int ph = vp2.y;
++            PerspectiveDngReview.Result review = new PerspectiveDngReview.Result();
+             CustomTarget<Bitmap> preloadTarget = new CustomTarget<Bitmap>(pw, ph) {
+                 @Override
+                 public void onResourceReady(@NonNull Bitmap bitmap, Transition<? super Bitmap> transition) {
+                     Bitmap out = bitmap;
+-                    try (InputStream is = ctx.getContentResolver().openInputStream(uri)) {
++                    try (InputStream is = review.upright ? null : ctx.getContentResolver().openInputStream(uri)) {
+                         if (is != null) {
+                             androidx.exifinterface.media.ExifInterface exif = new androidx.exifinterface.media.ExifInterface(is);
+                             int orientation = exif.getAttributeInt(androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION,
+@@ -498,14 +499,11 @@ public class ImageAdapter extends RecyclerView.Adapter<ImageAdapter.Holder> {
+                 @Override public void onLoadFailed(@Nullable Drawable errorDrawable) { dngTargets.remove(pos, this); }
+             };
+             dngTargets.put(pos, preloadTarget);
+-            Glide.with(ctx)
+-                    .asBitmap()
+-                    .load(uri)
+-                    .apply(new RequestOptions()
++            PerspectiveDngReview.load(Glide.with(ctx), uri, name, new RequestOptions()
+                             .signature(new ObjectKey(name + mod))
+                             .override(pw, ph)
+                             .diskCacheStrategy(DiskCacheStrategy.AUTOMATIC)
+-                            .format(DecodeFormat.PREFER_ARGB_8888))
++                            .format(DecodeFormat.PREFER_ARGB_8888), review)
+                     .into(preloadTarget);
+         } catch (Exception ignored) {}
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/gallery/binding/CustomBinding.java b/app/src/main/java/com/particlesdevs/photoncamera/gallery/binding/CustomBinding.java
+index f5d42a6189be65454e39837df8dfec49817338a2..a3071810d035b1a7abd509b4b0469bbd5796c829 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/gallery/binding/CustomBinding.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/gallery/binding/CustomBinding.java
+@@ -1,5 +1,7 @@
+ package com.particlesdevs.photoncamera.gallery.binding;
+
++import com.particlesdevs.photoncamera.gallery.PerspectiveDngReview;
++
+ import android.graphics.Bitmap;
+ import android.view.animation.Animation;
+ import android.view.animation.AnimationUtils;
+@@ -58,15 +60,12 @@ public class CustomBinding {
+     @BindingAdapter("loadImage")
+     public static void loadImage(ImageView imageView, GalleryItem galleryItem) {
+         if (galleryItem != null && galleryItem.getFile() != null && galleryItem.getFile().getFileUri() != null) {
+-            Glide.with(imageView)
+-                    .asBitmap()
+-                    .load(galleryItem.getFile().getFileUri())
+-                    .apply(new RequestOptions()
++            PerspectiveDngReview.load(Glide.with(imageView), galleryItem.getFile().getFileUri(),
++                    galleryItem.getFile().getDisplayName(), new RequestOptions()
+                             .diskCacheStrategy(DiskCacheStrategy.RESOURCE)
+                             .signature(new ObjectKey(galleryItem.getFile().getDisplayName() + galleryItem.getFile().getLastModified()))
+                             .override(200, 200)
+-                            .centerCrop()
+-                    )
++                            .centerCrop(), null)
+                     .into(imageView);
+         } else {
+             Glide.with(imageView).clear(imageView);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+index f097bc11253529c6e2e0621682c601405e16feb4..acdb870f70f39b477893fb52fa44c75e50190f4d 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RNativeRenderer.java
+@@ -276,6 +276,7 @@ public final class M10RNativeRenderer {
+         PreparedColour colour = preparePhotoColour(BuildConfig.M10R_PEER_PHOTO_WB, characteristics, captureResult, captureRequest, d);
+         JSONObject selector = d.optJSONObject("m10rWbSelector3Y");
+         if (selector != null) selector.put("captureWhiteBalanceAuthority", colour.sourceWhite().authority().name());
++        if (frame.perspectiveDng != null) frame.perspectiveDng.bindColour(frame, characteristics, captureResult, captureRequest, colour);
+         return colour;
+     }
+
+@@ -2312,7 +2313,12 @@ public final class M10RNativeRenderer {
+         return v;
+     }
+
+-    private static int[] gainChannelsForCfa(int cfa) {
++    static M10RRenderedColor1A.Result perspectiveColour(PreparedColour colour) {
++        return RENDERED_COLOR.select(BuildConfig.M10R_RENDERED_COLOR1A, colour.copyCa9(),
++                colour.copyTargetToWorking(), colour.copyWorkingToOutput());
++    }
++
++    static int[] gainChannelsForCfa(int cfa) {
+         switch (cfa) {
+             case 0: return new int[]{0,1,2,3};       // RGGB
+             case 1: return new int[]{1,0,3,2};       // GRBG
+@@ -2336,7 +2342,7 @@ public final class M10RNativeRenderer {
+         return new String[]{"RGGB","GRBG","GBRG","BGGR"}[cfa];
+     }
+
+-    private static double bilinearGain(float[] map, int cols, int rows,
++    static double bilinearGain(float[] map, int cols, int rows,
+                                        int channel, double u, double v) {
+         double gx = Math.max(0.0, Math.min(1.0,u)) * (cols-1);
+         double gy = Math.max(0.0, Math.min(1.0,v)) * (rows-1);
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPerspectiveFrame.java b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPerspectiveFrame.java
+index 79b98838fafb769af6e5bf19de4c76cf2108ef5d..9cc6b2648aad754648e14278168b4adc5506b558 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPerspectiveFrame.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/m10r/M10RPerspectiveFrame.java
+@@ -236,6 +236,8 @@ public final class M10RPerspectiveFrame {
+         }
+     }
+
++    M10RPhonePerspective.Pose capturePose() { return pose; }
++
+     private Point pixel(int i, boolean distorted) {
+         Point p=guide.working().pixel(guide.crop().corners().get(i));
+         return distorted?optics.lens.distortedPixel(p,distortion):p;
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
+index 3df11adb90c5b701e0a8c40e33e9bac7f9fa7bdd..ddf3578d56d47e5e5897d933d956ba0f02bf7c73 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/DefaultSaver.java
+@@ -173,6 +173,10 @@ public class DefaultSaver extends SaverImplementation {
+             ImageFrame capture1Frame = singlePhotograph ? photograph : IMAGE_BUFFER.get(0);
+             M10RJpegSettings jpegSettings = M10RJpegSettings.fromRequest(captureRequest);
+             M10RFileFormat format = jpegSettings.fileFormat;
++            if (format.writesDng && jpegSettings.perspective == M10RJpegSettings.Perspective.JPEG) {
++                capture1Frame.perspectiveDng = new com.particlesdevs.photoncamera.m10r.M10RPerspectiveDng(
++                        capture1Frame, exposureGuide, cameraRotation);
++            }
+             Path anchor = format.writesJpeg ? capture1Jpeg : capture1Dng;
+             Throwable preparationFailure = null;
+             boolean dngSaved = false;
+@@ -270,6 +274,8 @@ public class DefaultSaver extends SaverImplementation {
+                 if (capture1b != null) {
+                     try {
+                         recordGuide(capture1b.diagnostics);
++                        if (capture1Frame.perspectiveDng != null)
++                            capture1b.diagnostics.put("perspectiveDng", capture1Frame.perspectiveDng.diagnostic(dngSaved));
+                         recordFiles(capture1b.diagnostics, format, capture1Jpeg, capture1Dng, jpegSaved, dngSaved);
+                         if (captureRequest != null && captureRequest.getTag() instanceof
+                                 com.particlesdevs.photoncamera.m10r.M10RExposureReport1C report && report.timing != null) {
+@@ -312,6 +318,8 @@ public class DefaultSaver extends SaverImplementation {
+                     var failure = M10RNativeRenderer.failureDiagnostics(preparationFailure, capture1Frame, characteristics);
+                     try {
+                         recordGuide(failure);
++                        if (capture1Frame.perspectiveDng != null)
++                            failure.put("perspectiveDng", capture1Frame.perspectiveDng.diagnostic(dngSaved));
+                         recordFiles(failure, format, capture1Jpeg, capture1Dng, jpegSaved, dngSaved);
+                         if (captureRequest != null && captureRequest.getTag() instanceof
+                                 com.particlesdevs.photoncamera.m10r.M10RExposureReport1C report)
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/DngCreator.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/DngCreator.java
+index f363419937d2b474f328e186feda0870e83a94ff..0d625b68f43c6dfdc4aff1989ba933da2eaf72ed 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/DngCreator.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/DngCreator.java
+@@ -429,10 +429,16 @@ public class DngCreator {
+     }
+
+     public void writeDng(FileChannel file, ByteBuffer raw, int width, int height) throws IOException {
++        writeDng(file, raw, width, height, null);
++    }
++
++    public void writeDng(FileChannel file, ByteBuffer raw, int width, int height,
++            com.particlesdevs.photoncamera.m10r.M10RPerspectiveDng perspective) throws IOException {
++        if (perspective != null) perspective.preparePreview();
+         ByteBuffer encoded = createDNG(nativePtr, width, height, raw);
+         if (encoded == null) throw new IOException("DNG encoder returned no buffer");
+         try {
+-            writeEncodedDng(file, encoded);
++            if (perspective == null || !perspective.write(file, encoded)) writeEncodedDng(file, encoded);
+         } finally {
+             freeDNG(encoded);
+         }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageFrame.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageFrame.java
+index c04d2e07217b9c14087840a7f29de893f10683e0..72f46c54b9920d6e5fae60574a2e06cd0d14166c 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageFrame.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageFrame.java
+@@ -59,6 +59,8 @@ public class ImageFrame {
+         }
+     }
+
++    public com.particlesdevs.photoncamera.m10r.M10RPerspectiveDng perspectiveDng;
++
+     public long getTimestamp() {
+         return timestamp;
+     }
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java
+index e79c60fcc65741c49f289d72f6aad53768db2f63..6e97012b085057d5d3b405ff48ab1d3ad86fc073 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/processing/ImageSaver.java
+@@ -396,16 +396,17 @@ public class ImageSaver {
+             Log.d(TAG, "Camera rotation: " + parameters.cameraRotation);
+             Log.d(TAG, "activearr:" + characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE));
+             Log.d(TAG, "precorr:" + characteristics.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE));
+-            return saveSingleRaw(dngFilePath, image.buffer, parameters, physicalCfaAuthority);
++            return saveSingleRaw(dngFilePath, image.buffer, parameters, physicalCfaAuthority,
++                    physicalCfaAuthority ? image.perspectiveDng : null);
+         }
+
+         public static boolean saveSingleRaw(Path dngFilePath,
+                                             ByteBuffer buffer, Parameters parameters) {
+-            return saveSingleRaw(dngFilePath, buffer, parameters, false);
++            return saveSingleRaw(dngFilePath, buffer, parameters, false, null);
+         }
+
+         private static boolean saveSingleRaw(Path dngFilePath, ByteBuffer buffer, Parameters parameters,
+-                                             boolean directFile) {
++                                             boolean directFile, com.particlesdevs.photoncamera.m10r.M10RPerspectiveDng perspective) {
+             DngCreator dngCreator = new DngCreator();
+             dngCreator.setParameters(parameters);
+             dngCreator.setCompression(false);
+@@ -414,7 +415,8 @@ public class ImageSaver {
+                 if (directFile) {
+                     try (FileChannel out = FileChannel.open(dngFilePath, StandardOpenOption.CREATE,
+                             StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+-                        dngCreator.writeDng(out, buffer, parameters.rawSize.x, parameters.rawSize.y);
++                        if (perspective == null) dngCreator.writeDng(out, buffer, parameters.rawSize.x, parameters.rawSize.y);
++                        else dngCreator.writeDng(out, buffer, parameters.rawSize.x, parameters.rawSize.y, perspective);
+                     }
+                 } else {
+                     try (OutputStream out = Files.newOutputStream(dngFilePath)) {
+diff --git a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/viewmodel/CameraFragmentViewModel.java b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/viewmodel/CameraFragmentViewModel.java
+index 62f70743b737a19779fdc614c2d583620038cd0a..719d99eb26d6d0ab299977fcbdd83d171cddd37c 100644
+--- a/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/viewmodel/CameraFragmentViewModel.java
++++ b/app/src/main/java/com/particlesdevs/photoncamera/ui/camera/viewmodel/CameraFragmentViewModel.java
+@@ -1,5 +1,7 @@
+ package com.particlesdevs.photoncamera.ui.camera.viewmodel;
+
++import com.particlesdevs.photoncamera.gallery.PerspectiveDngReview;
++
+ import android.app.Application;
+ import android.graphics.Bitmap;
+ import android.graphics.drawable.Drawable;
+@@ -93,10 +95,8 @@ public class CameraFragmentViewModel extends AndroidViewModel {
+             }
+         }
+         if (lastImageUri != null) {
+-            Glide.with(getApplication())
+-                    .asBitmap()
+-                    .load(lastImageUri)
+-                    .override(200)
++            PerspectiveDngReview.load(Glide.with(getApplication()), lastImageUri, null,
++                    new com.bumptech.glide.request.RequestOptions().override(200), null)
+                     .into(new CustomTarget<Bitmap>() {
+                         @Override
+                         public void onResourceReady(@NonNull Bitmap resource, @Nullable Transition<? super Bitmap> transition) {
+diff --git a/app/src/main/res/values/m10r_perspective.xml b/app/src/main/res/values/m10r_perspective.xml
+index b82f3167f98a760f9f67ad569cfcbd470c496619..bbca68ba0595d1d6b5030495650f912af30c0674 100644
+--- a/app/src/main/res/values/m10r_perspective.xml
++++ b/app/src/main/res/values/m10r_perspective.xml
+@@ -2,7 +2,7 @@
+ <resources>
+     <string name="pref_m10r_perspective_key" translatable="false">pref_m10r_perspective_guide</string>
+     <string name="m10r_perspective_guide">Perspective Control</string>
+-    <string-array name="m10r_perspective_entries"><item>Off</item><item>Show 3:2 crop guide</item><item>Show guide and correct saved JPG</item></string-array>
++    <string-array name="m10r_perspective_entries"><item>Off</item><item>Show 3:2 crop guide</item><item>Show guide and save correction (JPG / DNG)</item></string-array>
+     <string-array name="m10r_perspective_values" translatable="false"><item>off</item><item>guide</item><item>jpeg</item></string-array>
+     <string name="m10r_perspective_pitch">Perspective guide · tilt exceeds 45°</string>
+     <string name="m10r_perspective_roll">Perspective guide · roll exceeds 15°</string>
+diff --git a/app/src/test/java/com/particlesdevs/photoncamera/processing/M10RQueuedFilesTest.java b/app/src/test/java/com/particlesdevs/photoncamera/processing/M10RQueuedFilesTest.java
+index f72286f3d04a2426c900b6e9ada71c6f8aad769e..54b3f39ba38fd1def105a9a9cb6f49df183811c4 100644
+--- a/app/src/test/java/com/particlesdevs/photoncamera/processing/M10RQueuedFilesTest.java
++++ b/app/src/test/java/com/particlesdevs/photoncamera/processing/M10RQueuedFilesTest.java
+@@ -241,6 +241,13 @@ public class M10RQueuedFilesTest {
+             assertEquals(format.name(), diagnostic.getString("fileFormat"));
+             assertEquals(format.writesDng, diagnostic.getBoolean("dngRequested"));
+             assertEquals(format.writesJpeg, diagnostic.getBoolean("jpegRequested"));
++            boolean requestedDngEdit = format.writesDng && "jpeg".equals(perspective);
++            assertEquals(requestedDngEdit, frame.perspectiveDng != null);
++            assertEquals(requestedDngEdit, diagnostic.has("perspectiveDng"));
++            if (requestedDngEdit) {
++                assertEquals("photo", diagnostic.getJSONObject("perspectiveDng").getString("status"));
++                assertFalse(diagnostic.getJSONObject("perspectiveDng").getBoolean("rawPixelsTransformed"));
++            }
+             assertEquals(format.writesDng && !profileFails, diagnostic.has("dngWhiteBalance3O"));
+             assertEquals(!format.writesDng, diagnostic.isNull("dngPath"));
+             assertEquals(!format.writesJpeg, diagnostic.isNull("jpegPath"));
